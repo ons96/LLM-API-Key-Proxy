@@ -1,0 +1,180 @@
+name: Meta-loop Nightly
+
+on:
+  workflow_dispatch:
+    inputs:
+      bad_proposal:
+        description: 'Inject a deliberately bad proposal to test the PR path'
+        type: boolean
+        default: false
+  schedule:
+    # Run nightly at 03:00 UTC (after telemetry has accumulated)
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  meta-loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install pyyaml --quiet
+
+      - name: Aggregate telemetry
+        id: aggregate
+        run: |
+          python scripts/meta_loop.py aggregate \
+            --out config/meta_loop/scorecard.json \
+            --report config/meta_loop/scorecard.md
+          echo "scorecard_path=config/meta_loop/scorecard.json" >> $GITHUB_OUTPUT
+          echo "report_path=config/meta_loop/scorecard.md" >> $GITHUB_OUTPUT
+
+      - name: Upload scorecard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-scorecard
+          path: |
+            config/meta_loop/scorecard.json
+            config/meta_loop/scorecard.md
+          retention-days: 7
+
+      - name: Write scorecard summary
+        run: |
+          if [ -f config/meta_loop/scorecard.md ]; then
+            echo "## Meta-loop Scorecard" >> $GITHUB_STEP_SUMMARY
+            cat config/meta_loop/scorecard.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## Meta-loop Scorecard" >> $GITHUB_STEP_SUMMARY
+            echo "_No telemetry available_" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Propose config change
+        id: propose
+        run: |
+          INJECT_BAD=""
+          if [ "${{ github.event.inputs.bad_proposal }}" = "true" ]; then
+            INJECT_BAD="--inject-bad"
+          fi
+          python scripts/meta_loop.py propose \
+            --scorecard config/meta_loop/scorecard.json \
+            --config config/virtual_models.yaml \
+            --out-json config/meta_loop/proposal.json \
+            $INJECT_BAD
+
+      - name: Upload proposal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-proposal
+          path: config/meta_loop/proposal.json
+          retention-days: 7
+
+      - name: Verify proposed config
+        id: verify
+        run: |
+          python scripts/meta_loop.py verify \
+            --config config/virtual_models.yaml \
+            --router-config config/router_config.yaml \
+            --report config/meta_loop/verification.json
+
+      - name: Upload verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-verification
+          path: config/meta_loop/verification.json
+          retention-days: 7
+
+      - name: Record run state
+        run: |
+          python scripts/meta_loop.py record \
+            --path config/meta_loop/run_state.json \
+            --payload '{"run_id": "${{ github.run_id }}", "run_number": "${{ github.run_number }}", "timestamp": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}'
+
+      - name: Guard changes
+        id: guard
+        continue-on-error: true
+        run: |
+          python scripts/meta_loop.py guard --allow config
+
+      - name: Commit or create PR
+        id: commit
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          
+          # Read proposal and verification results
+          PROPOSAL_CHANGED=$(jq -r '.changed // false' config/meta_loop/proposal.json)
+          VERIFY_OK=$(jq -r '.ok // false' config/meta_loop/verification.json)
+          
+          # Check if there are any changes to config/
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          if [ "$PROPOSAL_CHANGED" = "false" ]; then
+            echo "No config changes proposed - nothing to commit"
+            echo "result=no_changes" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          if [ "$VERIFY_OK" = "true" ]; then
+            echo "Verification passed - committing changes"
+            git add config/
+            if git diff --cached --quiet; then
+              echo "No changes to commit after guard"
+              echo "result=no_changes" >> $GITHUB_OUTPUT
+            else
+              git commit -m "chore(meta-loop): update virtual model fallback chains ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+              git push
+              echo "result=committed" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "Verification failed - creating proposal PR"
+            BRANCH="meta-loop/proposal-$(date -u +%Y%m%d-%H%M%S)"
+            git checkout -b "$BRANCH"
+            git add config/
+            git commit -m "chore(meta-loop): proposed fallback chain update (verification failed)"
+            git push -u origin "$BRANCH"
+            
+            # Create PR
+            PR_BODY=$(cat <<'EOF'
+## Meta-loop Proposed Config Update
+
+This PR was created automatically by the nightly meta-loop workflow because the verification step failed.
+
+The proposed changes reorder virtual model fallback chains based on recent telemetry, but the verifier rejected the configuration. Please review the changes and the verification report before merging.
+
+### Verification Report
+EOF
+)
+            PR_BODY+=$(cat config/meta_loop/verification.json | jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"')
+            
+            gh pr create \
+              --title "chore(meta-loop): proposed fallback chain update (verification failed)" \
+              --body "$PR_BODY" \
+              --label "meta-loop,needs-review"
+            echo "result=pr_created" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Final summary
+        run: |
+          RESULT="${{ steps.commit.outputs.result || 'unknown' }}"
+          echo "## Meta-loop Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Run: #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Result: $RESULT" >> $GITHUB_STEP_SUMMARY
+          echo "- Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_STEP_SUMMARY
