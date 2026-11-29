@@ -28,7 +28,7 @@ _price_data: Optional[Dict[str, Any]] = None
 
 def _default_price_path() -> Path:
     """Get the default path to model_prices.yaml."""
-    return Path(__file__).resolve().parent.parent.parent / "config" / "model_prices.yaml"
+    return Path(__file__).resolve().parent.parent.parent.parent / "config" / "model_prices.yaml"
 
 
 def load_price_data(path: Optional[str] = None, force_reload: bool = False) -> Dict[str, Any]:
