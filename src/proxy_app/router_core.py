@@ -1103,6 +1103,27 @@ class RouterCore:
             if output_tokens > 0 and response_time_ms > 0:
                 tps = (output_tokens / response_time_ms) * 1000.0
 
+            # L4 Meta-Loop (#1415, #1416): Compute cost and determine category/outcome
+            cost_usd = 0.0
+            category = "unknown"
+            outcome = "success" if success else "failure"
+            if error_category:
+                outcome = error_category.value.lower()
+
+            try:
+                from proxy_app.routing.cost_computer import compute_cost
+                cost_usd = compute_cost(provider, model, input_tokens, output_tokens)
+            except Exception:
+                pass  # Cost computation is best-effort
+
+            # Determine category from request if available
+            # This would be passed in from the caller in a full implementation
+            # For now, use a heuristic based on model/task
+            if "coding" in model.lower() or "code" in model.lower():
+                category = "coding"
+            elif "chat" in model.lower() or "instruct" in model.lower():
+                category = "chat"
+
             telemetry.record_call(
                 provider=provider,
                 model=model,
@@ -1112,6 +1133,10 @@ class RouterCore:
                 tokens_per_second=tps,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                cost_estimate_usd=cost_usd,
+                category=category,
+                cost_usd=cost_usd,
+                outcome=outcome,
             )
 
             if tps is not None:

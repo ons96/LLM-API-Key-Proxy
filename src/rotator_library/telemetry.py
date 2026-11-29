@@ -74,7 +74,10 @@ class TelemetryManager:
                 tokens_per_second REAL,
                 input_tokens INTEGER,
                 output_tokens INTEGER,
-                cost_estimate_usd REAL
+                cost_estimate_usd REAL,
+                category TEXT,
+                cost_usd REAL,
+                outcome TEXT
             )
         """)
 
@@ -88,6 +91,14 @@ class TelemetryManager:
 
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_success ON api_calls(success)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_category ON api_calls(category)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_outcome ON api_calls(outcome)
         """)
 
         # Rate limit tracking table
@@ -241,8 +252,15 @@ class TelemetryManager:
         input_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
         cost_estimate_usd: Optional[float] = None,
+        category: Optional[str] = None,
+        cost_usd: Optional[float] = None,
+        outcome: Optional[str] = None,
     ):
-        """Record a single API call with metrics using pooled connection."""
+        """Record a single API call with metrics using pooled connection.
+
+        L4 Meta-Loop (#1415): Added category, cost_usd, and outcome fields
+        for meta-loop training data.
+        """
         try:
             with self._pooled_connection() as conn:
                 cursor = conn.cursor()
@@ -251,8 +269,9 @@ class TelemetryManager:
                     INSERT INTO api_calls (
                         provider, model, success, error_reason,
                         response_time_ms, time_to_first_token_ms, tokens_per_second,
-                        input_tokens, output_tokens, cost_estimate_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        input_tokens, output_tokens, cost_estimate_usd,
+                        category, cost_usd, outcome
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         provider,
@@ -265,6 +284,9 @@ class TelemetryManager:
                         input_tokens,
                         output_tokens,
                         cost_estimate_usd,
+                        category,
+                        cost_usd,
+                        outcome,
                     ),
                 )
                 conn.commit()

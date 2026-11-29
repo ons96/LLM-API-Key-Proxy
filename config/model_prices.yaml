@@ -1,0 +1,106 @@
+# Model Price Table for Cost Computation
+# Prices are in USD per 1K tokens (input/output)
+# Free providers have 0.0 cost
+# Updated: 2026-11-29
+
+# Free tier providers (cost = 0)
+free_providers:
+  - groq
+  - cerebras
+  - gemini
+  - nvidia
+  - mistral
+  - openrouter
+  - sambanova
+  - together
+  - cloudflare
+  - bluesminds
+  - kilo
+  - freemodel
+  - freemodel-anthropic
+  - supacoder
+  - wiwi
+  - iflow
+  - xinjianya
+  - g4f
+  - g4f_ollama
+  - g4f_pollinations
+  - g4f_nvidia
+  - g4f_gemini
+  - g4f_groq
+  - github-models
+  - aihubmix
+  - antigravity
+  - brave_search
+  - duckduckgo
+  - exa
+  - jina
+  - tavily
+  - zyf
+  - freetheai
+  - blaze-free
+  - tokenrouter
+  - futureppo
+  - pooled
+  - kilocode
+  - iamhc
+  - koyeb-new
+
+# Paid providers with pricing (per 1K tokens)
+# Format: provider/model -> {input: $/1K, output: $/1K}
+model_prices:
+  # OpenAI
+  openai/gpt-4o:
+    input: 0.0025
+    output: 0.01
+  openai/gpt-4o-mini:
+    input: 0.00015
+    output: 0.0006
+  openai/gpt-3.5-turbo:
+    input: 0.0005
+    output: 0.0015
+  openai/gpt-4-turbo:
+    input: 0.01
+    output: 0.03
+  openai/o1-preview:
+    input: 0.015
+    output: 0.06
+  openai/o1-mini:
+    input: 0.003
+    output: 0.012
+
+  # Anthropic
+  anthropic/claude-3.5-sonnet:
+    input: 0.003
+    output: 0.015
+  anthropic/claude-3.5-haiku:
+    input: 0.001
+    output: 0.005
+  anthropic/claude-3-opus:
+    input: 0.015
+    output: 0.075
+
+  # Google (paid tier)
+  google/gemini-1.5-pro:
+    input: 0.00125
+    output: 0.005
+  google/gemini-1.5-flash:
+    input: 0.000075
+    output: 0.0003
+
+  # Custom/default fallback prices
+  default:
+    input: 0.001
+    output: 0.003
+
+# Provider-level default prices (used when model-specific not found)
+provider_defaults:
+  openai:
+    input: 0.001
+    output: 0.003
+  anthropic:
+    input: 0.003
+    output: 0.015
+  google:
+    input: 0.0005
+    output: 0.002

@@ -74,13 +74,19 @@ CREATE TABLE IF NOT EXISTS llm_events (
     concrete_provider TEXT,
     concrete_model TEXT,
     waited_for_429 INTEGER DEFAULT 0,
-    wait_duration_s REAL
+    wait_duration_s REAL,
+    category TEXT,
+    outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ts_start ON llm_events(ts_start);
 CREATE INDEX IF NOT EXISTS idx_model ON llm_events(model);
 CREATE INDEX IF NOT EXISTS idx_provider ON llm_events(provider);
 -- idx_concrete is created AFTER the ALTER TABLE loop in init_db() so it
 -- works on pre-#195 DBs that didn't have concrete_provider/concrete_model.
+
+-- L4 Meta-Loop (#1415): indexes for category and outcome
+CREATE INDEX IF NOT EXISTS idx_category ON llm_events(category);
+CREATE INDEX IF NOT EXISTS idx_outcome ON llm_events(outcome);
 
 -- Phase 2.A: prompt-cache affinity state. Rendezvous hash of stable prefix
 -- (system prompt + tool schemas) → last-seen (provider, model) that served
@@ -112,6 +118,9 @@ _POST_LAUNCH_COLUMNS = [
     # (Anthropic 1.25x-2x base, DeepSeek 1.0x, others free).
     ("cache_creation_tokens", "INTEGER DEFAULT 0"),
     ("cached_tokens", "INTEGER DEFAULT 0"),
+    # L4 Meta-Loop (#1415): category and outcome for training data
+    ("category", "TEXT"),
+    ("outcome", "TEXT"),
 ]
 
 
