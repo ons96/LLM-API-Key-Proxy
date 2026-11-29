@@ -84,8 +84,12 @@ def build_decision_record(
     request: Mapping[str, Any] | None = None,
     request_id: str = "",
     env: Mapping[str, str] | None = None,
+    routing_policy: Any = None,
 ) -> dict[str, Any]:
-    """Build a bounded decision record without copying request content."""
+    """Build a bounded decision record without copying request content.
+
+    Includes routing policy metadata for L4 meta-loop analysis (#1414).
+    """
     request = request or {}
     chain = list(getattr(result, "chain", []) or [])
     escalation = list(getattr(result, "escalation", []) or [])
@@ -98,6 +102,29 @@ def build_decision_record(
     phase = request.get("phase") or request.get("router_phase") or request.get(
         "x-router-phase", ""
     )
+
+    # Extract routing policy metadata for meta-loop
+    policy_meta = {}
+    if routing_policy is not None:
+        try:
+            policy_meta = {
+                "tier_floors": {
+                    "T0": getattr(routing_policy.tier_floors, "T0", 0.0),
+                    "T1": getattr(routing_policy.tier_floors, "T1", 0.25),
+                    "T2": getattr(routing_policy.tier_floors, "T2", 0.40),
+                    "T3": getattr(routing_policy.tier_floors, "T3", 0.55),
+                    "T4": getattr(routing_policy.tier_floors, "T4", 0.70),
+                },
+                "cost_ceiling_usd": getattr(routing_policy.global_, "cost_ceiling_usd", 0.0),
+                "dynamic_chain_enabled": getattr(routing_policy.global_, "dynamic_chain_enabled", False),
+                "fallback_max_attempts": getattr(routing_policy.fallback, "max_attempts", 5),
+                "quality_coding_elite_min": getattr(routing_policy.quality, "coding_elite_min_swe_bench", 70.0),
+                "quality_coding_smart_min": getattr(routing_policy.quality, "coding_smart_min_swe_bench", 65.0),
+                "vm_override_used": bool(getattr(routing_policy, "virtual_model_overrides", {}).get(group)),
+            }
+        except Exception:
+            policy_meta = {}
+
     return {
         "mode": "cutover" if cutover_enabled(env) else "dry_run",
         "cutover_enabled": cutover_enabled(env),
@@ -121,6 +148,7 @@ def build_decision_record(
             if getattr(result, "static_fallback", False)
             else "no_candidate"
         ),
+        "policy": policy_meta,
     }
 
 
@@ -132,6 +160,7 @@ def log_decision(
     request: Mapping[str, Any] | None = None,
     request_id: str = "",
     env: Mapping[str, str] | None = None,
+    routing_policy: Any = None,
 ) -> dict[str, Any] | None:
     """Emit one JSON decision record when observation logging is enabled."""
     if not logging_enabled(env):
@@ -143,6 +172,7 @@ def log_decision(
         request=request,
         request_id=request_id,
         env=env,
+        routing_policy=routing_policy,
     )
     logger.info("router_decision %s", json.dumps(record, sort_keys=True))
     return record

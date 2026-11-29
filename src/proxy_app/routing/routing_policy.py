@@ -161,18 +161,23 @@ def load_routing_policy(path: Optional[str] = None, force_reload: bool = False, 
         data = {}
 
     # Read free_only_mode from router_config.yaml as fallback
-    router_free_only_mode = False
+    router_free_only_mode = None  # None means "not found, use dataclass default"
     if router_config_path:
         try:
             router_data = load_yaml_cached(router_config_path, {}) or {}
-            router_free_only_mode = router_data.get("free_only_mode", False)
+            if "free_only_mode" in router_data:
+                router_free_only_mode = router_data["free_only_mode"]
         except Exception:
             pass
 
     # Parse global
     global_data = data.get("global", {})
+    # Use dataclass default (True) if neither file specifies free_only_mode
+    free_only_default = True
+    if router_free_only_mode is not None:
+        free_only_default = router_free_only_mode
     global_policy = GlobalPolicy(
-        free_only_mode=global_data.get("free_only_mode", router_free_only_mode),
+        free_only_mode=global_data.get("free_only_mode", free_only_default),
         max_chain_depth=global_data.get("max_chain_depth", 10),
         dynamic_chain_enabled=global_data.get("dynamic_chain_enabled", False),
         cost_ceiling_usd=global_data.get("cost_ceiling_usd", 0.0),

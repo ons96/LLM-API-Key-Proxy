@@ -2429,6 +2429,36 @@ class RouterCore:
             seen_pairs.add(pair)
             unique_candidates.append(candidate)
 
+        # L4 Meta-Loop (#1413): Apply routing policy filters
+        # 1. Cost ceiling: reject candidates exceeding cost ceiling
+        cost_ceiling = self.routing_policy.global_.cost_ceiling_usd
+        if cost_ceiling > 0:
+            filtered = []
+            for candidate in unique_candidates:
+                cost_per_1k = self.routing_policy.get_cost(candidate.provider)
+                if cost_per_1k <= 0 or cost_per_1k <= cost_ceiling:
+                    filtered.append(candidate)
+                else:
+                    logger.debug(
+                        f"[{model_id}] Candidate {candidate.provider}/{candidate.model} "
+                        f"exceeds cost ceiling (${cost_per_1k:.4f}/1k > ${cost_ceiling:.4f}/1k)"
+                    )
+            unique_candidates = filtered
+
+        # 2. Provider preferences: respect enabled/disabled and max_concurrent
+        # (max_concurrent is enforced at dispatch time via distributed_gate)
+        filtered = []
+        for candidate in unique_candidates:
+            pref = self.routing_policy.get_provider_preference(candidate.provider)
+            if pref is None or pref.enabled:
+                filtered.append(candidate)
+            else:
+                logger.debug(
+                    f"[{model_id}] Candidate {candidate.provider}/{candidate.model} "
+                    f"disabled by provider preference"
+                )
+        unique_candidates = filtered
+
         # Sort by priority
         unique_candidates.sort(key=lambda c: c.priority)
         return unique_candidates
@@ -3382,6 +3412,7 @@ class RouterCore:
                             _tier,
                             request=request,
                             request_id=request_id,
+                            routing_policy=self.routing_policy,
                         )
                     except Exception as _observe_exc:
                         logger.debug(
