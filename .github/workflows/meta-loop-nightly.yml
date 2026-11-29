@@ -152,17 +152,9 @@ jobs:
             git push -u origin "$BRANCH"
             
             # Create PR
-            PR_BODY=$(cat <<'EOF'
-## Meta-loop Proposed Config Update
-
-This PR was created automatically by the nightly meta-loop workflow because the verification step failed.
-
-The proposed changes reorder virtual model fallback chains based on recent telemetry, but the verifier rejected the configuration. Please review the changes and the verification report before merging.
-
-### Verification Report
-EOF
-)
-            PR_BODY+=$(cat config/meta_loop/verification.json | jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"')
+            printf '## Meta-loop Proposed Config Update\n\nThis PR was created automatically by the nightly meta-loop workflow because the verification step failed.\n\nThe proposed changes reorder virtual model fallback chains based on recent telemetry, but the verifier rejected the configuration. Please review the changes and the verification report before merging.\n\n### Verification Report\n' > /tmp/pr_body.md
+            cat config/meta_loop/verification.json | jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"' >> /tmp/pr_body.md
+            PR_BODY=$(cat /tmp/pr_body.md)
             
             gh pr create \
               --title "chore(meta-loop): proposed fallback chain update (verification failed)" \
