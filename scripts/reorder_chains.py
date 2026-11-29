@@ -64,6 +64,24 @@ except ImportError as exc:
     print(f"ERROR: PyYAML required: {exc}", file=sys.stderr)
     sys.exit(1)
 
+# Canary support (#1424)
+try:
+    from canary import (
+        load_canary_state,
+        save_canary_state,
+        start_canary,
+        check_canary,
+        revert_canary,
+        CanaryState,
+        DEFAULT_CANARY_STATE,
+        DEFAULT_TELEMETRY_DB as CANARY_TELEMETRY_DB,
+    )
+except ImportError as exc:
+    logger.debug("canary module not available: %s", exc)
+    CanaryState = None  # type: ignore
+    DEFAULT_CANARY_STATE = _REPO_ROOT / "data" / "canary_state.json"
+    CANARY_TELEMETRY_DB = _REPO_ROOT / "data" / "telemetry.db"
+
 logger = logging.getLogger("reorder_chains")
 
 # ---------------------------------------------------------------------------
@@ -84,6 +102,8 @@ DEFAULT_MIN_SAMPLES = int(os.environ.get("REORDER_MIN_SAMPLES", "5"))
 DEFAULT_MAX_TPS = float(os.environ.get("REORDER_MAX_TPS", "3000"))
 DEFAULT_MAX_TTFT_MS = float(os.environ.get("REORDER_MAX_TTFT_MS", "30000"))
 STATIC_VIRTUAL_MODELS_PATH = _REPO_ROOT / "config" / "static_virtual_models.yaml"
+DEFAULT_LOOP_POLICY = _REPO_ROOT / "config" / "loop_policy.yaml"
+DEFAULT_CANARY_STATE = _REPO_ROOT / "data" / "canary_state.json"
 
 # ---------------------------------------------------------------------------
 # Health-probe classification (task-board #484).
@@ -397,6 +417,24 @@ def load_chain_pins(pins_path: Optional[Path] = None) -> Dict[str, List[Dict]]:
     return pins
 
 
+def load_loop_policy(policy_path: Optional[Path] = None) -> "LoopPolicy":
+    """Load loop_policy.yaml for cost ceiling, canary, rollback settings.
+
+    Returns a LoopPolicy dataclass from rank_models module.
+    Gracefully returns defaults if file missing or rank_models unavailable.
+    """
+    path = policy_path or DEFAULT_LOOP_POLICY
+    try:
+        from rank_models import load_loop_policy as _load_loop_policy
+
+        return _load_loop_policy(path)
+    except Exception as exc:
+        logger.debug("loop_policy unavailable, using defaults: %r", exc)
+        from rank_models import LoopPolicy
+
+        return LoopPolicy()
+
+
 # ---------------------------------------------------------------------------
 # Composite scoring
 # ---------------------------------------------------------------------------
@@ -620,6 +658,8 @@ def reorder_config(
     dry_run: bool = False,
     use_u_formula: bool = False,
     tier_config_path: Optional[Path] = None,
+    loop_policy_path: Optional[Path] = None,
+    canary_state_path: Optional[Path] = None,
 ) -> Tuple[int, int, List[str]]:
     """Reorder all virtual_models in config. Returns (total_models, reordered_count, log).
 
@@ -629,7 +669,44 @@ def reorder_config(
     When use_u_formula=True, uses U = A * (I^w / (C_opp * T)) from
     rank_models.py (joins benchmark scores + provider categories + telemetry).
     Otherwise uses the original telemetry-only composite.
+
+    Cost ceiling (#1424): if loop_policy.cost_ceiling_enabled, entries with
+    C_opp > ceiling are excluded from chains before scoring.
+
+    Canary (#1424): on each run, checks active canary for regression.
+    If regression detected, reverts to backup. On successful rewrite,
+    starts new canary window.
     """
+    # Load loop policy early for canary check
+    loop_policy = load_loop_policy(loop_policy_path)
+
+    # Canary check: revert if active canary shows regression
+    canary_active = False
+    if not dry_run and CanaryState is not None and loop_policy.canary_enabled:
+        canary_state = canary_state_path or DEFAULT_CANARY_STATE
+        telemetry_db_path = Path(telemetry_db)
+        state, revert_reason = check_canary(telemetry_db_path, canary_state)
+        if revert_reason:
+            logger.warning("Canary regression detected: %s — reverting", revert_reason)
+            if revert_canary(state, canary_state):
+                log_lines = [f"CANARY REVERT: {revert_reason} — restored from {state.backup_file}"]
+                return 0, 0, log_lines
+            else:
+                log_lines = [f"CANARY REVERT FAILED: {revert_reason}"]
+                return 0, 0, log_lines
+        elif state.active:
+            log_lines = [f"CANARY ACTIVE: {state.config_file} ({state.time_remaining():.0f}s remaining)"]
+            canary_active = True
+        else:
+            log_lines = []
+    else:
+        log_lines = []
+
+    # Skip reorder if canary is active (wait for canary to complete)
+    if canary_active and not dry_run:
+        logger.info("Canary active, skipping reorder")
+        return 0, 0, log_lines
+
     with config_path.open("r") as f:
         config = yaml.safe_load(f)
 
@@ -637,7 +714,7 @@ def reorder_config(
     policy = load_policy()
     if not virtual_models:
         logger.warning("no virtual_models: block in %s", config_path)
-        return 0, 0, ["no virtual_models found"]
+        return 0, 0, log_lines + ["no virtual_models found"]
 
     stats = load_telemetry(telemetry_db, window_h, min_samples)
     penalties = load_penalty_scores()
@@ -674,7 +751,12 @@ def reorder_config(
             f"composite mode: stats={len(stats)} pen={len(penalties)} cats={len(cats)}"
         )
 
-    log_lines: List[str] = [log_lines_intro]
+    if loop_policy.cost_ceiling_enabled:
+        log_lines_intro += f" cost_ceiling={loop_policy.cost_ceiling_max_c_opp}"
+    if loop_policy.canary_enabled:
+        log_lines_intro += f" canary={loop_policy.canary_window_minutes}min"
+
+    log_lines = log_lines + [log_lines_intro]
     reordered_count = 0
 
     for model_id, model_cfg in virtual_models.items():
@@ -695,6 +777,8 @@ def reorder_config(
             new_chain, reasons_raw = rm.rank_chain(
                 chain, stats, penalties, bench, cats, tier,
                 pins=chain_pins.get(model_id),
+                loop_policy=loop_policy,
+                virtual_model=model_id,
             )
             # Build score lookup from RankReason objects for #343 baseline.
             score_lookup: Dict[Tuple[str, str], float] = {
@@ -794,6 +878,22 @@ def reorder_config(
             yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
         log_lines.insert(1, f"REWROTE {config_path} (backup: {backup_path.name})")
 
+        # Start canary for new config
+        if CanaryState is not None and loop_policy.canary_enabled and reordered_count > 0:
+            canary_state = canary_state_path or DEFAULT_CANARY_STATE
+            telemetry_db_path = Path(telemetry_db)
+            start_canary(
+                config_file=str(config_path.relative_to(_REPO_ROOT)),
+                backup_file=str(backup_path.relative_to(_REPO_ROOT)),
+                window_minutes=loop_policy.canary_window_minutes,
+                min_samples=loop_policy.canary_min_samples,
+                fallback_threshold=loop_policy.canary_fallback_rate_increase,
+                error_threshold=loop_policy.canary_error_rate_increase,
+                telemetry_db=telemetry_db_path,
+                state_path=canary_state,
+            )
+            log_lines.append(f"CANARY STARTED: {loop_policy.canary_window_minutes}min window")
+
     return len(virtual_models), reordered_count, log_lines
 
 
@@ -856,6 +956,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=DEFAULT_TIER_CONFIG,
         help=f"Path to tier_config.yaml (default: {DEFAULT_TIER_CONFIG})",
     )
+    parser.add_argument(
+        "--loop-policy",
+        type=Path,
+        default=DEFAULT_LOOP_POLICY,
+        help=f"Path to loop_policy.yaml (default: {DEFAULT_LOOP_POLICY})",
+    )
+    parser.add_argument(
+        "--canary-state",
+        type=Path,
+        default=DEFAULT_CANARY_STATE,
+        help=f"Path to canary state JSON (default: {DEFAULT_CANARY_STATE})",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -877,6 +989,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         dry_run=args.dry_run,
         use_u_formula=args.use_u_formula,
         tier_config_path=args.tier_config,
+        loop_policy_path=args.loop_policy,
+        canary_state_path=args.canary_state,
     )
 
     for line in log_lines:
