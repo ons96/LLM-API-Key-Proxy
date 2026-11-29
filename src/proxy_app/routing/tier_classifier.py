@@ -17,6 +17,10 @@ column, so composite_score/100 (aggregator composite, which feeds agentic
 coding) is used as the documented proxy. Models with no score never satisfy
 T1+ floors (they fail the floor check), per spec "no score -> T1 floor,
 never T0".
+
+L4 Meta-Loop (#1412): Tier floors are now loaded from config/routing_policy.yaml
+via the routing_policy module, allowing the nightly meta-loop to adjust quality
+floors without code changes.
 """
 
 from __future__ import annotations
@@ -63,15 +67,52 @@ _MANY_ATTACHMENTS = int(os.environ.get("TIER_MANY_ATTACHMENTS", "2"))
 
 # ---------------------------------------------------------------------------
 # Tier floors (model capability score, composite/100 scale [0, 1])
+# Loaded from routing_policy.yaml (L4 meta-loop write surface)
 # ---------------------------------------------------------------------------
 
-TIER_FLOORS: Dict[Tier, float] = {
-    Tier.T0: 0.0,
+# Default tier floors (used if routing_policy.yaml is not available)
+_DEFAULT_TIER_FLOORS: Dict[Tier, float] = {
+    Tier.T0: 0.00,
     Tier.T1: 0.25,
     Tier.T2: 0.40,
     Tier.T3: 0.55,
     Tier.T4: 0.70,
 }
+
+# Module-level cache for tier floors
+_tier_floors_cache: Optional[Dict[Tier, float]] = None
+
+
+def _load_tier_floors() -> Dict[Tier, float]:
+    """Load tier floors from routing_policy.yaml, with defaults as fallback."""
+    global _tier_floors_cache
+    if _tier_floors_cache is not None:
+        return _tier_floors_cache
+
+    try:
+        from .routing_policy import get_routing_policy
+        policy = get_routing_policy()
+        _tier_floors_cache = {
+            Tier.T0: policy.tier_floors.T0,
+            Tier.T1: policy.tier_floors.T1,
+            Tier.T2: policy.tier_floors.T2,
+            Tier.T3: policy.tier_floors.T3,
+            Tier.T4: policy.tier_floors.T4,
+        }
+    except Exception:
+        _tier_floors_cache = _DEFAULT_TIER_FLOORS
+
+    return _tier_floors_cache
+
+
+def get_tier_floors() -> Dict[Tier, float]:
+    """Get current tier floors (from routing policy or defaults)."""
+    return _load_tier_floors()
+
+
+# Backward compatibility: TIER_FLOORS is now a dynamic property
+# Access via get_tier_floors() for current values
+TIER_FLOORS = _DEFAULT_TIER_FLOORS  # Default; real values from get_tier_floors()
 
 _DEFAULT_RANKINGS_PATH = os.environ.get(
     "MODEL_RANKINGS_PATH",
@@ -161,10 +202,12 @@ def model_meets_floor(score: float, tier: Tier) -> bool:
     """True if a model with capability `score` may serve `tier`.
 
     T0 has no floor; a model with no score (score <= 0) only ever meets T0.
+    Uses dynamic tier floors from routing_policy.yaml (L4 meta-loop).
     """
     if tier == Tier.T0:
         return True
-    return score >= TIER_FLOORS[tier]
+    floors = get_tier_floors()
+    return score >= floors.get(tier, 0.0)
 
 
 def _demo() -> None:

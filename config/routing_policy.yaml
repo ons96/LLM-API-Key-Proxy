@@ -1,0 +1,119 @@
+# Routing Policy Configuration
+# This is the SINGLE write surface for the nightly meta-loop.
+# The meta-loop proposes changes to THIS FILE ONLY.
+# All routing decisions must honor this policy.
+#
+# Schema version for forward compatibility
+schema_version: 1
+
+# Global routing behavior
+global:
+  # Free-only mode: reject non-free providers in routing chains
+  free_only_mode: false
+  
+  # Maximum chain depth per request (prevents infinite fallback loops)
+  max_chain_depth: 10
+  
+  # Enable/disable dynamic chain reordering (USE_DYNAMIC_CHAIN env also controls)
+  dynamic_chain_enabled: false
+  
+  # Cost ceiling: hard limit on estimated cost per request (USD)
+  # Set to 0 to disable (free-only mode implies 0)
+  cost_ceiling_usd: 0.0
+
+# Tier floors: minimum model capability score [0, 1] per request tier
+# These are the quality floor constraints the meta-loop must respect
+tier_floors:
+  T0: 0.00  # trivial: greeting, trivia
+  T1: 0.25  # simple: short qa, one-shot basics
+  T2: 0.40  # standard: code edit, summarization, vision caption
+  T3: 0.55  # hard: code gen, reasoning, file analysis
+  T4: 0.70  # frontier: agentic multi-step
+
+# Per-virtual-model routing overrides
+# These override the static fallback_chain in virtual_models.yaml
+# The meta-loop can reorder, add, or remove candidates per virtual model
+virtual_model_overrides:
+  # Example structure (commented out - meta-loop populates this):
+  # coding-elite:
+  #   candidates:
+  #     - provider: groq
+  #       model: llama-3.3-70b-versatile
+  #       priority: 1
+  #       weight: 1.0
+  #     - provider: cerebras
+  #       model: llama-3.3-70b
+  #       priority: 2
+  #       weight: 0.9
+  #   max_candidates: 5
+  #   tier_floor_override: null  # null = use global tier_floors
+
+# Provider-level preferences
+# The meta-loop can adjust these based on cost/latency/quality telemetry
+provider_preferences:
+  # Example structure:
+  # groq:
+  #   cost_weight: 1.0
+  #   latency_weight: 1.0
+  #   quality_weight: 1.0
+  #   enabled: true
+  #   max_concurrent: 10
+
+# Cost model: per-provider estimated cost per 1k tokens (USD)
+# Free providers should be 0.0 or very low
+# The meta-loop uses this for cost optimization
+cost_model:
+  # Example:
+  # groq: 0.0
+  # cerebras: 0.0
+  # gemini: 0.0
+  # openai: 0.15
+  # anthropic: 0.25
+
+# Fallback behavior configuration
+fallback:
+  # Maximum number of fallback attempts per request
+  max_attempts: 5
+  
+  # Whether to escalate to higher-tier models on capability errors (400/404/422)
+  escalate_on_capability_error: true
+  
+  # Whether to retry on transient errors (429/5xx/timeout)
+  retry_on_transient: true
+  
+  # Cooldown behavior per provider (references cooldown_policy.yaml)
+  respect_cooldown: true
+
+# Session stickiness (escalate-only)
+stickiness:
+  enabled: true
+  ttl_seconds: 600
+  max_entries: 512
+
+# Quality floor enforcement
+quality:
+  # Minimum SWE-bench score for coding-elite tier (0-100)
+  coding_elite_min_swe_bench: 70.0
+  
+  # Minimum SWE-bench score for coding-smart tier (0-100)
+  coding_smart_min_swe_bench: 65.0
+  
+  # Hard floor: reject any model below this composite score
+  hard_floor_composite: 0.0
+
+# Telemetry-driven re-ranking weights (for dynamic_chain.py)
+# These are the U-formula weights the meta-loop can tune
+ranking_weights:
+  uptime_ema: 0.40      # Success ratio, 30min halflife
+  quality: 0.25         # Benchmark score
+  fail_penalty: 0.15    # Linear decay 60s->0
+  cost_eff: 0.10        # Cost archetype
+  spread_bonus: 0.10    # Load distribution
+
+# Meta-loop configuration (read-only, set by meta-loop itself)
+meta_loop:
+  last_proposal_timestamp: null
+  last_accepted_timestamp: null
+  proposal_count: 0
+  acceptance_count: 0
+  verification_passed: false
