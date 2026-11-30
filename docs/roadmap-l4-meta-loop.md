@@ -1,0 +1,88 @@
+# L4/L4.5 Self-Optimizing Router - Roadmap
+
+Extends the existing `llm-api-key-proxy` gateway with a closed self-optimization
+loop. Objective: minimize cost/latency subject to a hard quality floor, by
+letting a nightly job rewrite **configuration only**.
+
+## What already exists (do not rebuild)
+
+| Capability | Location | Status |
+|---|---|---|
+| FastAPI gateway + RouterCore | `src/proxy_app/main.py`, `router_core.py` | working |
+| 33 provider adapters | `rotator_library/providers/` | working |
+| Fallback chains (virtual models) | `config/virtual_models.yaml` | working |
+| Telemetry (TTFT/TPS/total_ms) | `src/proxy_app/telemetry/logger.py` -> SQLite | working |
+| Telemetry-driven chain reorder | `scripts/reorder_chains.py` + `.timer` (30 min) | working, **ungated** |
+| Scoring weights (U-formula) | `config/scoring_config.yaml` | working |
+| Cooldown policy (wait vs fallback) | `config/cooldown_policy.yaml` | working |
+| Dead-provider fast-skip | `config/dead_providers.yaml` | working |
+| Intent classification | `src/proxy_app/intent_detector.py` | working |
+| Semantic auto-router | `src/proxy_app/semantic_router.py` | default-off |
+| Request features / tier / latency predict | `src/proxy_app/routing/` | working |
+| Benchmark ranking | `model_ranker.py` + `config/model_rankings.yaml` | working |
+| Config change -> smart restart | `src/proxy_app/config_watcher.py` | working |
+| Tests | `tests/test_router_core.py` (pytest) | working |
+
+## The actual gap
+
+1. **No verification gate.** `reorder_chains.py` mutates `virtual_models.yaml`
+   with a `.bak` and trusts its own score. Nothing replays a golden dataset
+   before the change goes live.
+2. **No cost objective.** Telemetry records latency/TPS but not spend, so the
+   loop can only optimize speed - not the stated cost/latency tradeoff.
+3. **Loop is VPS-local.** It runs from a 30-min systemd timer on a 954 MB box
+   and cannot run the test suite or call a reasoning model to propose policy.
+4. **Optimization surface is one file.** Only chain priority is tunable; the
+   provider enable/disable, cooldown, and routing-table levers are untouched.
+5. **No immutable boundary.** Nothing mechanically prevents a future loop from
+   editing evaluator code or tests.
+
+## Phases
+
+### M1 - MVP Gateway (deterministic)
+- `config/routing_policy.yaml`: category -> ordered target list, the ONE file
+  the loop is allowed to rewrite in v1.
+- Loader + hook so a request is classified (reuse `routing/request_features.py`
+  + `intent_detector.py`) and dispatched per policy.
+- Emit a routing-decision log row (category, chosen target, reason).
+- Acceptance: one local request routes to the configured target; log row exists.
+
+### M2 - Telemetry & evaluation
+- Extend SQLite schema: `prompt_category`, `route_target`, `cost_usd`,
+  `success`, `judge_score`.
+- Price table (`config/model_prices.yaml`) -> cost from token counts.
+- Golden dataset `tests/fixtures/golden_routing.jsonl` + offline replay harness
+  producing a scorecard (quality, cost, p50/p95 latency, fallback rate).
+- Acceptance: replay produces a stable scorecard on a frozen fixture.
+
+### M3 - Meta-loop (GitHub Actions)
+- Nightly workflow (free public runner; no local inference):
+  1. aggregate telemetry -> scorecard
+  2. call a free cloud model (Groq / Gemini / OpenRouter free tier) with a
+     strict JSON-schema prompt -> candidate `routing_policy.yaml`
+  3. run immutable verifier (pytest + golden replay)
+  4. commit-if-pass, else open a proposal PR/issue.
+- Acceptance: workflow runs green on a no-op proposal; a deliberately bad
+  proposal is rejected and opened as a PR instead of committed.
+
+### M4 - Safety & refinement
+- Immutable verifier suite + `CODEOWNERS`.
+- CI guard: meta-loop diff MUST touch only `config/**`; touching
+  `src/proxy_app/telemetry/`, `tests/`, or the verifier fails the job.
+- Rollback (timestamped `.bak`), canary, and a hard cost ceiling.
+- Acceptance: a diff touching `tests/` is rejected by CI.
+
+## Hard constraints
+
+- Free tier only. No paid API, no local LLM inference for the loop.
+- The loop NEVER edits source or tests - config YAML only.
+- Metadata-only telemetry: no prompt bodies, no secrets.
+- Must run inside the 1 GB / 0.1 vCPU budget; no new heavy runtime.
+
+## Prior art / related
+
+- #949 prompt-classifier routing (blocked, human rollout)
+- #843 agentic efficiency program (closed)
+- #482 smart-routing gateway EPIC (closed)
+- #1122 wire benchmark scores into chain ordering (closed)
+- #813 dead-provider fast-skip (closed)
