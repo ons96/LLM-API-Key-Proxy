@@ -1,0 +1,325 @@
+name: Reorder Gate — Commit-if-Pass / Proposal-PR Fallback
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force re-run even if no proposal exists'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Only validate, do not commit or create PR'
+        type: boolean
+        default: false
+  schedule:
+    # Run every 30 minutes, offset from auto_provider_management
+    - cron: "15,45 * * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: reorder-gate
+  cancel-in-progress: true
+
+jobs:
+  reorder-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      proposal_exists: ${{ steps.check-proposal.outputs.proposal_exists }}
+      pr_number: ${{ steps.check-proposal.outputs.pr_number }}
+      verifier_passed: ${{ steps.verifier.outputs.passed }}
+      scorecard: ${{ steps.scorecard.outputs.summary }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -r requirements.txt -q
+          pip install -r tests/requirements-test.txt -q
+
+      - name: Prepare telemetry DB (create empty if missing)
+        run: |
+          mkdir -p data
+          if [ ! -f data/telemetry.db ]; then
+            sqlite3 data/telemetry.db <<'SQL'
+            CREATE TABLE llm_events (
+              id INTEGER PRIMARY KEY,
+              request_id TEXT,
+              ts_start REAL,
+              ts_end REAL,
+              ts_first_token REAL,
+              model TEXT,
+              provider TEXT,
+              stream INTEGER,
+              prompt_tokens INTEGER,
+              completion_tokens INTEGER,
+              ttft_ms REAL,
+              total_ms REAL,
+              tps REAL,
+              cost_usd REAL,
+              caller TEXT,
+              agent_session TEXT,
+              status TEXT,
+              error TEXT,
+              concrete_provider TEXT,
+              concrete_model TEXT
+            );
+            CREATE INDEX idx_ts_start ON llm_events(ts_start);
+            CREATE INDEX idx_model ON llm_events(model);
+            CREATE INDEX idx_provider ON llm_events(provider);
+            CREATE INDEX idx_concrete ON llm_events(concrete_provider, concrete_model);
+            SQL
+            echo "Created empty telemetry DB"
+          fi
+
+      - name: Dry-run reorder to generate scorecard
+        id: dryrun
+        run: |
+          echo "=== Generating reorder scorecard (dry-run) ==="
+          python scripts/reorder_chains.py --dry-run --verbose 2>&1 | tee /tmp/dryrun.log
+          echo "dryrun_log<<EOF" >> $GITHUB_OUTPUT
+          cat /tmp/dryrun.log >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          # Extract if any reorder would happen
+          if grep -q "REORDERED" /tmp/dryrun.log; then
+            echo "would_reorder=true" >> $GITHUB_OUTPUT
+          else
+            echo "would_reorder=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check for existing proposal
+        id: check-proposal
+        if: ${{ steps.dryrun.outputs.would_reorder == 'true' }}
+        run: |
+          # Look for existing open PR with label "reorder-proposal"
+          PR=$(gh pr list --state open --label "reorder-proposal" --json number,headRefName --jq '.[] | select(.headRefName | startswith("reorder-proposal-")) | .number' | head -1)
+          if [ -n "$PR" ]; then
+            echo "proposal_exists=true" >> $GITHUB_OUTPUT
+            echo "pr_number=$PR" >> $GITHUB_OUTPUT
+            echo "Found existing proposal PR #$PR"
+          else
+            echo "proposal_exists=false" >> $GITHUB_OUTPUT
+            echo "No existing proposal PR found"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Run immutable verifier (test suite)
+        id: verifier
+        run: |
+          echo "=== Running immutable verifier ==="
+          # Run the reorder_chains tests which validate the scoring logic
+          python -m pytest tests/test_reorder_chains.py -v --tb=short 2>&1 | tee /tmp/verifier.log
+          
+          if [ ${PIPESTATUS[0]} -eq 0 ]; then
+            echo "passed=true" >> $GITHUB_OUTPUT
+            echo "Verifier PASSED"
+          else
+            echo "passed=false" >> $GITHUB_OUTPUT
+            echo "Verifier FAILED"
+            cat /tmp/verifier.log
+          fi
+
+      - name: Generate scorecard summary
+        id: scorecard
+        if: ${{ steps.dryrun.outputs.would_reorder == 'true' }}
+        run: |
+          echo "=== Generating scorecard summary ==="
+          # Extract key metrics from dryrun log
+          python - << 'PYEOF' > /tmp/scorecard.json
+          import re
+          import json
+          
+          with open('/tmp/dryrun.log') as f:
+              log = f.read()
+          
+          # Parse reorder reasons
+          models_reordered = []
+          for match in re.finditer(r'\[(\w+)\] REORDERED \((\d+) entries\):', log):
+              models_reordered.append({"model": match.group(1), "entries": int(match.group(2))})
+          
+          # Extract score lines
+          scores = []
+          for match in re.finditer(r'\s+#(\d+)\s+(\S+)/(\S+):\s+score=([\d.]+)\s+—\s+(.+)', log):
+              scores.append({
+                  "rank": int(match.group(1)),
+                  "provider": match.group(2),
+                  "model": match.group(3),
+                  "score": float(match.group(4)),
+                  "reason": match.group(5)
+              })
+          
+          summary = {
+              "models_reordered": models_reordered,
+              "top_scores": scores[:10],
+              "total_score_entries": len(scores)
+          }
+          
+          print(json.dumps(summary, indent=2))
+          PYEOF
+          
+          cat /tmp/scorecard.json
+          echo "summary<<EOF" >> $GITHUB_OUTPUT
+          cat /tmp/scorecard.json >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Apply reorder and commit (on pass)
+        if: ${{ steps.dryrun.outputs.would_reorder == 'true' && steps.verifier.outputs.passed == 'true' && inputs.dry_run == 'false' }}
+        run: |
+          echo "=== Verifier passed — applying reorder and committing ==="
+          python scripts/reorder_chains.py --verbose 2>&1 | tee /tmp/apply.log
+          
+          # Build commit message with scorecard delta
+          COMMIT_MSG=$(cat <<'MSG'
+chore(reorder): update fallback chains from telemetry
+
+Scorecard delta:
+MSG
+)
+          
+          # Append top score changes to commit message
+          python - << 'PYEOF' >> /tmp/commit_msg.txt
+          import json
+          with open('/tmp/scorecard.json') as f:
+              sc = json.load(f)
+          
+          print("chore(reorder): update fallback chains from telemetry")
+          print("")
+          print("Scorecard delta:")
+          for m in sc.get("models_reordered", []):
+              print(f"  - {m['model']}: {m['entries']} entries reordered")
+          
+          if sc.get("top_scores"):
+              print("")
+              print("Top ranked entries:")
+              for s in sc["top_scores"][:5]:
+                  print(f"  - {s['provider']}/{s['model']}: score={s['score']:.3f} ({s['reason'][:80]})")
+          
+          print("")
+          print("Verifier: PASSED (tests/test_reorder_chains.py)")
+          print("Generated-by: reorder-gate workflow")
+          PYEOF
+          
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add config/virtual_models.yaml
+          git commit -F /tmp/commit_msg.txt
+          git push
+          echo "Committed and pushed successfully"
+
+      - name: Create or update proposal PR (on fail)
+        if: ${{ steps.dryrun.outputs.would_reorder == 'true' && steps.verifier.outputs.passed == 'false' && inputs.dry_run == 'false' }}
+        run: |
+          echo "=== Verifier failed — creating/updating proposal PR ==="
+          
+          # Apply reorder to a temporary branch to generate diff
+          BRANCH="reorder-proposal-$(date -u +%Y%m%d-%H%M%S)"
+          git checkout -b "$BRANCH"
+          python scripts/reorder_chains.py --verbose 2>&1 | tee /tmp/apply.log
+          
+          # Generate diff
+          git diff config/virtual_models.yaml > /tmp/reorder.diff
+          
+          # Build PR body with scorecard and diff
+          python - << 'PYEOF' > /tmp/pr_body.md
+          import json
+          with open('/tmp/scorecard.json') as f:
+              sc = json.load(f)
+          
+          print("# Reorder Proposal (Verifier FAILED)")
+          print("")
+          print("**This PR was created automatically because the immutable verifier failed.**")
+          print("")
+          print("## Scorecard")
+          print("")
+          for m in sc.get("models_reordered", []):
+              print(f"- **{m['model']}**: {m['entries']} entries would be reordered")
+          
+          if sc.get("top_scores"):
+              print("")
+              print("### Top Ranked Entries")
+              print("")
+              print("| Rank | Provider/Model | Score | Reason |")
+              print("|------|----------------|-------|--------|")
+              for s in sc["top_scores"][:10]:
+                  reason = s['reason'][:100].replace('|', '\\|')
+                  print(f"| {s['rank']} | {s['provider']}/{s['model']} | {s['score']:.3f} | {reason} |")
+          
+          print("")
+          print("## Diff")
+          print("")
+          print("```diff")
+          with open('/tmp/reorder.diff') as f:
+              print(f.read())
+          print("```")
+          
+          print("")
+          print("## Verifier Output")
+          print("")
+          print("```")
+          with open('/tmp/verifier.log') as f:
+              # Print last 100 lines
+              lines = f.readlines()
+              print(''.join(lines[-100:]))
+          print("```")
+          
+          print("")
+          print("---")
+          print("*To retry after fixing the verifier, re-run the workflow with the same inputs.*")
+          PYEOF
+          
+          # Check if PR already exists (from check-proposal step)
+          if [ "${{ steps.check-proposal.outputs.proposal_exists }}" = "true" ]; then
+            PR_NUM="${{ steps.check-proposal.outputs.pr_number }}"
+            echo "Updating existing PR #$PR_NUM"
+            gh pr edit "$PR_NUM" --body-file /tmp/pr_body.md
+            git push --force-with-lease origin "$BRANCH"
+          else
+            echo "Creating new proposal PR"
+            gh pr create \
+              --title "Proposal: Reorder fallback chains (verifier failed)" \
+              --body-file /tmp/pr_body.md \
+              --label "reorder-proposal" \
+              --label "needs-verification"
+            git push origin "$BRANCH"
+          fi
+
+      - name: Idempotency check — no-op if no proposal and no reorder
+        if: ${{ steps.dryrun.outputs.would_reorder == 'false' }}
+        run: |
+          echo "=== No reorder needed — idempotent no-op ==="
+          echo "No changes would be made by reorder_chains.py"
+          echo "Workflow completes successfully with no commits or PRs."
+
+      - name: Report summary
+        if: always()
+        run: |
+          echo "## Reorder Gate Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Would reorder: ${{ steps.dryrun.outputs.would_reorder }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Verifier passed: ${{ steps.verifier.outputs.passed }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Proposal exists: ${{ steps.check-proposal.outputs.proposal_exists }}" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.check-proposal.outputs.pr_number }}" != "" ]; then
+            echo "- Proposal PR: #${{ steps.check-proposal.outputs.pr_number }}" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ "${{ steps.scorecard.outputs.summary }}" != "" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Scorecard" >> $GITHUB_STEP_SUMMARY
+            echo '${{ steps.scorecard.outputs.summary }}' | python -m json.tool >> $GITHUB_STEP_SUMMARY 2>/dev/null || true
+          fi
