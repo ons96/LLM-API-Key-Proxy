@@ -185,16 +185,8 @@ jobs:
           echo "=== Verifier passed — applying reorder and committing ==="
           python scripts/reorder_chains.py --verbose 2>&1 | tee /tmp/apply.log
           
-          # Build commit message with scorecard delta
-          COMMIT_MSG=$(cat <<'MSG'
-chore(reorder): update fallback chains from telemetry
-
-Scorecard delta:
-MSG
-)
-          
-          # Append top score changes to commit message
-          python - << 'PYEOF' >> /tmp/commit_msg.txt
+          # Build commit message with scorecard delta using Python
+          python - << 'PYEOF' > /tmp/commit_msg.txt
           import json
           with open('/tmp/scorecard.json') as f:
               sc = json.load(f)
