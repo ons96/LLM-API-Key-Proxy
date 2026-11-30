@@ -149,9 +149,9 @@ jobs:
           with open('/tmp/dryrun.log') as f:
               log = f.read()
           
-          # Parse reorder reasons
+          # Parse reorder reasons (model names may contain hyphens)
           models_reordered = []
-          for match in re.finditer(r'\[(\w+)\] REORDERED \((\d+) entries\):', log):
+          for match in re.finditer(r'\[([^\]]+)\] REORDERED \((\d+) entries\):', log):
               models_reordered.append({"model": match.group(1), "entries": int(match.group(2))})
           
           # Extract score lines
