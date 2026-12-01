@@ -81,7 +81,7 @@ POLICY_SCHEMA: Dict[str, Any] = {
                         "fallback_chain": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 30,
+                            "maxItems": 60,
                             "items": {
                                 "type": "object",
                                 "required": ["provider", "model", "priority"],
@@ -167,7 +167,7 @@ ALLOWED_PROVIDERS = frozenset([
 ])
 
 # Maximum chain length per virtual model
-MAX_CHAIN_LENGTH = 30
+MAX_CHAIN_LENGTH = 60
 
 # Maximum delta: max number of entries that can be added/removed/reordered per chain
 MAX_CHAIN_DELTA = 10

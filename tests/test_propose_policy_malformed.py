@@ -120,7 +120,7 @@ def test_guardrails_edge_cases():
         for i, (p, m) in enumerate(current_models)
     ] + [
         {"provider": "groq", "model": f"new-{i}", "priority": 8+i} 
-        for i in range(1, 4)
+        for i in range(3)
     ]
     candidate = {"virtual_models": {"coding-elite": {"description": "test", "fallback_chain": max_chain_ok}}}
     valid, error = validate_guardrails(candidate, current_policy)
@@ -132,7 +132,7 @@ def test_guardrails_edge_cases():
         for i, (p, m) in enumerate(current_models)
     ] + [
         {"provider": "groq", "model": f"new-{i}", "priority": 8+i} 
-        for i in range(1, 11)
+        for i in range(10)
     ]
     candidate = {"virtual_models": {"coding-elite": {"description": "test", "fallback_chain": delta_chain_ok}}}
     valid, error = validate_guardrails(candidate, current_policy)
@@ -152,14 +152,27 @@ def test_guardrails_edge_cases():
     assert "delta too large" in error
     
     # Priority shift exactly at max should pass
+    # Current coding-elite chain (7 entries):
+    # 1: freetheai/glm/glm-5.2
+    # 2: gemini/gemini-3-flash
+    # 3: groq/llama-3.3-70b-versatile
+    # 4: freetheai/glm/glm-5.1
+    # 5: nvidia/nemotron-3-nano-30b-a3b
+    # 6: openrouter/meta-llama/llama-3.3-70b-instruct:free
+    # 7: blaze-free/qwen3.7-plus-official
+    # Move groq from priority 3 to priority 1 (shift=2) and blaze-free from 7 to 2 (shift=5)
     candidate = {
         "virtual_models": {
             "coding-elite": {
                 "description": "test",
                 "fallback_chain": [
-                    {"provider": "groq", "model": "llama-3.3-70b-versatile", "priority": 6},  # was 1, shift = 5
-                    {"provider": "gemini", "model": "gemini-2.5-flash", "priority": 2},
-                    {"provider": "cerebras", "model": "llama-3.3-70b", "priority": 3},
+                    {"provider": "groq", "model": "llama-3.3-70b-versatile", "priority": 1},   # was 3, shift=2
+                    {"provider": "blaze-free", "model": "qwen3.7-plus-official", "priority": 2}, # was 7, shift=5
+                    {"provider": "freetheai", "model": "glm/glm-5.2", "priority": 3},           # was 1, shift=2
+                    {"provider": "gemini", "model": "gemini-3-flash", "priority": 4},           # was 2, shift=2
+                    {"provider": "freetheai", "model": "glm/glm-5.1", "priority": 5},           # was 4, shift=1
+                    {"provider": "nvidia", "model": "nemotron-3-nano-30b-a3b", "priority": 6}, # was 5, shift=1
+                    {"provider": "openrouter", "model": "meta-llama/llama-3.3-70b-instruct:free", "priority": 7}, # was 6, shift=1
                 ],
             }
         }
@@ -168,14 +181,19 @@ def test_guardrails_edge_cases():
     assert valid, f"Priority shift exactly 5 should pass: {error}"
     
     # Priority shift exceeding max should fail
+    # Move blaze-free from priority 7 to priority 1 (shift=6 > 5)
     candidate = {
         "virtual_models": {
             "coding-elite": {
                 "description": "test",
                 "fallback_chain": [
-                    {"provider": "groq", "model": "llama-3.3-70b-versatile", "priority": 7},  # was 1, shift = 6
-                    {"provider": "gemini", "model": "gemini-2.5-flash", "priority": 2},
-                    {"provider": "cerebras", "model": "llama-3.3-70b", "priority": 3},
+                    {"provider": "blaze-free", "model": "qwen3.7-plus-official", "priority": 1}, # was 7, shift=6 > 5
+                    {"provider": "groq", "model": "llama-3.3-70b-versatile", "priority": 2},      # was 3, shift=1
+                    {"provider": "freetheai", "model": "glm/glm-5.2", "priority": 3},           # was 1, shift=2
+                    {"provider": "gemini", "model": "gemini-3-flash", "priority": 4},           # was 2, shift=2
+                    {"provider": "freetheai", "model": "glm/glm-5.1", "priority": 5},           # was 4, shift=1
+                    {"provider": "nvidia", "model": "nemotron-3-nano-30b-a3b", "priority": 6}, # was 5, shift=1
+                    {"provider": "openrouter", "model": "meta-llama/llama-3.3-70b-instruct:free", "priority": 7}, # was 6, shift=1
                 ],
             }
         }

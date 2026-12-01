@@ -132,14 +132,14 @@ def test_invalid_candidate_rejected():
     current_policy = yaml.safe_load(policy_path.read_text())
     
     # Test 1: Chain too long
-    long_chain = [{"provider": "groq", "model": f"m{i}", "priority": i} for i in range(1, 35)]
+    long_chain = [{"provider": "groq", "model": f"m{i}", "priority": i} for i in range(1, 65)]
     candidate = {
         "virtual_models": {
             "coding-elite": {"description": "test", "fallback_chain": long_chain}
         }
     }
     valid, error = validate_guardrails(candidate, current_policy)
-    assert not valid, "Should reject chain > 30"
+    assert not valid, "Should reject chain > 60"
     assert "exceeds max" in error
     
     # Test 2: Disallowed provider
