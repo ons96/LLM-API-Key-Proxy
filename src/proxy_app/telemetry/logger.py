@@ -15,10 +15,11 @@ import asyncio
 import datetime
 import logging
 import os
+import re
 import sqlite3
 import time
 import traceback
-from typing import Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 try:
     import litellm  # noqa: F401
@@ -112,7 +113,72 @@ _POST_LAUNCH_COLUMNS = [
     # (Anthropic 1.25x-2x base, DeepSeek 1.0x, others free).
     ("cache_creation_tokens", "INTEGER DEFAULT 0"),
     ("cached_tokens", "INTEGER DEFAULT 0"),
+    # #1414: routing-decision attribution for the L4 meta-loop (#1411).
+    # prompt_category = request_features.TaskClass the request was classified
+    # as; policy_target = what routing_policy.yaml said; resolved_target = what
+    # was actually called; decision_reason = why they differ (if they do).
+    # Metadata-only: short identifiers, never prompt text (see _decision_field).
+    ("prompt_category", "TEXT"),
+    ("policy_target", "TEXT"),
+    ("resolved_target", "TEXT"),
+    ("decision_reason", "TEXT"),
 ]
+
+# Upper bound on a decision field. These are identifiers ("code-gen",
+# "groq/llama-3.3-70b"), so anything longer is a bug or an attempt to smuggle
+# prompt text into telemetry.
+_MAX_DECISION_LEN = 64
+
+# Identifiers only: letters, digits and the separators a category name, model
+# id or reason code actually uses. Prose (i.e. prompt text) never matches, so a
+# caller that hands us a prompt gets nothing recorded instead of a truncated
+# copy of it - truncation alone would still leak the first 64 characters.
+_DECISION_VALUE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+
+_DECISION_FIELDS = (
+    "prompt_category",
+    "policy_target",
+    "resolved_target",
+    "decision_reason",
+)
+
+
+def _decision_field(value: Any) -> Optional[str]:
+    """Return `value` if it is a short identifier, else None.
+
+    Anything that is not a single identifier-shaped token (spaces, newlines,
+    quotes, braces - all the shapes prompt text comes in) is dropped rather
+    than stored, so these columns cannot become a prompt-body side channel.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()[:_MAX_DECISION_LEN]
+    if not _DECISION_VALUE_RE.fullmatch(text):
+        return None
+    return text
+
+
+def routing_decision_metadata(
+    prompt_category: Any = None,
+    policy_target: Any = None,
+    resolved_target: Any = None,
+    decision_reason: Any = None,
+) -> Dict[str, str]:
+    """Build the metadata fragment the dispatch hook (#1413) stashes.
+
+    Merge it into ``litellm_params["metadata"]``; :meth:`TelemetryLogger._enqueue`
+    copies whatever survives sanitising into the decision columns. Unset or
+    unusable values are dropped rather than written as empty strings.
+    """
+    out: Dict[str, str] = {}
+    for key, value in zip(
+        _DECISION_FIELDS,
+        (prompt_category, policy_target, resolved_target, decision_reason),
+    ):
+        clean = _decision_field(value)
+        if clean:
+            out[key] = clean
+    return out
 
 
 def init_db(db_path: str = DB_PATH) -> None:
@@ -179,6 +245,53 @@ def _stream_finish_reason(response_obj):
         return fin
     except Exception:
         return None
+
+
+class _Event(NamedTuple):
+    """One row for ``llm_events`` plus the prefix-cache side channel.
+
+    Field order is the INSERT column order; ``prefix_hash`` is carried last
+    because it feeds ``prefix_cache_state`` instead of a column. Named fields
+    replace the positional arithmetic this code used to do (which silently
+    shifted whenever a column was added - #1408).
+    """
+
+    request_id: Any
+    ts_start: float
+    ts_end: float
+    ts_first_token: Optional[float]
+    model: str
+    provider: str
+    stream: int
+    prompt_tokens: int
+    completion_tokens: int
+    ttft_ms: float
+    total_ms: float
+    tps: float
+    cost_usd: float
+    caller: str
+    agent_session: str
+    status: str
+    error: Optional[str]
+    concrete_provider: Optional[str]
+    concrete_model: Optional[str]
+    waited_for_429: int
+    wait_duration_s: float
+    cache_creation_tokens: int
+    cached_tokens: int
+    prompt_category: Optional[str]
+    policy_target: Optional[str]
+    resolved_target: Optional[str]
+    decision_reason: Optional[str]
+    prefix_hash: str
+
+    def to_row(self) -> tuple:
+        """The llm_events columns only (drops ``prefix_hash``)."""
+        return tuple(self)[:LLM_EVENT_COLUMN_COUNT]
+
+
+# llm_events has 27 columns: everything in _Event except prefix_hash.
+LLM_EVENT_COLUMN_COUNT = len(_Event._fields) - 1
 
 
 def _to_ms(t) -> float:
@@ -364,9 +477,16 @@ class TelemetryLogger(CustomLogger):
         # can upsert prefix_cache_state when the upstream returns cached
         # tokens. Absent on pre-Phase-2.A codepaths → no upsert performed.
         prefix_hash = metadata.get("prefix_hash") if isinstance(metadata, dict) else None
+        # #1414: routing-decision attribution, set by the dispatch hook (#1413)
+        # via routing_decision_metadata(). Absent until that hook runs, so every
+        # existing caller keeps writing NULLs here.
+        decision = {
+            key: _decision_field(metadata.get(key)) if isinstance(metadata, dict) else None
+            for key in _DECISION_FIELDS
+        }
         cost = getattr(response_obj, "_hidden_params", {}).get("response_cost", 0.0) if hasattr(response_obj, "_hidden_params") else 0.0
 
-        event = (
+        event = _Event(
             rid, start_ms / 1000.0, end_ms / 1000.0,
             (start_ms + ttft_ms) / 1000.0 if ttft_ms else None,
             model, str(provider), stream,
@@ -376,6 +496,8 @@ class TelemetryLogger(CustomLogger):
             concrete_provider, concrete_model,
             waited_for_429, wait_duration_s,
             int(cache_creation_tokens or 0), int(cached_tokens or 0),
+            decision["prompt_category"], decision["policy_target"],
+            decision["resolved_target"], decision["decision_reason"],
             prefix_hash or "",
         )
 
@@ -428,22 +550,20 @@ class TelemetryLogger(CustomLogger):
             # then upsert prefix_cache_state when the upstream returned
             # cached tokens for that prefix. POSTGRES-style UPSERT via
             # INSERT OR REPLACE (sqlite native).
-            llm_rows = [ev[:-1] for ev in batch]
+            llm_rows = [ev.to_row() for ev in batch]
             cache_rows = []
             now_ts = int(time.time())
             for ev in batch:
-                cache_creation_tokens = ev[-3]
-                cached_tokens = ev[-2]
-                prefix_hash = ev[-1]
-                if prefix_hash and (cached_tokens or cache_creation_tokens):
-                    # ev layout (post-add): …, concrete_provider, concrete_model,
-                    # waited_for_429, wait_duration_s, cache_creation_tokens,
-                    # cached_tokens, prefix_hash. Use concrete pair when present
-                    # else fall back to (provider, model) legacy columns.
-                    cp = ev[17] or ev[5]
-                    cm = ev[18] or ev[4]
+                prefix_hash = ev.prefix_hash
+                if prefix_hash and (ev.cached_tokens or ev.cache_creation_tokens):
+                    # Use the concrete pair when present, else fall back to the
+                    # (provider, model) legacy columns.
+                    cp = ev.concrete_provider or ev.provider
+                    cm = ev.concrete_model or ev.model
                     if cp and cm:
-                        cache_rows.append((cp, cm, prefix_hash, now_ts, int(cached_tokens or 0)))
+                        cache_rows.append(
+                            (cp, cm, prefix_hash, now_ts, int(ev.cached_tokens or 0))
+                        )
             conn.executemany(
                 """INSERT INTO llm_events
                    (request_id, ts_start, ts_end, ts_first_token, model, provider, stream,
@@ -451,8 +571,9 @@ class TelemetryLogger(CustomLogger):
                     caller, agent_session, status, error,
                     concrete_provider, concrete_model,
                     waited_for_429, wait_duration_s,
-                    cache_creation_tokens, cached_tokens)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    cache_creation_tokens, cached_tokens,
+                    prompt_category, policy_target, resolved_target, decision_reason)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 llm_rows,
             )
             if cache_rows:
