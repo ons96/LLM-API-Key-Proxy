@@ -44,6 +44,7 @@ PYTEST_TARGETS = [
     "tests/test_propose_policy_integration.py",
     "tests/test_propose_policy_malformed.py",
     "tests/test_meta_loop.py",
+    "tests/test_meta_loop_config_surface.py",
 ]
 
 
