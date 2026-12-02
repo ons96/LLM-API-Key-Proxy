@@ -66,6 +66,16 @@ except ImportError as exc:
 
 logger = logging.getLogger("reorder_chains")
 
+# #1441: an empty chain must never reach the config. A single refusal is logged
+# and skipped; more than this fraction of the file aborts before the write, so
+# a ranker regression cannot ship a gutted config and systemd sees a non-zero
+# exit instead of a successful partial write.
+EMPTY_CHAIN_ABORT_RATIO = 0.2
+
+
+class EmptyChainAbort(RuntimeError):
+    """Too many chains came back empty; the config was not written."""
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -676,6 +686,7 @@ def reorder_config(
 
     log_lines: List[str] = [log_lines_intro]
     reordered_count = 0
+    refused_empty = 0
 
     for model_id, model_cfg in virtual_models.items():
         chain = model_cfg.get("fallback_chain", [])
@@ -685,6 +696,12 @@ def reorder_config(
                 if not blocked_reason(c.get("provider", ""), c.get("model", ""), policy)
             ]
         if not chain:
+            if model_cfg.get("fallback_chain"):
+                logger.warning(
+                    "%s: every entry removed by policy; keeping original chain",
+                    model_id,
+                )
+                log_lines.append(f"[{model_id}] ALL BLOCKED — kept original chain")
             continue
         original_order = [(c.get("provider"), c.get("model")) for c in chain]
         if use_u_formula:
@@ -739,6 +756,19 @@ def reorder_config(
                 log_lines.append(f"[{model_id}] free-baseline demotions:")
                 log_lines.extend(f"  {line}" for line in baseline_logs)
 
+        if not new_chain:
+            refused_empty += 1
+            logger.warning(
+                "%s: ranker returned an empty chain; keeping original %d entries",
+                model_id,
+                len(chain),
+            )
+            log_lines.append(
+                f"[{model_id}] REFUSED empty chain — kept original "
+                f"({len(chain)} entries)"
+            )
+            continue
+
         new_order = [(c.get("provider"), c.get("model")) for c in new_chain]
         if new_order != original_order:
             reordered_count += 1
@@ -747,6 +777,17 @@ def reorder_config(
             log_lines.append(f"[{model_id}] unchanged ({len(chain)} entries):")
         log_lines.extend(reasons)
         model_cfg["fallback_chain"] = new_chain
+
+    total_models = len(virtual_models)
+    if (
+        refused_empty >= 2
+        and total_models
+        and refused_empty / total_models > EMPTY_CHAIN_ABORT_RATIO
+    ):
+        raise EmptyChainAbort(
+            f"{refused_empty}/{total_models} virtual models produced an empty "
+            f"chain; refusing to write {config_path}"
+        )
 
     # #405: inject policy-fixed virtual models (e.g. safe-coding via PrivAiTe)
     # from a separate static file so the telemetry rebuild never clobbers them.
@@ -867,17 +908,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("config not found: %s", args.config)
         return 1
 
-    total, reordered, log_lines = reorder_config(
-        config_path=args.config,
-        telemetry_db=args.telemetry_db,
-        window_h=args.window_h,
-        min_samples=args.min_samples,
-        max_tps=args.max_tps,
-        max_ttft_ms=args.max_ttft_ms,
-        dry_run=args.dry_run,
-        use_u_formula=args.use_u_formula,
-        tier_config_path=args.tier_config,
-    )
+    try:
+        total, reordered, log_lines = reorder_config(
+            config_path=args.config,
+            telemetry_db=args.telemetry_db,
+            window_h=args.window_h,
+            min_samples=args.min_samples,
+            max_tps=args.max_tps,
+            max_ttft_ms=args.max_ttft_ms,
+            dry_run=args.dry_run,
+            use_u_formula=args.use_u_formula,
+            tier_config_path=args.tier_config,
+        )
+    except EmptyChainAbort as exc:
+        logger.error("%s", exc)
+        return 3
 
     for line in log_lines:
         print(line)
