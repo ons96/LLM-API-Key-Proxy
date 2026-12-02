@@ -30,6 +30,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CODEOWNERS_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
 BOT_SUFFIX = "[bot]"
 
+# gh exits non-zero on an unknown --json field, which made the review lookup
+# fail and every protected-path PR stay red. Only list fields gh accepts.
+GH_VIEW_FIELDS = "reviews,author"
+
 
 def protected_patterns(path: Path = CODEOWNERS_PATH) -> List[str]:
     """Read the protected path patterns from CODEOWNERS."""
@@ -101,6 +105,11 @@ def gh_json(args: Sequence[str]) -> object | None:
         check=False,
     )
     if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        print(
+            f"protected paths: gh {' '.join(args)} failed: {detail}",
+            file=sys.stderr,
+        )
         return None
     try:
         return json.loads(result.stdout)
@@ -110,9 +119,7 @@ def gh_json(args: Sequence[str]) -> object | None:
 
 def human_approved(pr_number: str) -> bool:
     """Return True when a human (not the PR author, not a bot) approved."""
-    payload = gh_json(
-        ["pr", "view", pr_number, "--json", "reviews,author,authorAssociation"]
-    )
+    payload = gh_json(["pr", "view", pr_number, "--json", GH_VIEW_FIELDS])
     if not isinstance(payload, dict):
         return False
     author = str((payload.get("author") or {}).get("login", ""))
