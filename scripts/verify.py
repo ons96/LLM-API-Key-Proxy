@@ -129,3 +129,5 @@ def main(argv: List[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+
+# protection probe (#1439): throwaway line, never merged
