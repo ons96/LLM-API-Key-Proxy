@@ -1,0 +1,24 @@
+# Offline replay price table (#1418).
+#
+# USD per 1M tokens, keyed by the same target strings the routing policy
+# uses ("provider/model" or a virtual-model id). The replay projects a route
+# cost from the recorded token counts; a target that is missing here counts
+# as "unpriced" and shows up in the scorecard's unpriced_rate.
+#
+# Values are reference list prices used only for offline projection. The
+# gateway itself runs on free tiers, so a 0.0 entry means "no spend".
+version: 1
+
+prices:
+  default:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  groq/llama-3.3-70b:
+    input_per_mtok: 0.59
+    output_per_mtok: 0.79
+  cerebras/llama-3.1-8b:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  google/gemini-2.5-flash:
+    input_per_mtok: 0.30
+    output_per_mtok: 2.50
