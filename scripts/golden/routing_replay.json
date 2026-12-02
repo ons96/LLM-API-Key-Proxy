@@ -145,5 +145,58 @@
       "prompt": "prove this step by step",
       "expected": "deep-reasoning-a"
     }
-  ]
+  ],
+  "chain_replay": {
+    "description": "Traces replayed against the live config/virtual_models.yaml (#1440). Each trace pins a virtual model and its capability; min_chain_entries is the fewest distinct candidates a chain may keep. A chain reduced below that has lost its fallback and fails the replay. Regenerating this block requires human review.",
+    "min_chain_entries": 2,
+    "traces": [
+      {
+        "name": "coding-elite-implement",
+        "virtual_model": "coding-elite",
+        "capability": "code_implement",
+        "prompt": "implement the parser",
+        "phase": "implement",
+        "context_tokens": 8000
+      },
+      {
+        "name": "coding-free-general",
+        "virtual_model": "coding-free",
+        "capability": "fast_general",
+        "prompt": "hello there"
+      },
+      {
+        "name": "chat-smart-tool-call",
+        "virtual_model": "chat-smart",
+        "capability": "fast_tool",
+        "prompt": "call the tool",
+        "tools": true
+      },
+      {
+        "name": "agent-oracle-verify",
+        "virtual_model": "agent-oracle",
+        "capability": "code_verify",
+        "prompt": "check the parser",
+        "phase": "verify"
+      },
+      {
+        "name": "title-fast-short",
+        "virtual_model": "title-fast",
+        "capability": "fast_general",
+        "prompt": "write a title"
+      },
+      {
+        "name": "auto-shortest-chain",
+        "virtual_model": "auto",
+        "capability": "fast_general",
+        "prompt": "hello"
+      },
+      {
+        "name": "safe-coding-local",
+        "virtual_model": "safe-coding",
+        "capability": "code_debug",
+        "prompt": "debug the parser locally",
+        "phase": "debug"
+      }
+    ]
+  }
 }

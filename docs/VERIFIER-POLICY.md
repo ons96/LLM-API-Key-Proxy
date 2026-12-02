@@ -42,6 +42,16 @@ and diffs the outcome against the pinned expectations. The script never
 regenerates expectations; changing the golden file is a human-reviewed change
 because the golden file is protected.
 
+It also replays a second set of traces against the live
+`config/virtual_models.yaml`, the one file the meta-loop may rewrite (#1440).
+Each `chain_replay` trace pins a virtual model, its capability, and
+`min_chain_entries`: the fewest distinct candidates that chain may keep. A
+trace fails when the virtual model disappeared, when its chain fell below the
+pinned minimum (a chain reduced to one entry no longer has a fallback), or when
+the router selects a model that is not in the configured chain. Without this,
+a config edit could not change any replay outcome, because the synthetic
+deployments in the golden file never read the config.
+
 ## Quality floor
 
 `scripts/quality_floor.py` verifies that every virtual model keeps a valid
@@ -49,3 +59,31 @@ intelligence floor (`I_floor` in `config/tier_config.yaml`) and that every
 chain keeps at least one candidate meeting that floor whenever benchmark data
 exists. Chains without any benchmark row are reported as unverified, not
 failed: unknown quality is not low quality.
+
+Wholesale unknown is a failure. Two declared minimums guard the difference:
+
+- `MIN_BENCHMARK_COVERAGE` (5%): the share of configured chain entries that
+  have benchmark data. A rankings file that stops grounding the chains fails.
+- `MAX_UNVERIFIED_CHAIN_SHARE` (50%): the share of chains with no benchmark
+  data at all. A config whose chains were gutted keeps almost no verifiable
+  chain, so this is what catches it.
+
+Both are calibrated against the committed config (27/343 entries benchmarked
+= 7.9%, 4/18 chains unverified) and the gutted-config fixture in
+`tests/test_gutted_config.py` (16/18 chains unverified).
+
+## Regression test
+
+`tests/test_gutted_config.py` regenerates a copy of the config with every
+chain cut to one entry and asserts that the replay, the quality floor, and
+`scripts/verify.py` all exit non-zero on it, while the committed config still
+exits 0. `scripts/verify.py --config PATH` exists only so that test can point
+the config-dependent stages at the fixture; CI always runs against the
+committed config.
+
+## Branch protection
+
+`main` requires the `verifier` and `protected-paths` checks, one approving
+review, and up-to-date branches. `enforce_admins` is on, so the rule applies to
+the repository owner as well; a change to the verifier therefore needs a
+reviewer other than the pull request author.
