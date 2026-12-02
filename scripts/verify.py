@@ -39,6 +39,7 @@ PYTEST_TARGETS = [
     "tests/test_configuration.py",
     "tests/test_cooldown_policy.py",
     "tests/test_verifier_contract.py",
+    "tests/test_protected_paths_gate.py",
 ]
 
 

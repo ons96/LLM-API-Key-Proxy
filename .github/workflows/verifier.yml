@@ -8,6 +8,12 @@ name: Verifier
 on:
   pull_request:
     branches: [main]
+  # Re-run when a review is submitted so an approval lands on the current head
+  # without an extra push. Without this the protected-paths gate reads the
+  # review list at run time, but nothing re-runs after the approval arrives,
+  # so a protected-path PR stays red on a stale result (#1439).
+  pull_request_review:
+    types: [submitted]
   push:
     branches: [main]
   workflow_dispatch:
