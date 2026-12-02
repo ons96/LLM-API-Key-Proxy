@@ -1,0 +1,36 @@
+name: Meta-loop Config Surface Guard
+
+# Only loop-created branches are constrained to config/.
+#
+# The guard exists to stop the meta-loop from retuning anything but config/,
+# so it is scoped to the branches the loop opens (`.github/workflows/
+# meta-loop-nightly.yml` pushes `meta-loop/proposal-*`). Applying it to every
+# pull request would fail harmlessly but permanently on ordinary work: any PR
+# that touches code, tests or CI is outside the config surface by definition,
+# including the one that adds this guard.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guard-config-surface:
+    name: Guard meta-loop config surface
+    runs-on: ubuntu-latest
+    if: >-
+      startsWith(github.head_ref, 'meta-loop/') ||
+      startsWith(github.head_ref, 'reorder-proposal')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run config surface guard (pull_request)
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/config-surface-guard
+        with:
+          base: origin/main
+          head: ${{ github.event.pull_request.head.sha }}
