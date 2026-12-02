@@ -53,6 +53,9 @@ C_OPP_CAP = 100.0
 # One-time-credit provider K constant (scarce, preserve for complex tasks).
 ONE_TIME_K = 10.0
 
+# Loop policy config path (cost ceiling, canary, rollback).
+DEFAULT_LOOP_POLICY = _REPO_ROOT / "config" / "loop_policy.yaml"
+
 
 @dataclass
 class BenchmarkScore:
@@ -81,6 +84,64 @@ class TierConfig:
     I_floor: float = 0.30
     n_out_tokens: int = 4000
     purpose: str = "coding"
+
+
+@dataclass
+class LoopPolicy:
+    """Loop policy: cost ceiling, canary, rollback settings."""
+
+    cost_ceiling_enabled: bool = True
+    cost_ceiling_max_c_opp: float = 10.0
+    cost_ceiling_per_model: Dict[str, float] = None  # type: ignore
+
+    canary_enabled: bool = True
+    canary_window_minutes: int = 30
+    canary_min_samples: int = 50
+    canary_fallback_rate_increase: float = 0.10
+    canary_error_rate_increase: float = 0.05
+
+    rollback_max_backups: int = 10
+    rollback_prune_on_write: bool = True
+
+    def __post_init__(self):
+        if self.cost_ceiling_per_model is None:
+            self.cost_ceiling_per_model = {}
+
+    def get_cost_ceiling(self, virtual_model: str) -> float:
+        """Get cost ceiling for a virtual model, with global default."""
+        return self.cost_ceiling_per_model.get(virtual_model, self.cost_ceiling_max_c_opp)
+
+
+def load_loop_policy(config_path: Path = DEFAULT_LOOP_POLICY) -> LoopPolicy:
+    """Load loop_policy.yaml. Returns LoopPolicy with defaults if missing."""
+    if not config_path.exists():
+        logger.warning("loop_policy not found at %s; using defaults", config_path)
+        return LoopPolicy()
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(f"PyYAML required: {exc}") from exc
+    with config_path.open("r") as f:
+        raw = yaml.safe_load(f) or {}
+    cost = raw.get("cost_ceiling", {})
+    canary = raw.get("canary", {})
+    rollback = raw.get("rollback", {})
+    return LoopPolicy(
+        cost_ceiling_enabled=cost.get("enabled", True),
+        cost_ceiling_max_c_opp=float(cost.get("max_c_opp", 10.0)),
+        cost_ceiling_per_model=cost.get("per_model", {}),
+        canary_enabled=canary.get("enabled", True),
+        canary_window_minutes=int(canary.get("window_minutes", 30)),
+        canary_min_samples=int(canary.get("min_samples", 50)),
+        canary_fallback_rate_increase=float(
+            canary.get("thresholds", {}).get("fallback_rate_increase", 0.10)
+        ),
+        canary_error_rate_increase=float(
+            canary.get("thresholds", {}).get("error_rate_increase", 0.05)
+        ),
+        rollback_max_backups=int(rollback.get("max_backups", 10)),
+        rollback_prune_on_write=rollback.get("prune_on_write", True),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +427,8 @@ def rank_chain(
     tier: TierConfig,
     penalty_floor: float = 0.5,
     pins: Optional[List[Dict]] = None,
+    loop_policy: Optional[LoopPolicy] = None,
+    virtual_model: str = "",
 ) -> Tuple[List[Dict], List[RankReason]]:
     """Rank one fallback chain via U formula. Returns (ranked_chain, reasons).
 
@@ -378,6 +441,9 @@ def rank_chain(
     order (mirroring reorder_chains.reorder_chain); the remainder is
     ranked by U. Pins referencing entries absent from the chain are
     ignored.
+
+    Cost ceiling (#1424): if loop_policy is provided and cost_ceiling_enabled,
+    entries with C_opp > ceiling are excluded from the chain entirely.
     """
     pin_keys = {(p.get("provider"), p.get("model")) for p in (pins or [])}
     pinned: List[Tuple[int, Dict]] = []
@@ -402,6 +468,16 @@ def rank_chain(
 
         I = compute_intelligence(model, tier.purpose, benchmark)
         c_opp = compute_opportunity_cost(provider, categories)
+
+        # Cost ceiling: reject candidates exceeding max C_opp before scoring.
+        if loop_policy and loop_policy.cost_ceiling_enabled:
+            ceiling = loop_policy.get_cost_ceiling(virtual_model)
+            if c_opp > ceiling:
+                logger.debug(
+                    "Cost ceiling: excluding %s/%s (C_opp=%.2f > %.2f)",
+                    provider, model, c_opp, ceiling
+                )
+                continue
         ttft_ms = getattr(stat, "avg_ttft_ms", None) if stat else None
         tps = getattr(stat, "avg_tps", None) if stat else None
         T = compute_latency(ttft_ms, tps, tier.n_out_tokens)
