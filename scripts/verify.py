@@ -129,3 +129,5 @@ def main(argv: List[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+
+# probe: bot approval check (#1439 follow-up)
