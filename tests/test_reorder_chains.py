@@ -23,6 +23,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Dict, List, Tuple
+from unittest import mock
 
 # Make scripts/ importable
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +43,7 @@ _spec.loader.exec_module(reorder_chains)
 
 from reorder_chains import (  # type: ignore
     ChainEntry,
+    EmptyChainAbort,
     TelemetryStat,
     compute_composite,
     is_probe_row,
@@ -49,6 +51,9 @@ from reorder_chains import (  # type: ignore
     reorder_chain,
     reorder_config,
 )
+
+sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+import rank_models  # type: ignore  # noqa: E402
 
 
 def _make_telemetry_db(db_path: Path, rows: List[Dict]) -> None:
@@ -547,6 +552,112 @@ class TestLoadTelemetry(unittest.TestCase):
         self.assertFalse(is_probe_row(200, 5.0))    # big completion at low tps
         self.assertFalse(is_probe_row(20, None))    # no tps data
         self.assertFalse(is_probe_row(47, 5.0))     # just above token threshold
+
+
+class TestEmptyChainGuards(unittest.TestCase):
+    """#1441: an empty chain must never be written to the live config."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="reorder_guard_")
+        self.config_path = Path(self.tmpdir) / "virtual_models.yaml"
+        self.db_path = str(Path(self.tmpdir) / "missing-telemetry.db")
+        reorder_chains.STATIC_VIRTUAL_MODELS_PATH = Path(self.tmpdir) / "static_missing.yaml"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _config(self, n: int) -> None:
+        _make_config(
+            self.config_path,
+            {
+                f"vm-{i}": {
+                    "description": "test",
+                    "fallback_chain": [
+                        {"provider": "p1", "model": "m1", "priority": 1},
+                        {"provider": "p2", "model": "m2", "priority": 2},
+                    ],
+                }
+                for i in range(n)
+            },
+        )
+
+    def _ranker_returning_empty(self):
+        rm = mock.Mock()
+        rm.load_tier_config.return_value = {}
+        rm.load_benchmark_scores.return_value = {}
+        rm.load_provider_categories.return_value = {}
+        rm.get_tier.return_value = object()
+        rm.rank_chain.return_value = ([], [])
+        return rm
+
+    def _reorder(self, **kwargs):
+        return reorder_config(
+            self.config_path,
+            self.db_path,
+            window_h=24,
+            min_samples=5,
+            max_tps=3000.0,
+            max_ttft_ms=30000.0,
+            dry_run=False,
+            **kwargs,
+        )
+
+    def test_single_empty_chain_refused_and_original_kept(self):
+        import yaml
+
+        self._config(1)
+        with mock.patch.object(
+            reorder_chains, "_get_rank_models",
+            return_value=self._ranker_returning_empty(),
+        ):
+            total, reordered, log = self._reorder(use_u_formula=True)
+        self.assertEqual(total, 1)
+        self.assertEqual(reordered, 0)
+        self.assertTrue(any("REFUSED empty chain" in line for line in log), log)
+        chain = yaml.safe_load(self.config_path.read_text())["virtual_models"][
+            "vm-0"
+        ]["fallback_chain"]
+        self.assertEqual(len(chain), 2)
+
+    def test_majority_empty_aborts_without_writing(self):
+        self._config(3)
+        before = self.config_path.read_bytes()
+        with mock.patch.object(
+            reorder_chains, "_get_rank_models",
+            return_value=self._ranker_returning_empty(),
+        ):
+            with self.assertRaises(EmptyChainAbort):
+                self._reorder(use_u_formula=True)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        backups = list(self.config_path.parent.glob("virtual_models.yaml.bak-*"))
+        self.assertEqual(backups, [])
+
+    def test_no_provider_db_does_not_empty_chains(self):
+        """Real ranker, categories={} (no provider DB): chains stay populated."""
+        import yaml
+
+        self._config(2)
+        real = reorder_chains._get_rank_models()
+        no_cats = mock.Mock(wraps=real)
+        no_cats.load_provider_categories.return_value = {}
+        with mock.patch.object(
+            reorder_chains, "_get_rank_models", return_value=no_cats
+        ):
+            total, _reordered, log = self._reorder(use_u_formula=True)
+        self.assertEqual(total, 2)
+        self.assertTrue(any("cats=0" in line for line in log), log)
+        vms = yaml.safe_load(self.config_path.read_text())["virtual_models"]
+        empty = [k for k, v in vms.items() if not v.get("fallback_chain")]
+        self.assertEqual(empty, [])
+
+    def test_unknown_categories_cost_is_not_paid(self):
+        """No provider DB means unknown, not paid (#1441 acceptance 2)."""
+        self.assertEqual(rank_models.compute_opportunity_cost("anything", {}), 1.0)
+        paid = rank_models.ProviderCategory("paid_one", "paid", 0, 0)
+        self.assertEqual(
+            rank_models.compute_opportunity_cost("paid_one", {"paid_one": paid}),
+            rank_models.C_OPP_CAP,
+        )
 
 
 if __name__ == "__main__":
