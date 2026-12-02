@@ -130,3 +130,5 @@ def main(argv: List[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+
+# probe 2: approval must re-run the gate without a manual rerun
