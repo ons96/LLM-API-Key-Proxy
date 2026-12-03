@@ -89,13 +89,24 @@ jobs:
           path: config/meta_loop/proposal.json
           retention-days: 7
 
+      # A rejected proposal is a normal outcome that routes to a draft PR, not a
+      # broken run, so this step must not fail the job. A verify that crashes
+      # still fails: the next step requires the report it would have written.
       - name: Verify proposed config
         id: verify
+        continue-on-error: true
         run: |
           python scripts/meta_loop.py verify \
             --config config/virtual_models.yaml \
             --router-config config/router_config.yaml \
             --report config/meta_loop/verification.json
+
+      - name: Require a verification report
+        run: |
+          if [ ! -s config/meta_loop/verification.json ]; then
+            echo "verify wrote no report; treating as a broken run" >&2
+            exit 1
+          fi
 
       - name: Upload verification artifact
         uses: actions/upload-artifact@v4
