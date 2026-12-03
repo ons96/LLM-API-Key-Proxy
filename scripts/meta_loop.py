@@ -73,8 +73,25 @@ def _latency_score(avg_latency_ms: float) -> float:
     return 1.0 / (1.0 + (avg_latency_ms / 10000.0))
 
 
-def _composite(success_rate: float, avg_latency_ms: float) -> float:
-    return round(0.8 * success_rate + 0.2 * _latency_score(avg_latency_ms), 6)
+def _composite(
+    success_rate: float,
+    avg_latency_ms: float,
+    usd_per_mtok: Optional[float] = None,
+) -> float:
+    """Quality score, with a penalty for models that actually cost money.
+
+    Free and unpriced models score exactly as they did before: this is a
+    free-tier gateway, so reweighting quality against cost for everyone would
+    move every chain for no benefit. A priced model instead pays a factor of
+    ``1 / (1 + usd_per_mtok)`` -- $1 per 1M tokens halves the score -- so it
+    has to be genuinely better to outrank a free peer rather than merely
+    faster. Unpriced is not penalised: we do not know the price, and the
+    scorecard's unpriced_rate already flags the gap.
+    """
+    score = 0.8 * success_rate + 0.2 * _latency_score(avg_latency_ms)
+    if usd_per_mtok and usd_per_mtok > 0:
+        score /= 1.0 + float(usd_per_mtok)
+    return round(score, 6)
 
 
 def _model_entry(
@@ -272,7 +289,6 @@ def aggregate(
         entry["success_rate"] = round(
             entry["successes"] / entry["samples"] if entry["samples"] else 0.0, 6
         )
-        entry["score"] = _composite(entry["success_rate"], entry["avg_latency_ms"])
         entry.setdefault("prompt_tokens", 0)
         entry.setdefault("completion_tokens", 0)
         if table is None:
@@ -291,6 +307,16 @@ def aggregate(
             cost_total += entry["cost_usd"] or 0.0
         else:
             unpriced_models += 1
+        # Blended unit price, not total spend: total spend would penalise a
+        # model for being popular rather than for being expensive.
+        tokens = entry["prompt_tokens"] + entry["completion_tokens"]
+        if entry["priced"] and not entry["free"] and tokens > 0:
+            entry["usd_per_mtok"] = round(entry["cost_usd"] * 1_000_000 / tokens, 6)
+        else:
+            entry["usd_per_mtok"] = None
+        entry["score"] = _composite(
+            entry["success_rate"], entry["avg_latency_ms"], entry["usd_per_mtok"]
+        )
 
     scorecard = {
         "generated_at": _now_iso(),
@@ -332,16 +358,18 @@ def render_scorecard_markdown(scorecard: Dict[str, Any]) -> str:
         f"- unpriced_rate: {scorecard.get('unpriced_rate')} "
         f"({scorecard.get('unpriced_models')} of {len(scorecard.get('models') or {})} models unpriced)",
         "",
-        "| provider/model | samples | success_rate | avg_latency_ms | score | cost_usd | priced |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| provider/model | samples | success_rate | avg_latency_ms | score | cost_usd | usd_per_mtok | priced |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, entry in scorecard.get("models", {}).items():
         cost = entry.get("cost_usd")
+        unit = entry.get("usd_per_mtok")
         priced = "free" if entry.get("free") else ("yes" if entry.get("priced") else "unpriced")
         lines.append(
             f"| {key} | {entry['samples']} | {entry['success_rate']} | "
             f"{entry['avg_latency_ms']} | {entry['score']} | "
-            f"{'null' if cost is None else cost} | {priced} |"
+            f"{'null' if cost is None else cost} | "
+            f"{'null' if unit is None else unit} | {priced} |"
         )
     if not scorecard.get("models"):
         lines.append("| _no telemetry_ | 0 | - | - | - | - | - |")
