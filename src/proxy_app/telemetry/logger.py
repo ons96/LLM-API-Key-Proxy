@@ -268,7 +268,7 @@ class _Event(NamedTuple):
     ttft_ms: float
     total_ms: float
     tps: float
-    cost_usd: float
+    cost_usd: Optional[float]
     caller: str
     agent_session: str
     status: str
@@ -484,7 +484,12 @@ class TelemetryLogger(CustomLogger):
             key: _decision_field(metadata.get(key)) if isinstance(metadata, dict) else None
             for key in _DECISION_FIELDS
         }
-        cost = getattr(response_obj, "_hidden_params", {}).get("response_cost", 0.0) if hasattr(response_obj, "_hidden_params") else 0.0
+        hidden = getattr(response_obj, "_hidden_params", None)
+        raw_cost = hidden.get("response_cost") if isinstance(hidden, dict) else None
+        # #1415: a call that reports no cost stores NULL, not 0.0, so "unpriced"
+        # stays distinguishable from "genuinely free" in a single query. A
+        # reported 0.0 (free tier) is preserved as 0.0.
+        cost = None if raw_cost is None else float(raw_cost)
 
         event = _Event(
             rid, start_ms / 1000.0, end_ms / 1000.0,
@@ -492,7 +497,7 @@ class TelemetryLogger(CustomLogger):
             model, str(provider), stream,
             int(prompt_tokens or 0), int(completion_tokens or 0),
             float(ttft_ms), float(total_ms), float(tps),
-            float(cost or 0.0), caller, agent_session, status, error,
+            cost, caller, agent_session, status, error,
             concrete_provider, concrete_model,
             waited_for_429, wait_duration_s,
             int(cache_creation_tokens or 0), int(cached_tokens or 0),
