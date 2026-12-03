@@ -220,6 +220,7 @@ jobs:
           done
           echo "no parked runs found; the PR's checks may already be running"
 
+      - name: Final summary
         run: |
           RESULT="${{ steps.commit.outputs.result || 'unknown' }}"
           echo "## Meta-loop Run Summary" >> $GITHUB_STEP_SUMMARY
