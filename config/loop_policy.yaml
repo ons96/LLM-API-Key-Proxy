@@ -1,0 +1,38 @@
+# Loop policy for the meta-loop (#1424).
+#
+# DECLARED, NOT YET ENFORCED. reorder_chains.py does not read this file yet:
+# wiring the ceiling and the canary into the 30-minute timer is the remaining
+# half of #1424. Until then this file records the intended policy so the
+# wiring has one source of truth, and changing it cannot change behaviour.
+
+# Cost ceiling: maximum allowed opportunity cost (C_opp) for chain candidates.
+# Candidates with C_opp > ceiling are excluded from fallback chains.
+# C_opp scale: free_unlimited/no_key=1.0, free_daily<=2.0, free_one_time=5.0, paid=100.0
+cost_ceiling:
+  enabled: true
+  max_c_opp: 10.0  # Allow free tiers, reject paid (C_opp=100) and scarce one-time (C_opp=5)
+  # Per-virtual-model overrides (optional)
+  per_model:
+    coding-elite: 100.0   # Elite tier can use paid as last resort
+    chat-elite: 100.0
+    # coding-fast: 2.0    # Fast tier: only free_unlimited/free_daily
+    # chat-fast: 2.0
+
+# Canary: new config active for bounded window with auto-revert on regression.
+canary:
+  enabled: true
+  window_minutes: 30     # Must match reorder-chains.timer interval (30 min)
+  metrics:
+    - fallback_rate      # Fraction of requests that fall back to next provider
+    - error_rate         # Fraction of requests returning 5xx/429
+  thresholds:
+    fallback_rate_increase: 0.10   # Revert if fallback rate increases >10pp
+    error_rate_increase: 0.05      # Revert if error rate increases >5pp
+  # Minimum samples required in canary window to trigger revert
+  min_samples: 50
+
+# Rollback: one-command restore from timestamped .bak files.
+# (Implemented in scripts/rollback_config.py)
+rollback:
+  max_backups: 10        # Max .bak files to retain per config (oldest pruned)
+  prune_on_write: true   # Prune old backups when creating new one
