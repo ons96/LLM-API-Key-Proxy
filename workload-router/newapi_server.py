@@ -25,8 +25,8 @@ from model_management import (
 )
 from provider_adapter import ProviderError
 from provider_status import ProviderStatusError, ProviderStatusStore
-from quota_ledger import QuotaLedger, token_count
-from route_policy import input_token_bound
+from quota_ledger import QuotaLedger, nonnegative, token_count
+from route_policy import Weights, input_token_bound
 from router_state import RouterState
 
 
@@ -291,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path == "/v1/router/diagnostics":
             self.send_json(200, {**self.server.runtime.ledger.diagnostics(),
-                                 "free_only": self.server.runtime.free_only})
+                                 **self.server.runtime.catalog_audit()})
         else:
             self.send_json(404, {"error": "not found"})
 
@@ -369,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                              "/v1/responses", "/v1/embeddings",
                              "/v1/model/parse-command", "/v1/cost-estimate",
                              "/v1/token-count", "/v1/model/switch",
-                             "/v1/model/detect-intent"}:
+                             "/v1/model/detect-intent", "/v1/router/outcome"}:
             self.send_json(404, {"error": "not found"})
             return
         stream = None
@@ -429,6 +429,30 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
             runtime = self.server.runtime
+            if self.path == "/v1/router/outcome":
+                attempt_id = payload.get("attempt_id")
+                grade = payload.get("grade")
+                verdict = payload.get("verdict")
+                if not isinstance(attempt_id, str) or not attempt_id:
+                    raise ValueError("invalid attempt_id")
+                if not isinstance(verdict, str):
+                    raise ValueError("invalid grade or verdict")
+                # Protocol section 6: no-oracle clients may omit `grade` when
+                # reporting `unknown`; it is never a pass.
+                if grade is None and verdict == "unknown":
+                    grade = False
+                if not isinstance(grade, bool):
+                    raise ValueError("invalid grade or verdict")
+                # The client owns verification, so it also owns the only
+                # measurement of how long verification took.
+                oracle_ms = payload.get("duration_ms")
+                if oracle_ms is not None and (
+                    isinstance(oracle_ms, bool) or not isinstance(oracle_ms, (int, float))
+                ):
+                    raise ValueError("invalid duration_ms")
+                runtime.ledger.grade_attempt(attempt_id, grade, verdict, oracle_ms)
+                self.send_json(200, {"recorded": "graded", "attempt_id": attempt_id})
+                return
             if self.path == "/v1/cost-estimate":
                 model = payload.get("model")
                 if not isinstance(model, str) or not model:
@@ -470,7 +494,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, responses_object(result.decision_id, prepared.model,
                                                          result.completion, int(time.time())),
                                    {"X-Router-Deployment": result.route.route_id,
-                                    "X-Router-Decision": result.decision_id})
+                                    "X-Router-Decision": result.decision_id,
+                                    "X-Router-Attempt-Id": result.decision_id})
                 return
             prepared = prepare(payload, self.headers.get("X-Session-Id", ""),
                                self.headers.get("X-Route-Step", ""),
@@ -493,6 +518,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.send_header("X-Router-Deployment", stream.route.route_id)
                 self.send_header("X-Router-Decision", stream.identity)
+                self.send_header("X-Router-Attempt-Id", stream.identity)
                 self.end_headers()
                 self.response_committed = True
                 self.close_connection = True
@@ -512,7 +538,8 @@ class Handler(BaseHTTPRequestHandler):
                 if result.completion.usage is not None:
                     body["usage"] = result.completion.usage
                 self.send_json(200, body, {"X-Router-Deployment": result.route.route_id,
-                                           "X-Router-Decision": result.decision_id})
+                                           "X-Router-Decision": result.decision_id,
+                                           "X-Router-Attempt-Id": result.decision_id})
         except (ValueError, TypeError, UnicodeError, RecursionError):
             if not self.response_committed:
                 self.send_json(400, {"error": "invalid JSON, model, step or request limits"})
@@ -521,7 +548,10 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {"X-Router-Error-Class": exc.error_class}
                 if exc.retry_after_seconds:
                     headers["Retry-After"] = str(max(1, int(exc.retry_after_seconds)))
-                self.send_json(503, {"error": "no feasible upstream", "error_class": exc.error_class}, headers)
+                status = (429 if exc.status_code == 429 or exc.error_class == "rate_limit"
+                          else 503)
+                error = "rate limited" if status == 429 else "no feasible upstream"
+                self.send_json(status, {"error": error, "error_class": exc.error_class}, headers)
         except sqlite3.Error:
             if not self.response_committed:
                 self.send_json(503, {"error": "sidecar state unavailable"})
@@ -556,6 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.send_header("X-Router-Deployment", stream.route.route_id)
         self.send_header("X-Router-Decision", identity)
+        self.send_header("X-Router-Attempt-Id", identity)
         self.end_headers()
         self.response_committed = True
         self.close_connection = True
@@ -698,8 +729,22 @@ def serve() -> None:
                 "provider status stale seconds")
             provider_status = ProviderStatusStore(status_path,
                                                   stale_after_seconds=stale_seconds)
+        # lambda_T is owner policy, so it only ever comes from config: unset
+        # keeps the profile defaults in Weights (0.003 coding / 0.001 chat).
+        # `allowance_seconds` is the same exchange rate from the quota side: how
+        # many seconds of waiting one whole provider allowance is worth.
+        policy: dict[str, float] = {}
+        lambda_t = os.environ.get("SIDECAR_LAMBDA_T", "").strip()
+        if lambda_t:
+            policy["time_value"] = nonnegative(float(lambda_t), "SIDECAR_LAMBDA_T")
+        allowance = os.environ.get("SIDECAR_ALLOWANCE_SECONDS", "").strip()
+        if allowance:
+            policy["allowance_seconds"] = nonnegative(
+                float(allowance), "SIDECAR_ALLOWANCE_SECONDS")
+        weights = Weights(**policy)
         runtime = Runtime(ledger, state, base_url, _env("NEWAPI_API_KEY"),
-                          free_only=env_flag("SIDECAR_FREE_ONLY", True))
+                          free_only=env_flag("SIDECAR_FREE_ONLY", True),
+                          weights=weights)
         _install_stop_handlers()
         with Server((os.environ.get("SIDECAR_HOST", "127.0.0.1"), int(_env("SIDECAR_PORT"))),
                     runtime, _env("SIDECAR_API_KEY"), embedding_aliases=aliases,
