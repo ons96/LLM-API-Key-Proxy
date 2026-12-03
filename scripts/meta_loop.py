@@ -195,15 +195,30 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
         model_col = "model"
         success_col = "success" if "success" in columns else None
         latency_col = "response_time_ms" if "response_time_ms" in columns else None
-        # Token columns feed the cost projection (#1416). Absent columns mean an
-        # older snapshot, which prices as zero tokens rather than guessing.
-        prompt_col = "prompt_tokens" if "prompt_tokens" in columns else None
-        completion_col = "completion_tokens" if "completion_tokens" in columns else None
+        # Token columns feed the cost projection (#1416). The live schema names
+        # them input_tokens/output_tokens; older snapshots and exports use
+        # prompt_tokens/completion_tokens. Absent columns read as zero tokens.
+        prompt_col = next(
+            (name for name in ("prompt_tokens", "input_tokens") if name in columns),
+            None,
+        )
+        completion_col = next(
+            (
+                name
+                for name in ("completion_tokens", "output_tokens")
+                if name in columns
+            ),
+            None,
+        )
+        recorded_cost_col = (
+            "cost_estimate_usd" if "cost_estimate_usd" in columns else None
+        )
         select = [provider_col, model_col]
         select.append(success_col if success_col else "1")
         select.append(latency_col if latency_col else "0")
         select.append(prompt_col if prompt_col else "0")
         select.append(completion_col if completion_col else "0")
+        select.append(recorded_cost_col if recorded_cost_col else "NULL")
         rows = []
         for row in conn.execute(f"SELECT {', '.join(select)} FROM {table}"):
             rows.append(
@@ -214,6 +229,7 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                     "response_time_ms": row[3] or 0,
                     "prompt_tokens": row[4] or 0,
                     "completion_tokens": row[5] or 0,
+                    "cost_estimate_usd": row[6],
                 }
             )
         return rows
@@ -274,6 +290,11 @@ def aggregate(
         entry["completion_tokens"] = entry.get("completion_tokens", 0) + int(
             row.get("completion_tokens") or 0
         )
+        recorded = row.get("cost_estimate_usd")
+        if recorded is not None:
+            entry["recorded_cost_usd"] = entry.get("recorded_cost_usd", 0.0) + float(
+                recorded
+            )
         latency = row.get("response_time_ms") or 0
         entry["avg_latency_ms"] = round(
             (entry["avg_latency_ms"] * (entry["samples"] - 1) + float(latency))
@@ -291,17 +312,28 @@ def aggregate(
         )
         entry.setdefault("prompt_tokens", 0)
         entry.setdefault("completion_tokens", 0)
-        if table is None:
-            entry["cost_usd"] = None
-            entry["priced"] = False
-            entry["free"] = False
-        else:
+        recorded = entry.pop("recorded_cost_usd", None)
+        tokens = entry["prompt_tokens"] + entry["completion_tokens"]
+        if recorded is not None and tokens == 0:
+            # The live schema stores cost per call. With no token counts to
+            # price, use the recorded spend instead of calling the model free.
+            entry["cost_usd"] = round(recorded, 6)
+            entry["priced"] = True
+            entry["free"] = recorded == 0
+            entry["cost_source"] = "recorded"
+        elif table is not None:
             cost = table.estimate(
                 entry["prompt_tokens"], entry["completion_tokens"], _key(entry["provider"], entry["model"])
             )
             entry["cost_usd"] = cost.usd
             entry["priced"] = cost.priced
             entry["free"] = cost.free
+            entry["cost_source"] = "table"
+        else:
+            entry["cost_usd"] = None
+            entry["priced"] = False
+            entry["free"] = False
+            entry["cost_source"] = "none"
         if entry["priced"]:
             priced_models += 1
             cost_total += entry["cost_usd"] or 0.0
@@ -309,7 +341,6 @@ def aggregate(
             unpriced_models += 1
         # Blended unit price, not total spend: total spend would penalise a
         # model for being popular rather than for being expensive.
-        tokens = entry["prompt_tokens"] + entry["completion_tokens"]
         if entry["priced"] and not entry["free"] and tokens > 0:
             entry["usd_per_mtok"] = round(entry["cost_usd"] * 1_000_000 / tokens, 6)
         else:
