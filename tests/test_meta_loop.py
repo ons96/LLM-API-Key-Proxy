@@ -13,6 +13,8 @@ matter are the ones that decide whether it may touch ``config/`` at all:
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +24,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import meta_loop  # noqa: E402
+from proxy_app.telemetry.costs import PriceTable  # noqa: E402
 
 CONFIG = """\
 virtual_models:
@@ -129,6 +132,137 @@ def test_inject_bad_produces_a_config_verify_rejects(config_file: Path) -> None:
 
     assert report["ok"] is False
     assert any("provider must be a non-empty string" in error for error in report["errors"])
+
+
+def price_table() -> PriceTable:
+    return PriceTable.from_mapping(
+        {
+            "provider_defaults": {"freeprov": {"input_per_mtok": 0.0, "output_per_mtok": 0.0}},
+            "prices": {"paid/model-a": {"input_per_mtok": 0.59, "output_per_mtok": 0.79}},
+        }
+    )
+
+
+def snapshot(tmp_path: Path) -> Path:
+    payload = {
+        "rows": [
+            {
+                "provider": "paid",
+                "model": "model-a",
+                "success": True,
+                "response_time_ms": 100,
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 0,
+            },
+            {
+                "provider": "freeprov",
+                "model": "free-model",
+                "success": True,
+                "response_time_ms": 200,
+                "prompt_tokens": 5_000,
+                "completion_tokens": 5_000,
+            },
+            {
+                "provider": "nowhere",
+                "model": "unknown",
+                "success": False,
+                "response_time_ms": 300,
+                "prompt_tokens": 10,
+                "completion_tokens": 10,
+            },
+        ]
+    }
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def test_scorecard_prices_known_models(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
+
+    entry = card["models"]["paid/model-a"]
+    assert entry["cost_usd"] == pytest.approx(0.59)
+    assert entry["priced"] is True
+    assert entry["free"] is False
+
+
+def test_scorecard_marks_free_tier_models_free(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
+
+    entry = card["models"]["freeprov/free-model"]
+    assert entry["cost_usd"] == 0.0
+    assert entry["free"] is True
+
+
+def test_scorecard_counts_unpriced_models(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
+
+    entry = card["models"]["nowhere/unknown"]
+    assert entry["cost_usd"] is None
+    assert entry["priced"] is False
+    assert card["unpriced_models"] == 1
+    assert card["priced_models"] == 2
+    assert card["unpriced_rate"] == pytest.approx(round(1 / 3, 6))
+    assert card["cost_usd_total"] == pytest.approx(0.59)
+
+
+def test_scorecard_without_a_table_is_entirely_unpriced(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=None)
+    # prices=None loads config/model_prices.yaml, which knows none of the
+    # fixture's targets, so the rate must be 1.0 rather than a silent 0.0.
+    assert card["unpriced_rate"] == pytest.approx(1.0)
+    assert card["cost_usd_total"] == 0.0
+
+
+def test_markdown_shows_cost_and_unpriced_state(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
+
+    markdown = meta_loop.render_scorecard_markdown(card)
+
+    assert "cost_usd" in markdown
+    assert "unpriced" in markdown
+    assert "0.59" in markdown
+    assert "null" in markdown
+
+
+def test_sqlite_aggregate_prices_token_columns(tmp_path: Path) -> None:
+    # Not "telemetry.db": the conftest autouse fixture reserves that name for the
+    # telemetry singleton, and this test needs to own its own schema.
+    db = tmp_path / "scorecard-source.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE llm_events (provider TEXT, model TEXT, success INTEGER,"
+        " response_time_ms REAL, prompt_tokens INTEGER, completion_tokens INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO llm_events VALUES ('paid', 'model-a', 1, 100, 1000000, 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    card = meta_loop.aggregate(db, prices=price_table())
+
+    assert card["models"]["paid/model-a"]["cost_usd"] == pytest.approx(0.59)
+
+
+def test_sqlite_prefers_the_table_that_has_provider_columns(tmp_path: Path) -> None:
+    db = tmp_path / "both-tables.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE api_calls (id INTEGER, latency REAL)")
+    conn.execute(
+        "CREATE TABLE llm_events (provider TEXT, model TEXT, success INTEGER,"
+        " response_time_ms REAL, prompt_tokens INTEGER, completion_tokens INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO llm_events VALUES ('paid', 'model-a', 1, 100, 1000000, 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    card = meta_loop.aggregate(db, prices=price_table())
+
+    assert "paid/model-a" in card["models"]
+    assert card["models"]["paid/model-a"]["cost_usd"] == pytest.approx(0.59)
 
 
 def test_guard_reports_paths_outside_the_allowlist(tmp_path: Path) -> None:

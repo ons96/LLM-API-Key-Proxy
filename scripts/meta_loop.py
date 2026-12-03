@@ -157,23 +157,36 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
+        # Pick the first table that actually carries provider/model rather than
+        # the first that exists: a database holding both tables would otherwise
+        # read whichever name is listed first and silently aggregate nothing.
         table = None
+        columns: set = set()
         for candidate in ("api_calls", "llm_events"):
-            if candidate in tables:
+            if candidate not in tables:
+                continue
+            candidate_columns = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({candidate})")
+            }
+            if {"provider", "model"}.issubset(candidate_columns):
                 table = candidate
+                columns = candidate_columns
                 break
         if table is None:
             return []
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        provider_col = "provider" if "provider" in columns else None
-        model_col = "model" if "model" in columns else None
-        if not provider_col or not model_col:
-            return []
+        provider_col = "provider"
+        model_col = "model"
         success_col = "success" if "success" in columns else None
         latency_col = "response_time_ms" if "response_time_ms" in columns else None
+        # Token columns feed the cost projection (#1416). Absent columns mean an
+        # older snapshot, which prices as zero tokens rather than guessing.
+        prompt_col = "prompt_tokens" if "prompt_tokens" in columns else None
+        completion_col = "completion_tokens" if "completion_tokens" in columns else None
         select = [provider_col, model_col]
         select.append(success_col if success_col else "1")
         select.append(latency_col if latency_col else "0")
+        select.append(prompt_col if prompt_col else "0")
+        select.append(completion_col if completion_col else "0")
         rows = []
         for row in conn.execute(f"SELECT {', '.join(select)} FROM {table}"):
             rows.append(
@@ -182,6 +195,8 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                     "model": row[1],
                     "success": bool(row[2]),
                     "response_time_ms": row[3] or 0,
+                    "prompt_tokens": row[4] or 0,
+                    "completion_tokens": row[5] or 0,
                 }
             )
         return rows
@@ -189,10 +204,27 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
         conn.close()
 
 
+def _price_table() -> Any:
+    """Load the static price table (#1416).
+
+    A missing table or a broken import prices nothing: every model then shows
+    ``cost_usd: null`` and the scorecard's unpriced_rate is 1.0, which is the
+    honest answer -- a silent 0.0 would make the loop think free-tier traffic
+    was the whole story.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    try:
+        from proxy_app.telemetry.costs import PriceTable
+    except Exception:  # pragma: no cover - import guard
+        return None
+    return PriceTable.load()
+
+
 def aggregate(
     telemetry: Optional[Path],
     out_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
+    prices: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build a scorecard from a telemetry snapshot."""
     rows: List[Dict[str, Any]] = []
@@ -219,6 +251,12 @@ def aggregate(
         entry["samples"] += 1
         if row.get("success"):
             entry["successes"] += 1
+        entry["prompt_tokens"] = entry.get("prompt_tokens", 0) + int(
+            row.get("prompt_tokens") or 0
+        )
+        entry["completion_tokens"] = entry.get("completion_tokens", 0) + int(
+            row.get("completion_tokens") or 0
+        )
         latency = row.get("response_time_ms") or 0
         entry["avg_latency_ms"] = round(
             (entry["avg_latency_ms"] * (entry["samples"] - 1) + float(latency))
@@ -226,11 +264,33 @@ def aggregate(
             2,
         )
 
+    table = prices if prices is not None else _price_table()
+    priced_models = 0
+    unpriced_models = 0
+    cost_total = 0.0
     for entry in stats.values():
         entry["success_rate"] = round(
             entry["successes"] / entry["samples"] if entry["samples"] else 0.0, 6
         )
         entry["score"] = _composite(entry["success_rate"], entry["avg_latency_ms"])
+        entry.setdefault("prompt_tokens", 0)
+        entry.setdefault("completion_tokens", 0)
+        if table is None:
+            entry["cost_usd"] = None
+            entry["priced"] = False
+            entry["free"] = False
+        else:
+            cost = table.estimate(
+                entry["prompt_tokens"], entry["completion_tokens"], _key(entry["provider"], entry["model"])
+            )
+            entry["cost_usd"] = cost.usd
+            entry["priced"] = cost.priced
+            entry["free"] = cost.free
+        if entry["priced"]:
+            priced_models += 1
+            cost_total += entry["cost_usd"] or 0.0
+        else:
+            unpriced_models += 1
 
     scorecard = {
         "generated_at": _now_iso(),
@@ -238,6 +298,12 @@ def aggregate(
         "min_samples": MIN_SAMPLES,
         "source": source,
         "total_samples": sum(entry["samples"] for entry in stats.values()),
+        "cost_usd_total": round(cost_total, 6),
+        "priced_models": priced_models,
+        "unpriced_models": unpriced_models,
+        "unpriced_rate": (
+            round(unpriced_models / len(stats), 6) if stats else 0.0
+        ),
         "models": dict(sorted(stats.items())),
     }
 
@@ -262,17 +328,23 @@ def render_scorecard_markdown(scorecard: Dict[str, Any]) -> str:
         f"- source: {scorecard.get('source')}",
         f"- total_samples: {scorecard.get('total_samples')}",
         f"- min_samples: {scorecard.get('min_samples')}",
+        f"- cost_usd_total: {scorecard.get('cost_usd_total')}",
+        f"- unpriced_rate: {scorecard.get('unpriced_rate')} "
+        f"({scorecard.get('unpriced_models')} of {len(scorecard.get('models') or {})} models unpriced)",
         "",
-        "| provider/model | samples | success_rate | avg_latency_ms | score |",
-        "| --- | --- | --- | --- | --- |",
+        "| provider/model | samples | success_rate | avg_latency_ms | score | cost_usd | priced |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, entry in scorecard.get("models", {}).items():
+        cost = entry.get("cost_usd")
+        priced = "free" if entry.get("free") else ("yes" if entry.get("priced") else "unpriced")
         lines.append(
             f"| {key} | {entry['samples']} | {entry['success_rate']} | "
-            f"{entry['avg_latency_ms']} | {entry['score']} |"
+            f"{entry['avg_latency_ms']} | {entry['score']} | "
+            f"{'null' if cost is None else cost} | {priced} |"
         )
     if not scorecard.get("models"):
-        lines.append("| _no telemetry_ | 0 | - | - | - |")
+        lines.append("| _no telemetry_ | 0 | - | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
@@ -671,6 +743,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     agg.add_argument("--telemetry", type=Path, default=None)
     agg.add_argument("--out", type=Path, default=None)
     agg.add_argument("--report", type=Path, default=None)
+    agg.add_argument(
+        "--prices",
+        type=Path,
+        default=None,
+        help="price table for cost projection (default: config/model_prices.yaml)",
+    )
 
     prop = sub.add_parser("propose", help="propose a config change from a scorecard")
     prop.add_argument("--scorecard", type=Path, required=True)
@@ -698,7 +776,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "aggregate":
-        scorecard = aggregate(args.telemetry, args.out, args.report)
+        table = None
+        if args.prices is not None:
+            sys.path.insert(0, str(REPO_ROOT / "src"))
+            from proxy_app.telemetry.costs import PriceTable
+
+            table = PriceTable.load(args.prices)
+        scorecard = aggregate(args.telemetry, args.out, args.report, prices=table)
         print(
             f"scorecard: {scorecard['total_samples']} samples, "
             f"{len(scorecard['models'])} provider/model pairs"
