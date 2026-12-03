@@ -47,6 +47,7 @@ PYTEST_TARGETS = [
     "tests/test_meta_loop_config_surface.py",
     "tests/test_model_prices.py",
     "tests/test_loop_safety.py",
+    "tests/test_telemetry_cost_null.py",
 ]
 
 

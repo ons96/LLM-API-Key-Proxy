@@ -371,6 +371,27 @@ def test_recorded_cost_is_used_when_there_are_no_token_counts(tmp_path: Path) ->
     assert entry["free"] is False
 
 
+def test_llm_events_cost_usd_is_read_as_recorded_spend(tmp_path: Path) -> None:
+    db = tmp_path / "llm-events.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE llm_events (provider TEXT, model TEXT, status TEXT,"
+        " total_ms REAL, prompt_tokens INTEGER, completion_tokens INTEGER,"
+        " cost_usd REAL)"
+    )
+    conn.execute(
+        "INSERT INTO llm_events VALUES ('paid', 'model-a', 'ok', 100, NULL, NULL, 0.25)"
+    )
+    conn.commit()
+    conn.close()
+
+    card = meta_loop.aggregate(db, prices=price_table())
+
+    entry = card["models"]["paid/model-a"]
+    assert entry["cost_usd"] == pytest.approx(0.25)
+    assert entry["cost_source"] == "recorded"
+
+
 def test_sqlite_prefers_the_table_that_has_provider_columns(tmp_path: Path) -> None:
     db = tmp_path / "both-tables.db"
     conn = sqlite3.connect(db)

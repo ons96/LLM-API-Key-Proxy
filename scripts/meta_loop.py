@@ -210,8 +210,15 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
             ),
             None,
         )
-        recorded_cost_col = (
-            "cost_estimate_usd" if "cost_estimate_usd" in columns else None
+        # api_calls names it cost_estimate_usd, llm_events names it cost_usd;
+        # either is the per-call spend the price table would otherwise recompute.
+        recorded_cost_col = next(
+            (
+                name
+                for name in ("cost_estimate_usd", "cost_usd")
+                if name in columns
+            ),
+            None,
         )
         select = [provider_col, model_col]
         select.append(success_col if success_col else "1")
