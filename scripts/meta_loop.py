@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -71,6 +72,19 @@ def _latency_score(avg_latency_ms: float) -> float:
     if avg_latency_ms <= 0:
         return 1.0
     return 1.0 / (1.0 + (avg_latency_ms / 10000.0))
+
+
+def _percentile(values: List[float], quantile: float) -> Optional[float]:
+    """Nearest-rank percentile. None for an empty sample.
+
+    Nearest-rank rather than interpolated: with a handful of calls per model we
+    want p95 to be an observed latency, not a number no request ever saw.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(quantile * len(ordered)) - 1))
+    return round(ordered[index], 2)
 
 
 def _composite(
@@ -220,12 +234,18 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
             ),
             None,
         )
+        request_col = (
+            "request_id"
+            if "request_id" in columns
+            else ("rid" if "rid" in columns else None)
+        )
         select = [provider_col, model_col]
         select.append(success_col if success_col else "1")
         select.append(latency_col if latency_col else "0")
         select.append(prompt_col if prompt_col else "0")
         select.append(completion_col if completion_col else "0")
         select.append(recorded_cost_col if recorded_cost_col else "NULL")
+        select.append(request_col if request_col else "NULL")
         rows = []
         for row in conn.execute(f"SELECT {', '.join(select)} FROM {table}"):
             rows.append(
@@ -237,6 +257,7 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                     "prompt_tokens": row[4] or 0,
                     "completion_tokens": row[5] or 0,
                     "cost_estimate_usd": row[6],
+                    "request_id": row[7],
                 }
             )
         return rows
@@ -280,6 +301,12 @@ def aggregate(
                 rows, pre_aggregated = _rows_from_json(json.load(handle))
 
     stats: Dict[str, Dict[str, Any]] = dict(pre_aggregated)
+    # Latency samples per model feed p50/p95; they are dropped from the written
+    # scorecard so a large snapshot does not become a large JSON file.
+    latencies: Dict[str, List[float]] = {}
+    # request_id -> attempt count, for the fallback rate. Only populated when
+    # the snapshot records request ids.
+    attempts: Dict[str, int] = {}
     for row in rows:
         provider = str(row.get("provider"))
         model = str(row.get("model"))
@@ -303,6 +330,10 @@ def aggregate(
                 recorded
             )
         latency = row.get("response_time_ms") or 0
+        latencies.setdefault(key, []).append(float(latency))
+        request_id = row.get("request_id")
+        if request_id:
+            attempts[str(request_id)] = attempts.get(str(request_id), 0) + 1
         entry["avg_latency_ms"] = round(
             (entry["avg_latency_ms"] * (entry["samples"] - 1) + float(latency))
             / entry["samples"],
@@ -313,10 +344,13 @@ def aggregate(
     priced_models = 0
     unpriced_models = 0
     cost_total = 0.0
-    for entry in stats.values():
+    for key, entry in stats.items():
         entry["success_rate"] = round(
             entry["successes"] / entry["samples"] if entry["samples"] else 0.0, 6
         )
+        samples = latencies.get(key, [])
+        entry["p50_latency_ms"] = _percentile(samples, 0.50)
+        entry["p95_latency_ms"] = _percentile(samples, 0.95)
         entry.setdefault("prompt_tokens", 0)
         entry.setdefault("completion_tokens", 0)
         recorded = entry.pop("recorded_cost_usd", None)
@@ -356,12 +390,18 @@ def aggregate(
             entry["success_rate"], entry["avg_latency_ms"], entry["usd_per_mtok"]
         )
 
+    fallback_requests = sum(1 for count in attempts.values() if count > 1)
     scorecard = {
         "generated_at": _now_iso(),
         "lookback_hours": LOOKBACK_HOURS,
         "min_samples": MIN_SAMPLES,
         "source": source,
         "total_samples": sum(entry["samples"] for entry in stats.values()),
+        "requests": len(attempts) or None,
+        "fallback_requests": fallback_requests if attempts else None,
+        "fallback_rate": (
+            round(fallback_requests / len(attempts), 6) if attempts else None
+        ),
         "cost_usd_total": round(cost_total, 6),
         "priced_models": priced_models,
         "unpriced_models": unpriced_models,
@@ -395,22 +435,28 @@ def render_scorecard_markdown(scorecard: Dict[str, Any]) -> str:
         f"- cost_usd_total: {scorecard.get('cost_usd_total')}",
         f"- unpriced_rate: {scorecard.get('unpriced_rate')} "
         f"({scorecard.get('unpriced_models')} of {len(scorecard.get('models') or {})} models unpriced)",
+        f"- fallback_rate: {scorecard.get('fallback_rate')} "
+        f"({scorecard.get('fallback_requests')} of {scorecard.get('requests')} requests)",
         "",
-        "| provider/model | samples | success_rate | avg_latency_ms | score | cost_usd | usd_per_mtok | priced |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| provider/model | samples | success_rate | avg_latency_ms | p50_latency_ms | p95_latency_ms | score | cost_usd | usd_per_mtok | priced |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, entry in scorecard.get("models", {}).items():
         cost = entry.get("cost_usd")
         unit = entry.get("usd_per_mtok")
         priced = "free" if entry.get("free") else ("yes" if entry.get("priced") else "unpriced")
+        p50 = entry.get("p50_latency_ms")
+        p95 = entry.get("p95_latency_ms")
         lines.append(
             f"| {key} | {entry['samples']} | {entry['success_rate']} | "
-            f"{entry['avg_latency_ms']} | {entry['score']} | "
+            f"{entry['avg_latency_ms']} | "
+            f"{'null' if p50 is None else p50} | {'null' if p95 is None else p95} | "
+            f"{entry['score']} | "
             f"{'null' if cost is None else cost} | "
             f"{'null' if unit is None else unit} | {priced} |"
         )
     if not scorecard.get("models"):
-        lines.append("| _no telemetry_ | 0 | - | - | - | - | - |")
+        lines.append("| _no telemetry_ | 0 | - | - | - | - | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
