@@ -610,3 +610,21 @@ def test_ceiling_falls_back_when_the_policy_is_unusable(tmp_path: Path) -> None:
     policy.write_text("cost_ceiling: [not, a, mapping]\n")
 
     assert meta_loop._policy_ceiling(policy) == meta_loop.DEFAULT_COST_CEILING_USD
+
+
+def test_routing_targets_are_mostly_priced() -> None:
+    """Ratchet: the ceiling is only a gate if it can see most of the config.
+
+    Was 122 of 133 targets unpriced (unpriced_rate 1.0) before the free-tier
+    provider defaults were added. Deliberately paid/unclassified providers stay
+    unpriced, so this can never reach 0.
+    """
+    report = meta_loop.project_cost(
+        meta_loop.DEFAULT_CONFIG,
+        {"models": {}},
+        table=meta_loop._price_table(),
+        ceiling_usd=meta_loop._policy_ceiling(),
+    )
+
+    assert report["unpriced_rate"] <= 0.2
+    assert report["ok"] is True
