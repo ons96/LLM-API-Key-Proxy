@@ -1,0 +1,1272 @@
+diff --git a/config/catalog.json.gz b/config/catalog.json.gz
+index 2ad23fd..93ed928 100644
+Binary files a/config/catalog.json.gz and b/config/catalog.json.gz differ
+diff --git a/config/dead_providers.yaml b/config/dead_providers.yaml
+index 9efcf8c..a0de024 100644
+--- a/config/dead_providers.yaml
++++ b/config/dead_providers.yaml
+@@ -65,6 +65,11 @@ blocked_providers:
+   reason: BadGateway 502 - provider unreachable from VPS-40 (not the laptop :8400
+     daemon)
+   last_confirmed_dead: '2026-09-10'
++- provider: crax
++  reason: Empty or invalid response from LLM endpoint (observed 2026-11-17);
++    excluded from dispatch until a probe succeeds
++  last_confirmed_dead: '2026-11-17'
++
+ blocked_provider_prefixes:
+ - prefix: g4f_
+   reason: g4f provider variants are unreliable fallbacks
+diff --git a/config/model_rankings.yaml b/config/model_rankings.yaml
+index 7baa66a..d5aa988 100644
+--- a/config/model_rankings.yaml
++++ b/config/model_rankings.yaml
+@@ -5153,3 +5153,41 @@ models:
+     composite_score: 38.0
+   best_for:
+   - coding-smart
++- id: mistral/pixtral-12b-2409
++  name: Pixtral 12B (vision)
++  scores:
++    speed_tps: 60.0
++    livebench_coding: -1
++    aider: -1
++    swe_bench: -1
++    swe_bench_verified: -1
++    swe_rebench: -1
++    humaneval: -1
++    bigcodebench: -1
++    gso_bench: -1
++    ts_bench: -1
++    vals_ai: -1
++    agentic_coding: -1
++    composite_score: 50.0
++  best_for:
++  - coding-smart
++  - coding-fast
++- id: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
++  name: Nemotron 3.5 Super VL 120B (vision)
++  scores:
++    speed_tps: 60.0
++    livebench_coding: -1
++    aider: -1
++    swe_bench: -1
++    swe_bench_verified: -1
++    swe_rebench: -1
++    humaneval: -1
++    bigcodebench: -1
++    gso_bench: -1
++    ts_bench: -1
++    vals_ai: -1
++    agentic_coding: -1
++    composite_score: 50.0
++  best_for:
++  - coding-smart
++  - coding-fast
+diff --git a/config/providers_database.yaml b/config/providers_database.yaml
+index 7ea1a81..c18a60e 100644
+--- a/config/providers_database.yaml
++++ b/config/providers_database.yaml
+@@ -364,6 +364,14 @@ providers:
+     - chat
+     - code
+     free: true
++  - id: nvidia/nemotron-3.5-super-vl-120b-a12b
++    context: 131072
++    tps: 60
++    capabilities:
++    - chat
++    - code
++    - vision
++    free: true
+   last_verified: '2026-03-17'
+   free_quota:
+     free_type: daily_renewable
+@@ -407,6 +415,14 @@ providers:
+     - chat
+     - code
+     free: true
++  - id: pixtral-12b-2409
++    context: 131072
++    tps: 60
++    capabilities:
++    - chat
++    - code
++    - vision
++    free: true
+   last_verified: '2026-03-17'
+   free_quota:
+     free_type: daily_renewable
+@@ -1239,15 +1255,13 @@ providers:
+   - chat
+   rate_limits:
+     rpm: 0
+-  notes: >-
+-    Direct anonymous access to the legacy text.pollinations.ai host, bypassing
+-    the g4f.space hop. Measured 2026-10-20 from laptop and VPS-155: 150 requests
+-    in 4.3s all HTTP 200, no 429, no x-ratelimit headers. Only openai-fast
+-    answers without a key; every other model id returns 402 FREE_LIMIT.
+-    Deliberately NOT in any virtual-model chain: GPT-OSS 20B (AA ~12-15) is far
+-    below the coding bar, and reorder_chains.py only permutes existing chains so
+-    omission is durable. rpm 0 == no gateway-side cap (rate_limiter.py:406
+-    treats 0 as falsy).
++  notes: 'Direct anonymous access to the legacy text.pollinations.ai host, bypassing
++    the g4f.space hop. Measured 2026-10-20 from laptop and VPS-155: 150 requests in
++    4.3s all HTTP 200, no 429, no x-ratelimit headers. Only openai-fast answers without
++    a key; every other model id returns 402 FREE_LIMIT. Deliberately NOT in any virtual-model
++    chain: GPT-OSS 20B (AA ~12-15) is far below the coding bar, and reorder_chains.py
++    only permutes existing chains so omission is durable. rpm 0 == no gateway-side
++    cap (rate_limiter.py:406 treats 0 as falsy).'
+   free_models:
+   - id: openai-fast
+     context: 131072
+@@ -1564,7 +1578,8 @@ providers:
+   base_url: https://api.iflow.cn/v1
+   enabled: true
+   free_tier: true
+-  notes: Free DeepSeek/Qwen/Kimi models via Chinese aggregator. Requires OAuth (WeChat or Chinese phone).
++  notes: Free DeepSeek/Qwen/Kimi models via Chinese aggregator. Requires OAuth (WeChat
++    or Chinese phone).
+   capabilities:
+   - chat
+   - code
+@@ -2623,7 +2638,8 @@ providers:
+     rpm: 10
+     daily: 5000000
+     daily_reset_utc: 00:00
+-  notes: 'Free starter plan: 41 models. Paid plans: Pro $10/mo, Max $20/mo. $20 signup credit.'
++  notes: 'Free starter plan: 41 models. Paid plans: Pro $10/mo, Max $20/mo. $20 signup
++    credit.'
+   free_models: []
+   last_verified: '2026-04-10'
+   free_quota:
+@@ -3014,7 +3030,8 @@ providers:
+   capabilities:
+   - chat
+   - reasoning
+-  notes: 429 limit_error during initial validation (transient); provider confirmed alive
++  notes: 429 limit_error during initial validation (transient); provider confirmed
++    alive
+   free_models:
+   - id: zxz/claude-opus-4-6
+     capabilities:
+@@ -3061,7 +3078,8 @@ providers:
+   capabilities:
+   - chat
+   - reasoning
+-  notes: "Gemini models; chat confirmed 200 on gemini-2.5-pro. pseudo-streaming variants (\u5047\u6D41\u5F0F-*) skipped."
++  notes: "Gemini models; chat confirmed 200 on gemini-2.5-pro. pseudo-streaming variants\
++    \ (\u5047\u6D41\u5F0F-*) skipped."
+   free_models:
+   - id: gemini-2.5-pro
+     capabilities:
+@@ -3099,7 +3117,8 @@ providers:
+   - chat
+   - image
+   - video
+-  notes: Chat confirmed 200 on agnes-1.5-flash. agnes-image-* and agnes-video-* are non-chat multimodal endpoints (not OpenAI chat compatible).
++  notes: Chat confirmed 200 on agnes-1.5-flash. agnes-image-* and agnes-video-* are
++    non-chat multimodal endpoints (not OpenAI chat compatible).
+   free_models:
+   - id: agnes-1.5-flash
+     capabilities:
+@@ -3129,7 +3148,8 @@ providers:
+   enabled: false
+   free_tier: true
+   capabilities: []
+-  notes: "ARCHIVED 2026-07-13 \u2014 401 Invalid token on all auth variants. new_api framework."
++  notes: "ARCHIVED 2026-07-13 \u2014 401 Invalid token on all auth variants. new_api\
++    \ framework."
+ - id: euromodels
+   name: EuroModels (euromodels.xyz)
+   signup_url: ''
+@@ -3285,7 +3305,8 @@ providers:
+   - id: ling-2.6-flash-free
+     context: 131072
+     free: true
+-  notes: Discovered 2026-08-17, 17 free models (11 useful added), 50 rpd + 200K tok/day cap
++  notes: Discovered 2026-08-17, 17 free models (11 useful added), 50 rpd + 200K tok/day
++    cap
+ - id: requesty
+   name: Requesty
+   enabled: false
+@@ -3352,7 +3373,8 @@ providers:
+     - reasoning
+     - vision
+     free: true
+-  notes: Community shared key from dlabkeys Discord 2026-10-11; Kimi K3 + GLM 5.3 free tier
++  notes: Community shared key from dlabkeys Discord 2026-10-11; Kimi K3 + GLM 5.3
++    free tier
+ - id: crowllm
+   name: CrowLLM
+   env_var: CROWLLM_API_KEY
+@@ -3428,69 +3450,331 @@ providers:
+   enabled: true
+   free_tier: true
+   capabilities:
++  - chat
++  - code
++  - tools
++  free_models:
++  - id: poolside/laguna-s-2.1:free
++    context: 262144
++    capabilities:
+     - chat
+     - code
+     - tools
+-  free_models:
+-    - id: poolside/laguna-s-2.1:free
+-      context: 262144
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-      free: true
+-    - id: poolside/laguna-xs-2.1:free
+-      context: 262144
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-      free: true
+-    - id: upstage/solar-mini4:free
+-      context: 524288
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-        - reasoning
+-      free: true
+-    - id: stepfun/step-5-preview:free
+-      context: 1048576
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-        - reasoning
+-      free: true
+-    - id: meituan/longcat-2.0:free
+-      context: 1048756
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-      free: true
+-    - id: stepfun/step-3.7-flash:free
+-      context: 262144
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-        - reasoning
+-      free: true
+-    - id: meituan/longcat-2.5-preview:free
+-      context: 1048576
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-      free: true
+-    - id: stealth/missingno
+-      context: 262144
+-      capabilities:
+-        - chat
+-        - code
+-        - tools
+-        - reasoning
+-      free: true
++    free: true
++  - id: poolside/laguna-xs-2.1:free
++    context: 262144
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++  - id: upstage/solar-mini4:free
++    context: 524288
++    capabilities:
++    - chat
++    - code
++    - tools
++    - reasoning
++    free: true
++  - id: stepfun/step-5-preview:free
++    context: 1048576
++    capabilities:
++    - chat
++    - code
++    - tools
++    - reasoning
++    free: true
++  - id: meituan/longcat-2.0:free
++    context: 1048756
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++  - id: stepfun/step-3.7-flash:free
++    context: 262144
++    capabilities:
++    - chat
++    - code
++    - tools
++    - reasoning
++    free: true
++  - id: meituan/longcat-2.5-preview:free
++    context: 1048576
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++  - id: stealth/missingno
++    context: 262144
++    capabilities:
++    - chat
++    - code
++    - tools
++    - reasoning
++    free: true
+   last_verified: +TS+
+   notes: Synced catalog 2026-10-16 (8 free models, pricing=0 via /v1/models)
++- id: hcnsec
++  name: HCNSEC
++  env_var: HCNSEC_API_KEY
++  base_url: https://api.hcnsec.cn/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - code
++  - tools
++  - reasoning
++  rate_limits:
++    rpm: 10
++    daily_reset_utc: 00:00
++  notes: Paid provider with free daily check-in credits; user holds a large free credit
++    balance. Some models are free, many are paid. Daily check-in grants free credits.
++  free_unlimited: false
++  free_daily: true
++  checkin_required: true
++  checkin_unlimited: false
++  free_one_time: false
++  last_verified: '2026-11-03'
++  free_models:
++  - id: DeepSeek-V4-Flash
++  - id: DeepSeek-V4.1-Flash
++  - id: MiniMax-M3.1-Flash
++  - id: glm-5.3-flash
++- id: coffeevps
++  name: CoffeeVPS
++  env_var: COFFEEVPS_API_KEY
++  base_url: https://ai.coffeevps.com/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - tools
++  - reasoning
++  notes: Rotated key 2026-11-17; all 6 live models $0 (4 chat + 2 image); gemma-4-26b-a4b
++    gone from catalog.
++  free_unlimited: false
++  free_daily: false
++  checkin_required: false
++  checkin_unlimited: false
++  free_one_time: false
++  last_verified: '2026-11-17'
++  free_models:
++  - id: deepseek-v4.1-flash
++  - id: glm-5.2
++  - id: glm-5.3-flash
++  - id: haiku-5.5
++- id: fasfas
++  name: FasFas
++  env_var: FASFAS_API_KEY
++  base_url: https://ai.coffeevps.com/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - tools
++  - reasoning
++  - vision
++  notes: FasFas key added 2026-11-19; 5 chat + 2 image models, all $0.
++  free_unlimited: false
++  free_daily: false
++  checkin_required: false
++  checkin_unlimited: false
++  free_one_time: false
++  last_verified: '2026-11-19'
++  free_models:
++  - id: deepseek-v4.1-flash
++  - id: kimi-k3.1-pro
++  - id: glm-5.3-flash
++  - id: glm-5.2
++  - id: haiku-5.5
++  - id: mai-image-2.7-flash
++  - id: mai-image-2.7
++- id: respan
++  name: Respan
++  env_var: RESPAN_API_KEY
++  base_url: https://gateway.respan.ai/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - code
++  - tools
++  - reasoning
++  - vision
++  notes: Free routes use the :free suffix (muse-ember:free, gemini-4-carbon:free).
++    Non-suffixed ids need credits. Free calls have hourly and daily caps.
++  free_unlimited: false
++  free_daily: false
++  checkin_required: false
++  checkin_unlimited: false
++  free_one_time: false
++  last_verified: '2026-11-12'
++  free_models:
++  - id: muse-ember:free
++  - id: gemini-4-carbon:free
++- id: jasper
++  name: Jasper
++  env_var: VERIFIED_JASPER_API_KEY
++  base_url: https://api.yjs.im/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - tools
++  - reasoning
++  free_models:
++  - deepseek-v4-flash
++  - deepseek-v4-flash-0731
++  - deepseek-v4.1-flash
++  - deepseek-v4.1-flash-1017
++  last_verified: 20261112T194022Z
++  notes: '2026-11-12: user-listed four DeepSeek Flash IDs have zero input/output/cache-read
++    prices (current period; Rice group). All four authenticated catalog and tool calls
++    verified; 1M context advertised, not load-tested. Snapshot IDs return generic
++    upstream model names; version pinning not independently verified. Other models
++    retained, not verified free.'
++- id: freegg
++  name: Freegg
++  env_var: FREEGG_API_KEY
++  base_url: http://127.0.0.1:8769/v1
++  enabled: true
++  free_tier: true
++  no_api_key_required: false
++  signup_url: https://freegg.app
++  free_models:
++  - id: gpt-6.1-sol
++    context: 8192
++- id: numes
++  name: Numes AI
++  env_var: NUMES_API_KEY
++  base_url: https://api.numes.ai/api/v1
++  enabled: true
++  free_tier: true
++  no_api_key_required: false
++  signup_url: https://api.numes.ai
++  capabilities:
++  - chat
++  - code
++  - tools
++  - reasoning
++  free_models:
++  - id: dealignai/deepseek-v4.1-flash-uncensored-fp8:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: dealignai/glm-5.3-flash-uncensored-fp8:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: dealignai/glm-5.3-uncensored-fp8:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: deepseek/deepseek-v4.1-flash:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: moonshotai/kimi-k3.1-pro:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: nvidia/nemotron-3-ultra-550b-a55b:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: uniboshi/kimi-k3-abliterated-v1:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: z-ai/glm-5.3-flash:free
++    context: 1048576
++    capabilities:
++    - chat
++    - tools
++  - id: z-ai/glm-5.3:free
++    context: 262144
++    capabilities:
++    - chat
++    - tools
++  last_verified: 20261121T013627Z
++  notes: '2026-11-21: all 9 catalog :free ids live-probed 200 with cost 0 (browser
++    UA). Tool calls verified on z-ai/glm-5.3-flash:free. nemotron rejects reasoning_effort=max
++    (400), use high.'
++- id: moonmath
++  name: MoonMath ZRO
++  signup_url: https://zro.moonmath.ai
++  env_var: MOONMATH_API_KEY
++  base_url: https://zro.moonmath.ai/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - code
++  - tools
++  - reasoning
++  rate_limits: {}
++  free_models:
++  - id: deepseek-v4.1-flash
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++    notes: live 200 on 2026-11-27
++  - id: zro/deepseek-v4.1-flash
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++    notes: live 200 on 2026-11-27
++  last_verified: '2026-11-27T05:15:00Z'
++  free_quota:
++    note: free key, 4 catalog ids, chat+tool-call verified
++- id: coarena
++  name: Coarena
++  signup_url: https://coarena.ai
++  env_var: COARENA_API_KEY
++  base_url: https://coarena.ai/api/v1
++  enabled: true
++  free_tier: true
++  capabilities:
++  - chat
++  - code
++  - tools
++  - reasoning
++  rate_limits: {}
++  free_models:
++  - id: deepseek-v4-1-flash-1017
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++    notes: live 200 + tool_calls 2026-11-27
++  - id: gemini-3-8-flash
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++    notes: live 200 + tool_calls 2026-11-27
++  - id: gpt-6-luna
++    capabilities:
++    - chat
++    - code
++    - tools
++    free: true
++    notes: live 200 + tool_calls 2026-11-27
++  last_verified: '2026-11-27T05:25:00Z'
++  free_quota:
++    note: 3 free models per provider catalog
+diff --git a/config/router_config.yaml b/config/router_config.yaml
+index cb1883a..f13d266 100644
+--- a/config/router_config.yaml
++++ b/config/router_config.yaml
+@@ -8,14 +8,8 @@ providers:
+     base_url: https://inference-api.nousresearch.com/v1
+     free_tier: true
+     free_tier_models:
+-    - poolside/laguna-s-2.1:free
+-    - poolside/laguna-xs-2.1:free
+-    - upstage/solar-mini4:free
+-    - stepfun/step-5-preview:free
+-    - meituan/longcat-2.0:free
+-    - stepfun/step-3.7-flash:free
+-    - meituan/longcat-2.5-preview:free
+-    - stealth/missingno
++    - tencent/hy4-flash:free
++    - meituan/longcat-2.5:free
+   privaite:
+     enabled: true
+     env_var: PRIVAITE_API_KEY
+@@ -134,6 +128,7 @@ providers:
+     - nvidia/llama-3.1-405b-instruct
+     - nvidia/gemma-2-27b-it
+     - moonshotai/kimi-k3.1-pro
++    - nvidia/nemotron-3.5-super-vl-120b-a12b
+   mistral:
+     enabled: true
+     env_var: MISTRAL_API_KEY
+@@ -143,6 +138,7 @@ providers:
+     - mistral-large-latest
+     - codestral-latest
+     - mistral-nemo
++    - pixtral-12b-2409
+   openrouter:
+     enabled: true
+     env_var: OPENROUTER_API_KEY
+@@ -825,16 +821,104 @@ providers:
+     base_url: https://api.yjs.im/v1
+     free_tier: true
+     free_tier_models:
+-    - nemotron-3-super-120b-a12b
+     - deepseek-v4.1-flash
++    - deepseek-v4-flash
++    - deepseek-v4-flash-0731
++    - deepseek-v4.1-flash-1017
+   crax:
+     env_var: CRAX_API_KEY
+     base_url: https://gpt.crax.lol/v1
+     enabled: true
+-    # Unverified as of 2026-10-20: no free model list captured. Empty list keeps
+-    # free-only mode fail-closed instead of implicitly trusting the provider.
+     free_tier: true
+-    free_tier_models: []
++    free_tier_models:
++    - qwen3.8-max
++    - qwen3.7-max
++    - qwen3.7-plus
++    - qwen3.5-omni-plus
++    - qwen3.8-omni-flash
++    - gpt-6-luna
++    - gpt-5.4-mini
++    - claude-haiku-5-5
++    - mistral-small-2603
++    - gpt-oss-120b
++    - gemma4-31b
++    - gpt-6.1-sol
++    - gpt-6-astra
++    - gpt-6-sol
++    - ask-gpt-6-luna
++    - gpt-5.6
++    - gpt-5.4
++    - gpt-5.6-mini
++    - claude-opus-5
++    - claude-sonnet-5
++    - claude-sonnet-5.5
++    - gemini-2.5-flash
++    - gemini-3.8-flash
++    - grok-4.6
++    - grok-4.7
++  coffeevps:
++    env_var: COFFEEVPS_API_KEY
++    base_url: https://ai.coffeevps.com/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - qwen-3.5-122b-a10b
++    - qwen-3.5-2b
++  fasfas:
++    env_var: FASFAS_API_KEY
++    base_url: https://ai.coffeevps.com/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - qwen-3.5-122b-a10b
++    - qwen-3.5-2b
++  respan:
++    env_var: RESPAN_API_KEY
++    base_url: https://gateway.respan.ai/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - muse-ember:free
++    - gemini-4-carbon:free
++  freegg:
++    enabled: true
++    env_var: FREEGG_API_KEY
++    base_url: http://127.0.0.1:8769/v1
++    free_tier: true
++    free_tier_models:
++    - gpt-6.1-sol
++  numes:
++    env_var: NUMES_API_KEY
++    base_url: https://api.numes.ai/api/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - dealignai/deepseek-v4.1-flash-uncensored-fp8:free
++    - dealignai/glm-5.3-flash-uncensored-fp8:free
++    - dealignai/glm-5.3-uncensored-fp8:free
++    - deepseek/deepseek-v4.1-flash:free
++    - moonshotai/kimi-k3.1-pro:free
++    - nvidia/nemotron-3-ultra-550b-a55b:free
++    - uniboshi/kimi-k3-abliterated-v1:free
++    - z-ai/glm-5.3-flash:free
++    - z-ai/glm-5.3:free
++  moonmath:
++    env_var: MOONMATH_API_KEY
++    base_url: https://zro.moonmath.ai/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - deepseek-v4.1-flash
++    - zro/deepseek-v4.1-flash
++  coarena:
++    env_var: COARENA_API_KEY
++    base_url: https://coarena.ai/api/v1
++    enabled: true
++    free_tier: true
++    free_tier_models:
++    - deepseek-v4-1-flash-1017
++    - gemini-3-8-flash
++    - gpt-6-luna
+ search:
+   default_enabled: true
+   max_additional_searches: 2
+diff --git a/config/tier_config.yaml b/config/tier_config.yaml
+index d7ba854..19ff0c7 100644
+--- a/config/tier_config.yaml
++++ b/config/tier_config.yaml
+@@ -1,3 +1,8 @@
++# DEPRECATED FOR new-api ORDERING (2026-12-01): the U-formula below is
++# latency-dominant (a 7x faster weak model wins) and has no context or
++# rate-limit input. It stays valid for the litellm gateway only.
++# Current ordering rules: ~/CodingProjects/newapi-ranking-rules.md
++# Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
+ # Per-virtual-model U-formula tuning.
+ # U = A * (I^w / (C_opp * T)) where A = adequacy binary (I >= I_floor).
+ #
+diff --git a/config/virtual_models.yaml b/config/virtual_models.yaml
+index b971db9..661fbb5 100644
+--- a/config/virtual_models.yaml
++++ b/config/virtual_models.yaml
+@@ -11,7 +11,7 @@ metadata:
+   - build
+   - metis
+   - momus
+-  last_reorder_at: '2026-10-20T22:00:05Z'
++  last_reorder_at: '2026-12-01T02:00:03Z'
+   last_reorder_stats:
+     total_models: 19
+     reordered: 0
+@@ -104,6 +104,12 @@ virtual_models:
+     - provider: jasper
+       model: deepseek-v4.1-flash
+       priority: 5
++    - provider: mistral
++      model: pixtral-12b-2409
++      priority: 6
++    - provider: nvidia
++      model: nvidia/nemotron-3.5-super-vl-120b-a12b
++      priority: 7
+     settings:
+       timeout_ms: 120000
+       retry_on_rate_limit: true
+@@ -122,6 +128,12 @@ virtual_models:
+     - provider: blaze-free
+       model: MiniMax-M3-official
+       priority: 4
++    - provider: mistral
++      model: pixtral-12b-2409
++      priority: 5
++    - provider: nvidia
++      model: nvidia/nemotron-3.5-super-vl-120b-a12b
++      priority: 6
+     settings:
+       timeout_ms: 30000
+       retry_on_rate_limit: true
+@@ -164,14 +176,14 @@ virtual_models:
+   chat-smart:
+     description: Best intelligence-to-speed ratio (g4f OK, no Claude, no iflow)
+     fallback_chain:
++    - provider: g4fpool
++      model: gemini-3.8-flash
++      priority: 1
+     - provider: cliproxyapi
+       model: gemini-3-flash
+-      priority: 1
++      priority: 2
+     - provider: cliproxyapi
+       model: gemini-2.5-flash
+-      priority: 2
+-    - provider: g4fpool
+-      model: gemini-3.8-flash
+       priority: 3
+     - provider: jasper
+       model: nemotron-3-super-120b-a12b
+@@ -188,11 +200,11 @@ virtual_models:
+   chat-fast:
+     description: Fastest chat models (TPS/TTFT ranked, g4f OK)
+     fallback_chain:
+-    - provider: cliproxyapi
+-      model: gemini-2.5-flash
+-      priority: 1
+     - provider: g4fpool
+       model: qwen/qwen3.8-27b
++      priority: 1
++    - provider: cliproxyapi
++      model: gemini-2.5-flash
+       priority: 2
+     - provider: jasper
+       model: nemotron-3-super-120b-a12b
+@@ -222,23 +234,23 @@ virtual_models:
+     description: Roleplay and creative writing models (no g4f, no llama 3.3 70b at
+       top, NIM-first, fixed 2026-06-02)
+     fallback_chain:
+-    - provider: jasper
+-      model: nemotron-3-super-120b-a12b
+-      priority: 1
+     - provider: nvidia
+       model: mistralai/mistral-small-4-119b-2603
+-      priority: 2
++      priority: 1
+     - provider: nvidia
+       model: mistralai/mistral-large-3-675b-instruct-2512
+-      priority: 3
++      priority: 2
+     - provider: nvidia
+       model: mistralai/mistral-nemotron
+-      priority: 4
++      priority: 3
+     - provider: nvidia
+       model: meta/llama-3.3-70b-instruct
+-      priority: 5
++      priority: 4
+     - provider: nvidia
+       model: upstage/solar-10.7b-instruct
++      priority: 5
++    - provider: jasper
++      model: nemotron-3-super-120b-a12b
+       priority: 6
+     - provider: nvidia
+       model: mistralai/mistral-7b-instruct-v0.3
+diff --git a/scripts/probe_providers.py b/scripts/probe_providers.py
+index bfe9d4d..ec08c6f 100644
+--- a/scripts/probe_providers.py
++++ b/scripts/probe_providers.py
+@@ -20,6 +20,7 @@ Usage:
+ from __future__ import annotations
+ 
+ import argparse
++import json
+ import logging
+ import os
+ import sys
+@@ -60,6 +61,98 @@ CANONICAL_PROMPT = (
+ MAX_OUTPUT_TOKENS = 64
+ REQUEST_TIMEOUT_S = 30
+ 
++# Transport-level markers: only these mean the provider's API is gone. A bad
++# key, an empty quota, a wrong model name or the provider's own 5xx all leave
++# the provider in the catalog — see workload-router/docs/benchmark-sources-and-trust.md.
++_TRANSPORT_MARKERS = (
++    "connection error",
++    "connectionerror",
++    "apiconnectionerror",
++    "apiconnection",
++    "connection refused",
++    "connectionrefused",
++    "connection reset",
++    "name or service not known",
++    "nodename nor servname",
++    "temporary failure in name resolution",
++    "network is unreachable",
++    "no route to host",
++    "certificate verify failed",
++    "ssl",
++    "server disconnected",
++    "remotedisconnected",
++)
++
++
++def classify_verdict(
++    error_reason: Optional[str],
++    error_text: str = "",
++    exc: Optional[BaseException] = None,
++) -> str:
++    """Return `verified`, `unverified` or `dead` for a single probe result.
++
++    `dead` is reserved for transport-level failure: DNS, refused connection,
++    TLS failure, reset. Those say the endpoint is gone and re-dispatching to it
++    wastes an attempt.
++
++    Never dead, because none of them is evidence the API is down:
++
++    - 401/403 — our key is bad or revoked
++    - 402 — our quota is exhausted
++    - 429 — we are rate limited
++    - 404 — our model mapping is wrong
++    - 5xx from the provider's application layer — their bug
++    - timeout — slow, not absent
++    """
++    if not error_reason:
++        return "verified"
++    haystack = f"{error_text} {type(exc).__name__ if exc is not None else ''}".lower()
++    if any(marker in haystack for marker in _TRANSPORT_MARKERS):
++        return "dead"
++    return "unverified"
++
++
++def load_blocked_providers(path: Optional[Path] = None) -> set:
++    """Provider keys listed under `blocked_providers` in dead_providers.yaml."""
++    target = path or (REPO_ROOT / "config" / "dead_providers.yaml")
++    try:
++        with open(target) as f:
++            cfg = yaml.safe_load(f) or {}
++    except (OSError, yaml.YAMLError):
++        return set()
++    blocked = cfg.get("blocked_providers") or {}
++    # The file has carried three shapes: a mapping of name -> reason, a plain
++    # list of names, and a list of {"provider", "reason", ...} records (the
++    # live VPS file). Accept all three rather than silently skipping nothing.
++    if isinstance(blocked, dict):
++        names = blocked.keys()
++    elif isinstance(blocked, (list, tuple, set)):
++        names = [
++            (entry.get("provider") or entry.get("name") or entry.get("key"))
++            if isinstance(entry, dict)
++            else entry
++            for entry in blocked
++        ]
++    else:
++        return set()
++    return {str(name).strip().lower() for name in names if str(name).strip()}
++
++
++def write_sweep_report(path: Path, records: List[Dict[str, Any]]) -> Dict[str, Any]:
++    """Write per-route verdicts and return the summary (counts + records)."""
++    counts: Dict[str, int] = {"verified": 0, "unverified": 0, "dead": 0}
++    for record in records:
++        verdict = record.get("verdict", "unverified")
++        counts[verdict] = counts.get(verdict, 0) + 1
++    report = {
++        "checked_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++        "counts": counts,
++        "routes": records,
++    }
++    Path(path).write_text(json.dumps(report, indent=1, sort_keys=True), encoding="utf-8")
++    return report
++
++
+ # Env var resolution helper for ${VAR} and ${VAR:-default} in YAML values.
+ def _resolve_env(value: str) -> str:
+     if not isinstance(value, str) or "${" not in value:
+@@ -89,15 +182,19 @@ def select_targets(
+     providers: Dict[str, Any],
+     only: Optional[str] = None,
+     max_models: Optional[int] = None,
++    blocked: Optional[set] = None,
+ ) -> List[Tuple[str, str, str, str]]:
+     """Build list of (provider_id, model, base_url, api_key) targets.
+ 
+-    Skips: disabled, dead, search-only, providers without models.
++    Skips: disabled, dead, blocklisted, search-only, providers without models.
+     """
+     targets: List[Tuple[str, str, str, str]] = []
++    blocked = blocked or set()
+     for pid, pdata in providers.items():
+         if pid in SEARCH_ONLY:
+             continue
++        if pid.strip().lower() in blocked:
++            continue
+         if not pdata.get("enabled", False):
+             continue
+         if pdata.get("_dead"):
+@@ -117,12 +214,10 @@ def select_targets(
+             continue
+         models = pdata.get("free_tier_models") or []
+         # Filter out auto/free meta-models that aren't real endpoints.
++        # Drop only auto-routing meta models; keep concrete ``:free`` model ids,
++        # which are real endpoints on OpenRouter-style relays.
+         models = [
+-            m
+-            for m in models
+-            if m
+-            and "auto" not in m.lower().split("/")[-1]
+-            and not m.endswith(":free")
++            m for m in models if m and "auto" not in str(m).lower().split("/")[-1]
+         ]
+         if max_models:
+             models = models[:max_models]
+@@ -136,6 +231,7 @@ def probe_one(
+     model: str,
+     base_url: str,
+     api_key: str,
++    timeout_s: float = REQUEST_TIMEOUT_S,
+ ) -> Dict[str, Any]:
+     """Send canonical prompt via streaming, measure TTFT + TPS + latency.
+ 
+@@ -144,7 +240,7 @@ def probe_one(
+     client = OpenAI(
+         api_key=api_key or "dummy",
+         base_url=base_url,
+-        timeout=REQUEST_TIMEOUT_S,
++        timeout=timeout_s,
+         max_retries=0,
+     )
+     start = time.perf_counter()
+@@ -191,6 +287,7 @@ def probe_one(
+             "input_tokens": 10,
+             "output_tokens": output_tokens,
+             "error_reason": None,
++            "verdict": "verified",
+         }
+     except Exception as exc:
+         total_ms = int((time.perf_counter() - start) * 1000)
+@@ -200,13 +297,15 @@ def probe_one(
+         reason = err_type
+         if "429" in err_str or "rate_limit" in err_str.lower():
+             reason = "rate_limited"
+-        elif "401" in err_str or "auth" in err_str.lower():
++        elif "402" in err_str or "insufficient" in err_str.lower():
++            reason = "quota_exhausted"
++        elif "401" in err_str or "403" in err_str or "auth" in err_str.lower():
+             reason = "auth_error"
+         elif "404" in err_str:
+             reason = "model_not_found"
+         elif "timeout" in err_str.lower():
+             reason = "timeout"
+-        elif "5" in err_str[:1] and err_str[:3].isdigit():
++        elif err_str[:3].isdigit() and err_str[:1] == "5":
+             reason = "server_error"
+         return {
+             "provider": provider,
+@@ -218,6 +317,7 @@ def probe_one(
+             "input_tokens": None,
+             "output_tokens": None,
+             "error_reason": reason,
++            "verdict": classify_verdict(reason, err_str, exc),
+         }
+ 
+ 
+@@ -228,10 +328,19 @@ def run(
+     max_models: Optional[int] = None,
+     interval_s: float = 3.0,
+     dry_run: bool = False,
++    sweep_report: Optional[Path] = None,
++    timeout_s: float = REQUEST_TIMEOUT_S,
+ ) -> int:
+     providers = load_provider_config(config_path)
+-    targets = select_targets(providers, only=only, max_models=max_models)
+-    log.info("selected %d probe targets (%d providers)", len(targets), len({t[0] for t in targets}))
++    blocked = load_blocked_providers()
++    targets = select_targets(providers, only=only, max_models=max_models, blocked=blocked)
++    records: List[Dict[str, Any]] = []
++    log.info(
++        "selected %d probe targets (%d providers, %d blocklisted skipped)",
++        len(targets),
++        len({t[0] for t in targets}),
++        len(blocked),
++    )
+     if dry_run:
+         for pid, model, base_url, _ in targets:
+             print(f"{pid}\t{model}\t{base_url}")
+@@ -250,7 +359,15 @@ def run(
+     fail = 0
+     for i, (pid, model, base_url, api_key) in enumerate(targets):
+         log.info("[%d/%d] %s / %s", i + 1, len(targets), pid, model)
+-        result = probe_one(pid, model, base_url, api_key)
++        result = probe_one(pid, model, base_url, api_key, timeout_s=timeout_s)
++        records.append(
++            {
++                "provider": pid,
++                "model": model,
++                "verdict": result.get("verdict", "unverified"),
++                "error_reason": result.get("error_reason"),
++            }
++        )
+         tm.record_call(
+             provider=result["provider"],
+             model=result["model"],
+@@ -277,6 +394,18 @@ def run(
+         if i + 1 < len(targets):
+             time.sleep(interval_s)
+     log.info("done: %d ok, %d fail", ok, fail)
++    if sweep_report:
++        summary = write_sweep_report(sweep_report, records)
++        log.info(
++            "sweep report %s: verified=%d unverified=%d dead=%d",
++            sweep_report,
++            summary["counts"]["verified"],
++            summary["counts"]["unverified"],
++            summary["counts"]["dead"],
++        )
++        for record in records:
++            if record["verdict"] == "dead":
++                log.warning("  DEAD %s (%s)", record["provider"], record["error_reason"])
+     return 0 if ok > 0 else 1
+ 
+ 
+@@ -296,6 +425,8 @@ def main() -> int:
+     parser.add_argument("--max-models", type=int, help="cap models per provider")
+     parser.add_argument("--interval", type=float, default=3.0, help="seconds between probes")
+     parser.add_argument("--dry-run", action="store_true", help="list targets, no calls")
++    parser.add_argument("--sweep-report", type=Path, help="write per-route verdicts as JSON")
++    parser.add_argument("--timeout", type=float, default=REQUEST_TIMEOUT_S, help="per-request seconds")
+     args = parser.parse_args()
+     return run(
+         Path(args.config),
+@@ -304,6 +435,8 @@ def main() -> int:
+         max_models=args.max_models,
+         interval_s=args.interval,
+         dry_run=args.dry_run,
++        sweep_report=args.sweep_report,
++        timeout_s=args.timeout,
+     )
+ 
+ 
+diff --git a/scripts/rank_models.py b/scripts/rank_models.py
+index 84f3488..9f5dbaf 100644
+--- a/scripts/rank_models.py
++++ b/scripts/rank_models.py
+@@ -1,3 +1,9 @@
++"""DEPRECATED FOR new-api ORDERING (2026-12-01).
++This module is litellm-only and its U-formula is latency-dominant, so it is
++not used to order new-api channels. Current rules:
++~/CodingProjects/newapi-ranking-rules.md
++Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
++"""
+ #!/usr/bin/env python3
+ """
+ U-formula model ranking: U = A * (I^w / (C_opp * T)).
+diff --git a/scripts/reorder_chains.py b/scripts/reorder_chains.py
+index c25a0a5..733d967 100755
+--- a/scripts/reorder_chains.py
++++ b/scripts/reorder_chains.py
+@@ -38,6 +38,12 @@ Exit codes:
+     2 = no reorder needed (all chains already optimal)
+ 
+ Refs: task-board #195, #194. Depends on #196 (PenaltyStore), #163 (telemetry).
++
++DEPRECATED FOR new-api ORDERING (2026-12-01).
++This module is litellm-only and its U-formula is latency-dominant, so it is
++not used to order new-api channels. Current rules:
++~/CodingProjects/newapi-ranking-rules.md
++Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
+ """
+ 
+ from __future__ import annotations
+diff --git a/src/proxy_app/health_checker.py b/src/proxy_app/health_checker.py
+index dd6b85e..d068944 100644
+--- a/src/proxy_app/health_checker.py
++++ b/src/proxy_app/health_checker.py
+@@ -3,6 +3,7 @@ import logging
+ import os
+ import re
+ import time
++from pathlib import Path
+ from typing import Dict, Any, List
+ import litellm
+ 
+@@ -21,6 +22,34 @@ def _safe_error(error: object) -> str:
+     return _SECRET_IN_ERROR.sub(r"\1=[REDACTED]", str(error))
+ 
+ 
++def _blocked_provider_names(path: str | None = None) -> set[str]:
++    """Provider names listed in `config/dead_providers.yaml`.
++
++    The health checker pings every adapter, so a blocklisted provider would
++    otherwise be tried (and logged as a failure) on every interval. Dispatch
++    filtering is a separate concern; this only keeps dead providers out of the
++    ping loop.
++    """
++    import yaml
++
++    candidate = path or os.environ.get("DEAD_PROVIDERS_PATH") or str(
++        Path(__file__).resolve().parent.parent.parent
++        / "config"
++        / "dead_providers.yaml"
++    )
++    try:
++        with open(candidate) as handle:
++            data = yaml.safe_load(handle) or {}
++    except Exception:
++        return set()
++    names: set[str] = set()
++    for entry in data.get("blocked_providers", []) or []:
++        name = str((entry or {}).get("provider") or "").strip().lower()
++        if name:
++            names.add(name)
++    return names
++
++
+ class HealthChecker:
+     """
+     Background service to periodically check provider health.
+@@ -62,6 +91,7 @@ class HealthChecker:
+             for s in os.environ.get("HEALTH_CHECK_SKIP", SKIP_DEFAULT).split(",")
+             if s.strip()
+         }
++        skip |= _blocked_provider_names()
+         if skip:
+             logger.info(f"Health checks skipping {len(skip)} providers: {sorted(skip)}")
+ 
+diff --git a/src/proxy_app/routing/chain_selector.py b/src/proxy_app/routing/chain_selector.py
+index 94dad6f..a65354b 100644
+--- a/src/proxy_app/routing/chain_selector.py
++++ b/src/proxy_app/routing/chain_selector.py
+@@ -136,16 +136,6 @@ def load_capabilities(
+     except ImportError:
+         return result
+ 
+-    if overrides_path:
+-        try:
+-            with open(overrides_path, "r", encoding="utf-8") as fh:
+-                overrides = yaml.safe_load(fh) or {}
+-            for key, value in overrides.items():
+-                if isinstance(value, list):
+-                    result[str(key)] = _caps_from_keywords(value)
+-        except (OSError, ValueError, AttributeError):
+-            pass
+-
+     if providers_db_path:
+         try:
+             with open(providers_db_path, "r", encoding="utf-8") as fh:
+@@ -166,6 +156,18 @@ def load_capabilities(
+         except (OSError, ValueError, AttributeError):
+             pass
+ 
++    # Apply explicit model overrides last so they replace database metadata,
++    # including provider-level capability defaults.
++    if overrides_path:
++        try:
++            with open(overrides_path, "r", encoding="utf-8") as fh:
++                overrides = yaml.safe_load(fh) or {}
++            for key, value in overrides.items():
++                if isinstance(value, list):
++                    result[str(key)] = _caps_from_keywords(value)
++        except (OSError, ValueError, AttributeError):
++            pass
++
+     return result
+ 
+ 
+diff --git a/src/proxy_app/routing/free_policy.py b/src/proxy_app/routing/free_policy.py
+index 24741f1..83583d6 100644
+--- a/src/proxy_app/routing/free_policy.py
++++ b/src/proxy_app/routing/free_policy.py
+@@ -219,7 +219,7 @@ def provider_type(cache: dict[str, Any], provider: str) -> str:
+ 
+ def model_is_free(cache: dict[str, Any], provider: str, model: str) -> bool:
+     """Free if the catalog says so, or if the model id itself is marked free."""
+-    if str(model).endswith(":free"):
++    if str(model).endswith((":free", "-free")):
+         return True
+     free_models = _lookup(cache["models"], provider, set()) or set()
+     return bool(free_models) and model in free_models
