@@ -19,15 +19,21 @@ Inert module: wired into USE_DYNAMIC_CHAIN middleware by #481.
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .yaml_cache import load_yaml_cached
+# Allow running as script for self-test
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
 
-from .latency_predictor import LatencyPredictor, Prediction
-from .request_features import Capabilities, RequestFeatures
-from .tier_classifier import Tier, model_meets_floor
+from proxy_app.routing.yaml_cache import load_yaml_cached
+
+from proxy_app.routing.latency_predictor import LatencyPredictor, Prediction
+from proxy_app.routing.request_features import Capabilities, RequestFeatures
+from proxy_app.routing.tier_classifier import Tier, model_meets_floor
 
 # ---------------------------------------------------------------------------
 # Static tables
@@ -436,7 +442,7 @@ def to_debug_header(result: SelectResult, virtual_model_id: str) -> str:
 
 def _demo() -> None:
     """Self-check: build a chain for a vision request with mixed candidates."""
-    from .request_features import extract_request_features
+    from proxy_app.routing.request_features import extract_request_features
 
     selector = ChainSelector(
         model_scores={"groq/llama-3.1-8b-instant": 0.55, "openai/gpt-4o-mini": 0.62},
@@ -458,7 +464,7 @@ def _demo() -> None:
         ]
     }
     features = extract_request_features(body)
-    from .tier_classifier import classify_request
+    from proxy_app.routing.tier_classifier import classify_request
 
     tier = classify_request(features)
     candidates = [

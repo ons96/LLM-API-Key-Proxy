@@ -19,6 +19,10 @@ is a dict lookup (<2ms for <=50 candidates).
 Composition: consumes RequestFeatures.estimated_input_tokens via callers and
 the #476 OutputEstimator for output_tokens; this module only needs the
 output-token count as an argument.
+
+Identity resolution (#1443): gateway providers (freetheai, blaze-free, etc.)
+forward to real upstreams. This predictor accepts an optional ModelIdentityResolver
+to map gateway (provider, model) -> upstream (provider, model) for lookups.
 """
 
 from __future__ import annotations
@@ -67,6 +71,8 @@ class Prediction:
     p_fail: float
     confidence: float
     source: str  # telemetry | leaderboard | speeds | default
+    upstream_provider: str = ""
+    upstream_model: str = ""
 
     def to_debug_header(self) -> str:
         """Single-line value for the X-Route-Prediction debug header.
@@ -74,7 +80,7 @@ class Prediction:
         Header injection into the request pipeline lands with #480/#481;
         this helper only formats the payload.
         """
-        return (
+        base = (
             f"{self.provider}/{self.model} "
             f"E={self.e_time_ms:.0f}ms "
             f"ttft={self.ttft_ms:.0f}ms "
@@ -83,6 +89,9 @@ class Prediction:
             f"conf={self.confidence:.1f} "
             f"src={self.source}"
         )
+        if self.upstream_provider and (self.upstream_provider != self.provider or self.upstream_model != self.model):
+            base += f" upstream={self.upstream_provider}/{self.upstream_model}"
+        return base
 
 
 class LatencyPredictor:
@@ -97,6 +106,8 @@ class LatencyPredictor:
         window_h: int = DEFAULT_WINDOW_H,
         cache_ttl: float = DEFAULT_CACHE_TTL,
         min_completion_tokens: int = DEFAULT_MIN_COMPLETION_TOKENS,
+        identity_resolver: Optional[object] = None,  # ModelIdentityResolver (avoid circular import)
+        config_dir: Optional[str] = None,
     ) -> None:
         self.telemetry_db = telemetry_db if telemetry_db is not None else DEFAULT_TELEMETRY_DB
         self.leaderboard_csv = (
@@ -108,6 +119,35 @@ class LatencyPredictor:
         self.cache_ttl = cache_ttl
         self.min_completion_tokens = min_completion_tokens
         self._cache: Dict[str, Tuple[float, object]] = {}
+        self._identity_resolver = identity_resolver
+        self._config_dir = config_dir
+        self._resolver_initialized = False
+
+    def _get_resolver(self):
+        """Lazy-initialize the identity resolver."""
+        if self._resolver_initialized:
+            return self._identity_resolver
+        self._resolver_initialized = True
+        if self._identity_resolver is not None:
+            return self._identity_resolver
+        try:
+            from .model_identity import get_resolver
+            if self._config_dir is None:
+                self._config_dir = os.path.join(os.path.dirname(__file__), "..", "..", "config")
+            self._identity_resolver = get_resolver(self._config_dir)
+            return self._identity_resolver
+        except Exception:
+            return None
+
+    def _resolve_upstream(self, provider: str, model: str) -> Tuple[str, str]:
+        """Resolve gateway (provider, model) to upstream (provider, model)."""
+        resolver = self._get_resolver()
+        if resolver is None:
+            return provider, model
+        try:
+            return resolver.resolve_upstream(provider, model)
+        except Exception:
+            return provider, model
 
     # -- aggregate loaders (cached) -------------------------------------
 
@@ -264,35 +304,42 @@ class LatencyPredictor:
 
     def predict(self, provider: str, model: str, output_tokens: int = 200) -> Prediction:
         """Best-source prediction for one candidate."""
+        # Resolve to upstream for lookups
+        upstream_provider, upstream_model = self._resolve_upstream(provider, model)
+
         telemetry = self._load_telemetry()
-        hit = telemetry.get((provider, model))
+        hit = telemetry.get((upstream_provider, upstream_model))
         if hit is not None and hit[3] >= self.min_samples and hit[0] > 0:
             tps, ttft_ms, p_fail, _ = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, p_fail, output_tokens),
                 ttft_ms, tps, p_fail, _CONFIDENCE["telemetry"], "telemetry",
+                upstream_provider, upstream_model,
             )
         leaderboard = self._load_leaderboard()
-        hit = leaderboard.get((provider, model))
+        hit = leaderboard.get((upstream_provider, upstream_model))
         if hit is not None:
             ttft_ms, tps = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, DEFAULT_P_FAIL, output_tokens),
                 ttft_ms, tps, DEFAULT_P_FAIL, _CONFIDENCE["leaderboard"], "leaderboard",
+                upstream_provider, upstream_model,
             )
         speeds = self._load_speeds()
-        hit = speeds.get(provider)
+        hit = speeds.get(upstream_provider)
         if hit is not None:
             ttft_ms, tps = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, DEFAULT_P_FAIL, output_tokens),
                 ttft_ms, tps, DEFAULT_P_FAIL, _CONFIDENCE["speeds"], "speeds",
+                upstream_provider, upstream_model,
             )
         return Prediction(
             provider, model,
             self._e_time(DEFAULT_TTFT_MS, DEFAULT_TPS, DEFAULT_P_FAIL, output_tokens),
             DEFAULT_TTFT_MS, DEFAULT_TPS, DEFAULT_P_FAIL,
             DEFAULT_CONFIDENCE, "default",
+            upstream_provider, upstream_model,
         )
 
     def predict_many(
