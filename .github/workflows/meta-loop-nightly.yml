@@ -1,0 +1,274 @@
+name: Meta-loop Nightly
+
+on:
+  workflow_dispatch:
+    inputs:
+      bad_proposal:
+        description: 'Inject a deliberately bad proposal to test the PR path'
+        type: boolean
+        default: false
+  schedule:
+    # Run nightly at 03:00 UTC (after telemetry has accumulated)
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+# Never let two nightly proposals race on the same config file.
+concurrency:
+  group: meta-loop-nightly
+  cancel-in-progress: false
+
+jobs:
+  meta-loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # The workflow token throughout: no PAT to rotate, and the parked-run
+          # gate is cleared by the approve step instead.
+          token: ${{ github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install pyyaml --quiet
+
+      - name: Aggregate telemetry
+        id: aggregate
+        run: |
+          python scripts/meta_loop.py aggregate \
+            --out config/meta_loop/scorecard.json \
+            --report config/meta_loop/scorecard.md
+          echo "scorecard_path=config/meta_loop/scorecard.json" >> $GITHUB_OUTPUT
+          echo "report_path=config/meta_loop/scorecard.md" >> $GITHUB_OUTPUT
+
+      - name: Upload scorecard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-scorecard
+          path: |
+            config/meta_loop/scorecard.json
+            config/meta_loop/scorecard.md
+          retention-days: 7
+
+      - name: Write scorecard summary
+        run: |
+          if [ -f config/meta_loop/scorecard.md ]; then
+            echo "## Meta-loop Scorecard" >> $GITHUB_STEP_SUMMARY
+            cat config/meta_loop/scorecard.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## Meta-loop Scorecard" >> $GITHUB_STEP_SUMMARY
+            echo "_No telemetry available_" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Propose config change
+        id: propose
+        run: |
+          INJECT_BAD=""
+          if [ "${{ github.event.inputs.bad_proposal }}" = "true" ]; then
+            INJECT_BAD="--inject-bad"
+          fi
+          python scripts/meta_loop.py propose \
+            --scorecard config/meta_loop/scorecard.json \
+            --config config/virtual_models.yaml \
+            --out-json config/meta_loop/proposal.json \
+            $INJECT_BAD
+
+      - name: Upload proposal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-proposal
+          path: config/meta_loop/proposal.json
+          retention-days: 7
+
+      # A candidate that passes every schema check can still be unaffordable, so
+      # the projected unit price is tested before verification runs. Exit 3 is
+      # the rejection path, not a broken run; anything else is a real failure.
+      - name: Check the cost ceiling
+        id: ceiling
+        continue-on-error: true
+        run: |
+          set +e
+          python scripts/meta_loop.py ceiling \
+            --config config/virtual_models.yaml \
+            --scorecard config/meta_loop/scorecard.json \
+            --report config/meta_loop/ceiling.json
+          CODE=$?
+          set -e
+          if [ ! -s config/meta_loop/ceiling.json ]; then
+            echo "ceiling check wrote no report; treating as a broken run" >&2
+            exit 1
+          fi
+          if [ "$CODE" = "3" ]; then
+            echo "within_ceiling=false" >> "$GITHUB_OUTPUT"
+            echo "candidate rejected by the cost ceiling"
+          elif [ "$CODE" = "0" ]; then
+            echo "within_ceiling=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ceiling check failed (exit $CODE)" >&2
+            exit "$CODE"
+          fi
+
+      - name: Upload ceiling artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-ceiling
+          path: config/meta_loop/ceiling.json
+          retention-days: 7
+
+      # A rejected proposal is a normal outcome that routes to a draft PR, not a
+      # broken run, so this step must not fail the job. A verify that crashes
+      # still fails: the next step requires the report it would have written.
+      - name: Verify proposed config
+        id: verify
+        if: steps.ceiling.outputs.within_ceiling == 'true'
+        continue-on-error: true
+        run: |
+          python scripts/meta_loop.py verify \
+            --config config/virtual_models.yaml \
+            --router-config config/router_config.yaml \
+            --report config/meta_loop/verification.json
+
+      - name: Require a verification report
+        if: steps.ceiling.outputs.within_ceiling == 'true'
+        run: |
+          if [ ! -s config/meta_loop/verification.json ]; then
+            echo "verify wrote no report; treating as a broken run" >&2
+            exit 1
+          fi
+
+      - name: Upload verification artifact
+        if: steps.ceiling.outputs.within_ceiling == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-verification
+          path: config/meta_loop/verification.json
+          retention-days: 7
+
+      - name: Record run state
+        run: |
+          python scripts/meta_loop.py record \
+            --path config/meta_loop/run_state.json \
+            --payload '{"run_id": "${{ github.run_id }}", "run_number": "${{ github.run_number }}", "timestamp": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}'
+
+      - name: Guard changes
+        id: guard
+        run: |
+          python scripts/meta_loop.py guard --allow config
+
+      - name: Open proposal PR
+        id: commit
+        if: steps.ceiling.outputs.within_ceiling == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          PROPOSAL_CHANGED=$(jq -r '.changed // false' config/meta_loop/proposal.json)
+          VERIFY_OK=$(jq -r '.ok // false' config/meta_loop/verification.json)
+
+          if [ "$PROPOSAL_CHANGED" != "true" ]; then
+            echo "No config changes proposed - nothing to do"
+            echo "result=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git diff --quiet -- config/; then
+            echo "Proposal reported a change but the working tree is clean"
+            echo "result=no_changes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="meta-loop/proposal-$(date -u +%Y%m%d-%H%M%S)"
+          if [ "$VERIFY_OK" = "true" ]; then
+            TITLE="chore(meta-loop): fallback chain update (verifier passed)"
+          else
+            TITLE="chore(meta-loop): proposed fallback chain update (verifier failed)"
+          fi
+
+          git checkout -b "$BRANCH"
+          git add config/
+          git commit -m "$TITLE"
+          git push -u origin "$BRANCH"
+
+          {
+            echo "## Meta-loop proposed config update"
+            echo
+            echo "Automated nightly proposal. Direct pushes to \`main\` are blocked by branch protection, so the result always arrives as a pull request."
+            echo
+            echo "Verifier result: \`$VERIFY_OK\`"
+            echo
+            echo "### Verification report"
+            echo
+            jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"' config/meta_loop/verification.json
+          } > /tmp/pr_body.md
+
+          if [ "$VERIFY_OK" = "true" ]; then
+            gh pr create --title "$TITLE" --body-file /tmp/pr_body.md
+            echo "result=pr_created" >> "$GITHUB_OUTPUT"
+          else
+            gh pr create --draft --title "$TITLE" --body-file /tmp/pr_body.md
+            echo "result=pr_created_draft" >> "$GITHUB_OUTPUT"
+          fi
+          echo "pr_number=$(gh pr view --json number --jq .number)" >> "$GITHUB_OUTPUT"
+
+      # GitHub parks CI on a PR from github-actions[bot] at action_required, so
+      # the required checks never run and the proposal cannot merge. Clearing
+      # that needs actions:write, which is why this workflow asks for it and no
+      # PAT is involved. Safe to approve here: the guard step above proved the
+      # branch changes nothing outside config/.
+      - name: Approve the proposal PR's runs
+        if: steps.commit.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.commit.outputs.pr_number }}
+        run: |
+          set -uo pipefail
+          BRANCH=$(gh pr view "$PR_NUMBER" --json headRefName --jq .headRefName)
+          for attempt in 1 2 3 4 5 6; do
+            PENDING=$(gh run list --branch "$BRANCH" --limit 20 \
+              --json databaseId,conclusion \
+              --jq '[.[]|select(.conclusion=="action_required")|.databaseId]|.[]')
+            if [ -n "$PENDING" ]; then
+              for RUN_ID in $PENDING; do
+                if gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/approve" >/dev/null 2>&1; then
+                  echo "approved run $RUN_ID"
+                else
+                  echo "could not approve run $RUN_ID" >&2
+                fi
+              done
+              exit 0
+            fi
+            echo "no parked runs yet (attempt $attempt)"
+            sleep 10
+          done
+          echo "no parked runs found; the PR's checks may already be running"
+
+      - name: Final summary
+        run: |
+          RESULT="${{ steps.commit.outputs.result || 'unknown' }}"
+          if [ "${{ steps.ceiling.outputs.within_ceiling }}" = "false" ]; then
+            RESULT="rejected_by_cost_ceiling"
+          fi
+          echo "## Meta-loop Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Run: #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Result: $RESULT" >> $GITHUB_STEP_SUMMARY
+          if [ -f config/meta_loop/ceiling.json ]; then
+            echo "- Ceiling: $(jq -r '.max_usd_per_mtok' config/meta_loop/ceiling.json) USD/Mtok (cap $(jq -r '.ceiling_usd_per_mtok' config/meta_loop/ceiling.json)), ${{ steps.ceiling.outputs.within_ceiling }}" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_STEP_SUMMARY

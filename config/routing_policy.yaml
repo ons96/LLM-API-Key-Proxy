@@ -1,0 +1,40 @@
+# routing_policy.yaml - the only file the L4 meta-loop may rewrite (#1412).
+#
+# Read by src/proxy_app/routing/routing_policy.py. Every entry is a hint for
+# the classify-then-dispatch hook (#1413); when this file says nothing about a
+# category, the request follows the existing default chain unchanged.
+#
+# Schema (version 1):
+#   version: 1
+#   categories:
+#     <task-class>:
+#       targets: [<provider/model | virtual-model-id>, ...]   # ordered, first = preferred
+#       max_tokens: <int>        # optional output cap for the class
+#       latency_hint: <str>      # optional free-form note ("low", "balanced")
+#
+# <task-class> must be one of the TaskClass values in
+# src/proxy_app/routing/request_features.py. Anything else is ignored, never
+# fatal: the loader drops unknown keys and falls back to the default chain.
+#
+# Write-surface rules, enforced by the M3/M4 gates (#1423):
+#   * Only this file may change; src/, tests/ and other config files are off
+#     limits to the loop.
+#   * A malformed file must leave the gateway serving, so the loader returns
+#     "no policy" on any parse or schema error instead of raising.
+#
+# Shipped default: EMPTY. Loading this file must not change a single routing
+# decision. Populate a category only after the replay scorecard (#1418) shows
+# it beats the default chain.
+#
+# Example (inert until uncommented):
+#   categories:
+#     code-gen:
+#       targets: [coder-free-pool, default-chat]
+#       max_tokens: 2048
+#     reasoning:
+#       targets: [reasoning-pool]
+#       latency_hint: high
+
+version: 1
+
+categories: {}

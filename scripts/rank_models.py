@@ -283,6 +283,11 @@ def compute_opportunity_cost(
     free_one_time: ONE_TIME_K / (remaining+1) (scarce, preserve for complex)
     paid: C_OPP_CAP (avoid; only as last resort)
     """
+    if not categories:
+        # #1441: an unloaded provider DB means "unknown", not "paid". Treating
+        # the empty set as paid pushed every candidate to C_OPP_CAP and made
+        # the ranker behave as if the whole catalog were expensive.
+        return 1.0
     cat = categories.get(provider)
     if cat is None:
         # Unknown provider — assume paid (safe default).

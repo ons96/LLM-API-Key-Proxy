@@ -46,6 +46,10 @@ DEFAULT_CACHE_TTL = float(os.environ.get("LATENCY_CACHE_TTL", "30.0"))
 # connection overhead; excluding them keeps throughput aggregates honest.
 # No-op when the column is absent (older schemas).
 DEFAULT_MIN_COMPLETION_TOKENS = int(os.environ.get("LATENCY_MIN_COMPLETION_TOKENS", "50"))
+# Stalled attempts (client disconnects, upstream hangs) record ttft_ms of
+# minutes; a plain AVG then claims a 4s model takes 130s. Successful rows
+# slower than this cap are dropped from the latency average only.
+_STALL_CAP_MS = int(os.environ.get("LATENCY_STALL_CAP_MS", "60000"))
 
 # confidence per data source (telemetry >= leaderboard >= speeds >= default)
 _CONFIDENCE = {"telemetry": 1.0, "leaderboard": 0.7, "speeds": 0.5, "default": DEFAULT_CONFIDENCE}
@@ -151,8 +155,10 @@ class LatencyPredictor:
                     "COALESCE(NULLIF(concrete_model, ''), model)" if has_concrete else "model"
                 )
                 cutoff = time.time() - (self.window_h * 3600)
+                # Probes are capped at exactly min_completion_tokens, so a
+                # strict > keeps them out; >= let every probe through.
                 probe_filter = (
-                    f" AND completion_tokens >= {int(self.min_completion_tokens)}"
+                    f" AND completion_tokens > {int(self.min_completion_tokens)}"
                     if has_completion
                     else ""
                 )
@@ -161,8 +167,11 @@ class LatencyPredictor:
                     SELECT {prov_expr} AS provider, {model_expr} AS model,
                            COUNT(*) AS samples,
                            SUM(CASE WHEN status='success' THEN 1.0 ELSE 0.0 END) AS successes,
-                           AVG(tps) AS avg_tps,
-                           AVG(ttft_ms) AS avg_ttft_ms
+                           AVG(CASE WHEN status='success' THEN tps END) AS avg_tps,
+                           AVG(CASE WHEN status='success'
+                                     AND ttft_ms IS NOT NULL
+                                     AND ttft_ms <= {_STALL_CAP_MS}
+                                    THEN ttft_ms END) AS avg_ttft_ms
                     FROM llm_events
                     WHERE ts_start >= ? AND provider IS NOT NULL AND model IS NOT NULL
                     {probe_filter}

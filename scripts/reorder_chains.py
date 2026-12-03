@@ -66,6 +66,16 @@ except ImportError as exc:
 
 logger = logging.getLogger("reorder_chains")
 
+# #1441: an empty chain must never reach the config. A single refusal is logged
+# and skipped; more than this fraction of the file aborts before the write, so
+# a ranker regression cannot ship a gutted config and systemd sees a non-zero
+# exit instead of a successful partial write.
+EMPTY_CHAIN_ABORT_RATIO = 0.2
+
+
+class EmptyChainAbort(RuntimeError):
+    """Too many chains came back empty; the config was not written."""
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -79,6 +89,15 @@ DEFAULT_TIER_CONFIG = _REPO_ROOT / "config" / "tier_config.yaml"
 DEFAULT_TELEMETRY_DB = os.environ.get(
     "TELEMETRY_DB_PATH", str(_REPO_ROOT / "data" / "telemetry.db")
 )
+# Canary (#1424): a rewritten config is a candidate, not a proven one. Each
+# rewrite records a window plus the backup it can be restored from, and the next
+# timer tick reverts it if the live fallback/error rate regressed. Off unless
+# --canary-state is passed, so a hand run never overwrites live canary state.
+DEFAULT_CANARY_STATE = _REPO_ROOT / "data" / "canary_state.json"
+CANARY_WINDOW_MINUTES = int(os.environ.get("REORDER_CANARY_WINDOW_MINUTES", "30"))
+CANARY_MIN_SAMPLES = int(os.environ.get("REORDER_CANARY_MIN_SAMPLES", "50"))
+LOOP_POLICY_PATH = _REPO_ROOT / "config" / "loop_policy.yaml"
+
 DEFAULT_WINDOW_H = int(os.environ.get("REORDER_WINDOW_H", "24"))
 DEFAULT_MIN_SAMPLES = int(os.environ.get("REORDER_MIN_SAMPLES", "5"))
 DEFAULT_MAX_TPS = float(os.environ.get("REORDER_MAX_TPS", "3000"))
@@ -126,6 +145,109 @@ def load_static_virtual_models(path: Path) -> Dict[str, object]:
         logger.warning("could not parse %s: %r", path, exc)
         return {}
     return cfg.get("virtual_models", {}) or {}
+
+
+def load_canary_policy(path: Optional[Path] = None) -> Dict[str, object]:
+    """Read the ``canary`` section of ``config/loop_policy.yaml``.
+
+    Falls back to the env-backed constants when the file is missing or
+    malformed, so a timer tick without a policy file behaves as before.
+    """
+    defaults: Dict[str, object] = {
+        "enabled": True,
+        "window_minutes": CANARY_WINDOW_MINUTES,
+        "min_samples": CANARY_MIN_SAMPLES,
+        "fallback_rate_threshold": 0.10,
+        "error_rate_threshold": 0.05,
+    }
+    policy_path = path or LOOP_POLICY_PATH
+    if not policy_path.exists():
+        return defaults
+    try:
+        with policy_path.open("r") as handle:
+            data = yaml.safe_load(handle) or {}
+    except Exception as exc:
+        logger.warning("could not parse %s: %r", policy_path, exc)
+        return defaults
+    section = data.get("canary")
+    if not isinstance(section, dict):
+        return defaults
+    merged = dict(defaults)
+    if isinstance(section.get("enabled"), bool):
+        merged["enabled"] = section["enabled"]
+    for key in ("window_minutes", "min_samples"):
+        value = section.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            merged[key] = value
+    thresholds = section.get("thresholds") or {}
+    if isinstance(thresholds, dict):
+        for key, policy_key in (
+            ("fallback_rate_threshold", "fallback_rate_increase"),
+            ("error_rate_threshold", "error_rate_increase"),
+        ):
+            value = thresholds.get(policy_key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                merged[key] = float(value)
+    return merged
+
+
+def start_canary_for(
+    config_path: Path,
+    backup_path: Path,
+    state_path: Path,
+    telemetry_db: str,
+) -> bool:
+    """Record a canary window for a config we just rewrote. Best-effort.
+
+    A canary failure must never fail the reorder: the config on disk is already
+    the improved one and the .bak is already there, so the operator keeps a
+    working rollback either way. Returns True when the window was recorded.
+    """
+    policy = load_canary_policy()
+    if not policy["enabled"]:
+        logger.info("canary disabled by loop_policy.yaml; no window recorded")
+        return False
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import canary as canary_mod
+
+        canary_mod.start_canary(
+            config_file=str(config_path),
+            backup_file=str(backup_path),
+            window_minutes=int(policy["window_minutes"]),
+            min_samples=int(policy["min_samples"]),
+            fallback_threshold=float(policy["fallback_rate_threshold"]),
+            error_threshold=float(policy["error_rate_threshold"]),
+            telemetry_db=Path(telemetry_db),
+            state_path=state_path,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("could not start canary: %r", exc)
+        return False
+
+
+def check_canary_before_reorder(
+    state_path: Optional[Path],
+    telemetry_db: str,
+) -> Optional[str]:
+    """Revert an active canary that regressed. Returns the reason, or None."""
+    if state_path is None:
+        return None
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import canary as canary_mod
+    except Exception as exc:
+        logger.debug("canary module unavailable: %r", exc)
+        return None
+    state, reason = canary_mod.check_canary(Path(telemetry_db), state_path)
+    if reason is None:
+        return None
+    if not canary_mod.revert_canary(state, state_path):
+        logger.error("canary regression (%s) but the revert failed", reason)
+        return reason
+    logger.warning("canary regression (%s); restored %s", reason, state.config_file)
+    return reason
 
 
 def is_probe_row(completion_tokens, tps) -> bool:
@@ -620,6 +742,7 @@ def reorder_config(
     dry_run: bool = False,
     use_u_formula: bool = False,
     tier_config_path: Optional[Path] = None,
+    canary_state: Optional[Path] = None,
 ) -> Tuple[int, int, List[str]]:
     """Reorder all virtual_models in config. Returns (total_models, reordered_count, log).
 
@@ -676,6 +799,7 @@ def reorder_config(
 
     log_lines: List[str] = [log_lines_intro]
     reordered_count = 0
+    refused_empty = 0
 
     for model_id, model_cfg in virtual_models.items():
         chain = model_cfg.get("fallback_chain", [])
@@ -685,6 +809,12 @@ def reorder_config(
                 if not blocked_reason(c.get("provider", ""), c.get("model", ""), policy)
             ]
         if not chain:
+            if model_cfg.get("fallback_chain"):
+                logger.warning(
+                    "%s: every entry removed by policy; keeping original chain",
+                    model_id,
+                )
+                log_lines.append(f"[{model_id}] ALL BLOCKED — kept original chain")
             continue
         original_order = [(c.get("provider"), c.get("model")) for c in chain]
         if use_u_formula:
@@ -739,6 +869,19 @@ def reorder_config(
                 log_lines.append(f"[{model_id}] free-baseline demotions:")
                 log_lines.extend(f"  {line}" for line in baseline_logs)
 
+        if not new_chain:
+            refused_empty += 1
+            logger.warning(
+                "%s: ranker returned an empty chain; keeping original %d entries",
+                model_id,
+                len(chain),
+            )
+            log_lines.append(
+                f"[{model_id}] REFUSED empty chain — kept original "
+                f"({len(chain)} entries)"
+            )
+            continue
+
         new_order = [(c.get("provider"), c.get("model")) for c in new_chain]
         if new_order != original_order:
             reordered_count += 1
@@ -747,6 +890,17 @@ def reorder_config(
             log_lines.append(f"[{model_id}] unchanged ({len(chain)} entries):")
         log_lines.extend(reasons)
         model_cfg["fallback_chain"] = new_chain
+
+    total_models = len(virtual_models)
+    if (
+        refused_empty >= 2
+        and total_models
+        and refused_empty / total_models > EMPTY_CHAIN_ABORT_RATIO
+    ):
+        raise EmptyChainAbort(
+            f"{refused_empty}/{total_models} virtual models produced an empty "
+            f"chain; refusing to write {config_path}"
+        )
 
     # #405: inject policy-fixed virtual models (e.g. safe-coding via PrivAiTe)
     # from a separate static file so the telemetry rebuild never clobbers them.
@@ -793,6 +947,14 @@ def reorder_config(
         with config_path.open("w") as f:
             yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
         log_lines.insert(1, f"REWROTE {config_path} (backup: {backup_path.name})")
+        if canary_state is not None and start_canary_for(
+            config_path, backup_path, canary_state, telemetry_db
+        ):
+            window = int(load_canary_policy()["window_minutes"])
+            log_lines.insert(
+                1,
+                f"CANARY started ({window}m window, revert target {backup_path.name})",
+            )
 
     return len(virtual_models), reordered_count, log_lines
 
@@ -856,6 +1018,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=DEFAULT_TIER_CONFIG,
         help=f"Path to tier_config.yaml (default: {DEFAULT_TIER_CONFIG})",
     )
+    parser.add_argument(
+        "--canary-state",
+        type=Path,
+        default=None,
+        help=(
+            "Record a canary window after each rewrite in this file "
+            f"(suggested: {DEFAULT_CANARY_STATE})"
+        ),
+    )
+    parser.add_argument(
+        "--check-canary",
+        action="store_true",
+        help="revert an active canary that regressed, and skip this reorder tick",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -867,17 +1043,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("config not found: %s", args.config)
         return 1
 
-    total, reordered, log_lines = reorder_config(
-        config_path=args.config,
-        telemetry_db=args.telemetry_db,
-        window_h=args.window_h,
-        min_samples=args.min_samples,
-        max_tps=args.max_tps,
-        max_ttft_ms=args.max_ttft_ms,
-        dry_run=args.dry_run,
-        use_u_formula=args.use_u_formula,
-        tier_config_path=args.tier_config,
-    )
+    if args.check_canary:
+        reason = check_canary_before_reorder(args.canary_state, args.telemetry_db)
+        if reason:
+            print(f"CANARY REVERTED: {reason}")
+            return 0
+
+    try:
+        total, reordered, log_lines = reorder_config(
+            config_path=args.config,
+            telemetry_db=args.telemetry_db,
+            window_h=args.window_h,
+            min_samples=args.min_samples,
+            max_tps=args.max_tps,
+            max_ttft_ms=args.max_ttft_ms,
+            dry_run=args.dry_run,
+            use_u_formula=args.use_u_formula,
+            tier_config_path=args.tier_config,
+            canary_state=args.canary_state,
+        )
+    except EmptyChainAbort as exc:
+        logger.error("%s", exc)
+        return 3
 
     for line in log_lines:
         print(line)
