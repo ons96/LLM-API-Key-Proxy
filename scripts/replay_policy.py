@@ -44,9 +44,11 @@ DEFAULT_POLICY = REPO_ROOT / "config" / "routing_policy.yaml"
 DEFAULT_VIRTUAL_MODELS = REPO_ROOT / "config" / "virtual_models.yaml"
 
 # Floor for classifier agreement. RATCHET: raise it as the classifier improves;
-# never lower it to make a change pass. It is at the measured baseline so the
-# corpus reports the real number today instead of failing on a known gap.
-DEFAULT_MIN_AGREEMENT = 0.6
+# never lower it to make a change pass. At 1.0 because the corpus is frozen and
+# every entry is unambiguous: adding an entry means teaching the classifier to
+# classify it (or the floor moves down, which is the thing this constant
+# exists to prevent).
+DEFAULT_MIN_AGREEMENT = 1.0
 
 CAPABILITY_BITS = {
     "text": Capabilities.TEXT,
