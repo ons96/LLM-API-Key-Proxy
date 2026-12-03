@@ -318,6 +318,59 @@ def test_sqlite_aggregate_prices_token_columns(tmp_path: Path) -> None:
     assert card["models"]["paid/model-a"]["cost_usd"] == pytest.approx(0.59)
 
 
+def test_live_schema_input_and_output_tokens_are_priced(tmp_path: Path) -> None:
+    # The real api_calls schema names the columns input_tokens/output_tokens.
+    # Reading only prompt_tokens/completion_tokens priced the live database at
+    # zero and reported every model as free.
+    db = tmp_path / "live-schema.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE api_calls (id INTEGER PRIMARY KEY, provider TEXT NOT NULL,"
+        " model TEXT NOT NULL, success BOOLEAN, response_time_ms INTEGER,"
+        " input_tokens INTEGER, output_tokens INTEGER, cost_estimate_usd REAL)"
+    )
+    conn.execute(
+        "INSERT INTO api_calls (provider, model, success, response_time_ms,"
+        " input_tokens, output_tokens, cost_estimate_usd)"
+        " VALUES ('paid', 'model-a', 1, 100, 1000000, 0, 0.59)"
+    )
+    conn.commit()
+    conn.close()
+
+    card = meta_loop.aggregate(db, prices=price_table())
+
+    entry = card["models"]["paid/model-a"]
+    assert entry["prompt_tokens"] == 1_000_000
+    assert entry["cost_usd"] == pytest.approx(0.59)
+    assert entry["cost_source"] == "table"
+    assert entry["usd_per_mtok"] == pytest.approx(0.59)
+
+
+def test_recorded_cost_is_used_when_there_are_no_token_counts(tmp_path: Path) -> None:
+    db = tmp_path / "recorded.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE api_calls (id INTEGER PRIMARY KEY, provider TEXT NOT NULL,"
+        " model TEXT NOT NULL, success BOOLEAN, response_time_ms INTEGER,"
+        " input_tokens INTEGER, output_tokens INTEGER, cost_estimate_usd REAL)"
+    )
+    conn.execute(
+        "INSERT INTO api_calls (provider, model, success, response_time_ms,"
+        " input_tokens, output_tokens, cost_estimate_usd)"
+        " VALUES ('paid', 'model-a', 1, 200, NULL, NULL, 0.25)"
+    )
+    conn.commit()
+    conn.close()
+
+    card = meta_loop.aggregate(db, prices=price_table())
+
+    entry = card["models"]["paid/model-a"]
+    assert entry["cost_usd"] == pytest.approx(0.25)
+    assert entry["cost_source"] == "recorded"
+    assert entry["priced"] is True
+    assert entry["free"] is False
+
+
 def test_sqlite_prefers_the_table_that_has_provider_columns(tmp_path: Path) -> None:
     db = tmp_path / "both-tables.db"
     conn = sqlite3.connect(db)
