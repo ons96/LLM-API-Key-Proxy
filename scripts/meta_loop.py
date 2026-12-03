@@ -48,6 +48,11 @@ STATE_DIR = REPO_ROOT / "config" / "meta_loop"
 
 MIN_SAMPLES = int(os.getenv("META_LOOP_MIN_SAMPLES", "5"))
 LOOKBACK_HOURS = int(os.getenv("META_LOOP_LOOKBACK_HOURS", "24"))
+# Hard cost ceiling (#1424), USD per blended million tokens. A candidate whose
+# priciest target projects above this is rejected before verification: passing
+# every schema check says nothing about whether the config is affordable.
+DEFAULT_COST_CEILING_USD = float(os.getenv("META_LOOP_COST_CEILING_USD", "0.50"))
+LOOP_POLICY_PATH = REPO_ROOT / "config" / "loop_policy.yaml"
 
 ENTRY_RE = re.compile(r"^(?P<indent>\s*)- provider:\s*(?P<provider>.*?)\s*$")
 MODEL_RE = re.compile(r"^(?P<indent>\s*)model:\s*(?P<model>.*?)\s*$")
@@ -279,6 +284,125 @@ def _price_table() -> Any:
     except Exception:  # pragma: no cover - import guard
         return None
     return PriceTable.load()
+
+
+def _policy_ceiling(path: Optional[Path] = None) -> Optional[float]:
+    """USD/Mtok cap from ``config/loop_policy.yaml``.
+
+    The policy file is the configured source; the env constant is only a
+    fallback for a missing or unreadable file. ``enabled: false`` means no cap.
+    """
+    policy_path = path or LOOP_POLICY_PATH
+    if not policy_path.exists():
+        return DEFAULT_COST_CEILING_USD
+    try:
+        data = yaml.safe_load(policy_path.read_text()) or {}
+    except Exception:
+        return DEFAULT_COST_CEILING_USD
+    section = data.get("cost_ceiling")
+    if not isinstance(section, dict):
+        return DEFAULT_COST_CEILING_USD
+    if section.get("enabled") is False:
+        return None
+    value = section.get("max_usd_per_mtok")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_COST_CEILING_USD
+    return float(value)
+
+
+def _load_price_table(path: Optional[Path] = None) -> Any:
+    """PriceTable for an explicit path, or the repository default."""
+    table = _price_table()
+    if path is None:
+        return table
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    from proxy_app.telemetry.costs import PriceTable
+
+    return PriceTable.load(path)
+
+
+def _candidate_targets(config_path: Path) -> List[str]:
+    """Every provider/model a candidate config can serve, sorted."""
+    with config_path.open() as handle:
+        data = yaml.safe_load(handle) or {}
+    targets = set()
+    for spec in (data.get("virtual_models") or {}).values():
+        if not isinstance(spec, dict):
+            continue
+        for entry in spec.get("fallback_chain") or []:
+            if not isinstance(entry, dict):
+                continue
+            provider = entry.get("provider")
+            model = entry.get("model")
+            if provider and model:
+                targets.add(_key(str(provider), str(model)))
+    return sorted(targets)
+
+
+def _blend_weights(scorecard: Dict[str, Any]) -> Tuple[int, int]:
+    """Prompt/completion mix actually observed, so the projection prices real
+    traffic shape instead of an arbitrary 50/50 split."""
+    prompt = completion = 0
+    for entry in (scorecard.get("models") or {}).values():
+        prompt += int(entry.get("prompt_tokens") or 0)
+        completion += int(entry.get("completion_tokens") or 0)
+    if prompt + completion == 0:
+        return 1, 1
+    return prompt, completion
+
+
+def project_cost(
+    config_path: Path,
+    scorecard: Dict[str, Any],
+    table: Optional[Any] = None,
+    ceiling_usd: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Project the unit price of a candidate config and test it against a cap.
+
+    Every price is USD per million tokens, blended with the token mix the
+    scorecard observed. An unpriced target stays unpriced: it is counted and
+    never silently read as 0.0, so a table gap cannot look like a free model.
+    """
+    table = table if table is not None else _price_table()
+    prompt, completion = _blend_weights(scorecard)
+    denom = prompt + completion
+
+    targets: Dict[str, Dict[str, Any]] = {}
+    priced: List[float] = []
+    unpriced: List[str] = []
+    for target in _candidate_targets(config_path):
+        rates = table.rates(target) if table is not None else None
+        if rates is None:
+            targets[target] = {"usd_per_mtok": None, "priced": False}
+            unpriced.append(target)
+            continue
+        input_rate, output_rate = rates
+        unit = (prompt * input_rate + completion * output_rate) / denom
+        targets[target] = {"usd_per_mtok": round(unit, 6), "priced": True}
+        priced.append(unit)
+
+    over = [
+        target
+        for target, info in targets.items()
+        if ceiling_usd is not None
+        and info["priced"]
+        and (info["usd_per_mtok"] or 0.0) > ceiling_usd
+    ]
+    return {
+        "generated_at": _now_iso(),
+        "config": str(config_path),
+        "ceiling_usd_per_mtok": ceiling_usd,
+        "ok": not over,
+        "over_ceiling": over,
+        "max_usd_per_mtok": round(max(priced), 6) if priced else None,
+        "mean_usd_per_mtok": round(sum(priced) / len(priced), 6) if priced else None,
+        "priced_targets": len(priced),
+        "unpriced_targets": len(unpriced),
+        "unpriced_rate": (
+            round(len(unpriced) / len(targets), 6) if targets else 0.0
+        ),
+        "targets": targets,
+    }
 
 
 def aggregate(
@@ -877,6 +1001,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     ver.add_argument("--router-config", type=Path, default=DEFAULT_ROUTER_CONFIG)
     ver.add_argument("--report", type=Path, default=None)
 
+    cei = sub.add_parser(
+        "ceiling", help="reject a candidate whose projected cost exceeds the cap"
+    )
+    cei.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    cei.add_argument("--scorecard", type=Path, required=True)
+    cei.add_argument("--prices", type=Path, default=None)
+    cei.add_argument(
+        "--ceiling-usd",
+        type=float,
+        default=None,
+        help=(
+            "max USD per blended million tokens (default: "
+            f"cost_ceiling.max_usd_per_mtok, else {DEFAULT_COST_CEILING_USD})"
+        ),
+    )
+    cei.add_argument(
+        "--no-ceiling", action="store_true", help="report the projection only"
+    )
+    cei.add_argument("--report", type=Path, default=None)
+
     rec = sub.add_parser("record", help="persist run state under config/")
     rec.add_argument("--path", type=Path, default=STATE_DIR / "run_state.json")
     rec.add_argument("--payload", type=str, default="{}")
@@ -888,12 +1032,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "aggregate":
-        table = None
-        if args.prices is not None:
-            sys.path.insert(0, str(REPO_ROOT / "src"))
-            from proxy_app.telemetry.costs import PriceTable
-
-            table = PriceTable.load(args.prices)
+        table = _load_price_table(args.prices) if args.prices is not None else None
         scorecard = aggregate(args.telemetry, args.out, args.report, prices=table)
         print(
             f"scorecard: {scorecard['total_samples']} samples, "
@@ -926,6 +1065,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         for error in report["errors"]:
             print(f"  - {error}")
         return 1
+
+    if args.command == "ceiling":
+        scorecard = _load_json(args.scorecard)
+        ceiling = None
+        if not args.no_ceiling:
+            ceiling = (
+                args.ceiling_usd
+                if args.ceiling_usd is not None
+                else _policy_ceiling()
+            )
+        report = project_cost(
+            args.config,
+            scorecard,
+            table=_load_price_table(args.prices),
+            ceiling_usd=ceiling,
+        )
+        if args.report is not None:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            with args.report.open("w") as handle:
+                json.dump(report, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+        if report["ok"]:
+            print(
+                f"ceiling: OK (max {report['max_usd_per_mtok']} <= "
+                f"{report['ceiling_usd_per_mtok']} USD/Mtok, "
+                f"{report['unpriced_targets']} unpriced)"
+            )
+            return 0
+        print("ceiling: REJECTED")
+        print(
+            f"  projected max {report['max_usd_per_mtok']} USD/Mtok > "
+            f"cap {report['ceiling_usd_per_mtok']}"
+        )
+        for target in report["over_ceiling"]:
+            print(f"  - {target}")
+        return 3
 
     if args.command == "record":
         payload = json.loads(args.payload)

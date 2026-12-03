@@ -8,9 +8,11 @@ and triggers automatic rollback on regressed fallback/error rates.
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -241,14 +243,20 @@ def check_canary(
     return state, None
 
 
+def _resolve_path(ref: str) -> Path:
+    """Repo-relative or absolute path from the canary state."""
+    path = Path(ref)
+    return path if path.is_absolute() else _REPO_ROOT / path
+
+
 def revert_canary(
     state: CanaryState,
     state_path: Path = DEFAULT_CANARY_STATE,
 ) -> bool:
     """Revert config from backup and clear canary state."""
     import shutil
-    config_path = _REPO_ROOT / state.config_file
-    backup_path = _REPO_ROOT / state.backup_file
+    config_path = _resolve_path(state.config_file)
+    backup_path = _resolve_path(state.backup_file)
     if not backup_path.exists():
         logger.error("Backup not found for revert: %s", backup_path)
         return False
@@ -262,6 +270,113 @@ def revert_canary(
     state.backup_file = ""
     save_canary_state(state, state_path)
     return True
+
+
+# ---------------------------------------------------------------------------
+# CLI
+#
+# Exit codes:
+#   0 = clean: no active canary, still inside the window, or a successful revert
+#   3 = regression detected and nothing was reverted (no --revert)
+#   5 = a revert was attempted and failed
+# ---------------------------------------------------------------------------
+
+
+def _state_payload(state: CanaryState, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = asdict(state)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _write_report(path: Optional[Path], payload: Dict[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Canary deployment manager for config rollouts")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    start = sub.add_parser("start", help="record a new canary window with a baseline")
+    start.add_argument("--config", required=True, help="config file just deployed (repo-relative or absolute)")
+    start.add_argument("--backup", required=True, help="timestamped backup to revert to")
+    start.add_argument("--window-minutes", type=int, default=30)
+    start.add_argument("--min-samples", type=int, default=50)
+    start.add_argument("--fallback-threshold", type=float, default=0.10)
+    start.add_argument("--error-threshold", type=float, default=0.05)
+    start.add_argument("--telemetry-db", type=Path, default=DEFAULT_TELEMETRY_DB)
+    start.add_argument("--state", type=Path, default=DEFAULT_CANARY_STATE)
+
+    check = sub.add_parser("check", help="evaluate the active canary window")
+    check.add_argument("--telemetry-db", type=Path, default=DEFAULT_TELEMETRY_DB)
+    check.add_argument("--state", type=Path, default=DEFAULT_CANARY_STATE)
+    check.add_argument(
+        "--revert",
+        action="store_true",
+        help="restore the backup when the window regressed",
+    )
+    check.add_argument("--report", type=Path, default=None)
+
+    revert = sub.add_parser("revert", help="restore the backup unconditionally")
+    revert.add_argument("--state", type=Path, default=DEFAULT_CANARY_STATE)
+
+    status = sub.add_parser("status", help="print the stored canary state")
+    status.add_argument("--state", type=Path, default=DEFAULT_CANARY_STATE)
+    status.add_argument("--report", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+
+    if args.command == "start":
+        state = start_canary(
+            config_file=args.config,
+            backup_file=args.backup,
+            window_minutes=args.window_minutes,
+            min_samples=args.min_samples,
+            fallback_threshold=args.fallback_threshold,
+            error_threshold=args.error_threshold,
+            telemetry_db=args.telemetry_db,
+            state_path=args.state,
+        )
+        print(json.dumps(_state_payload(state), sort_keys=True))
+        return 0
+
+    if args.command == "check":
+        state, reason = check_canary(args.telemetry_db, args.state)
+        reverted = False
+        if reason is not None and args.revert:
+            reverted = revert_canary(state, args.state)
+        payload = _state_payload(
+            state,
+            {"regressed": reason is not None, "reason": reason, "reverted": reverted},
+        )
+        _write_report(args.report, payload)
+        print(json.dumps(payload, sort_keys=True))
+        if reason is None:
+            return 0
+        if reverted:
+            return 0
+        return 5 if args.revert else 3
+
+    if args.command == "revert":
+        state = load_canary_state(args.state)
+        if not state.active:
+            print("no active canary", file=sys.stderr)
+            return 1
+        return 0 if revert_canary(state, args.state) else 5
+
+    if args.command == "status":
+        payload = _state_payload(load_canary_state(args.state))
+        _write_report(args.report, payload)
+        print(json.dumps(payload, sort_keys=True))
+        return 0
+
+    parser.error(f"unknown command {args.command}")
+    return 2
 
 
 def _self_test() -> None:
@@ -342,6 +457,8 @@ def _self_test() -> None:
 
 
 if __name__ == "__main__":
-    import sys
     logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s")
-    _self_test()
+    if "--self-test" in sys.argv[1:]:
+        _self_test()
+    else:
+        sys.exit(main())

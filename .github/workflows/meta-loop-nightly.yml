@@ -92,11 +92,47 @@ jobs:
           path: config/meta_loop/proposal.json
           retention-days: 7
 
+      # A candidate that passes every schema check can still be unaffordable, so
+      # the projected unit price is tested before verification runs. Exit 3 is
+      # the rejection path, not a broken run; anything else is a real failure.
+      - name: Check the cost ceiling
+        id: ceiling
+        continue-on-error: true
+        run: |
+          set +e
+          python scripts/meta_loop.py ceiling \
+            --config config/virtual_models.yaml \
+            --scorecard config/meta_loop/scorecard.json \
+            --report config/meta_loop/ceiling.json
+          CODE=$?
+          set -e
+          if [ ! -s config/meta_loop/ceiling.json ]; then
+            echo "ceiling check wrote no report; treating as a broken run" >&2
+            exit 1
+          fi
+          if [ "$CODE" = "3" ]; then
+            echo "within_ceiling=false" >> "$GITHUB_OUTPUT"
+            echo "candidate rejected by the cost ceiling"
+          elif [ "$CODE" = "0" ]; then
+            echo "within_ceiling=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ceiling check failed (exit $CODE)" >&2
+            exit "$CODE"
+          fi
+
+      - name: Upload ceiling artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-loop-ceiling
+          path: config/meta_loop/ceiling.json
+          retention-days: 7
+
       # A rejected proposal is a normal outcome that routes to a draft PR, not a
       # broken run, so this step must not fail the job. A verify that crashes
       # still fails: the next step requires the report it would have written.
       - name: Verify proposed config
         id: verify
+        if: steps.ceiling.outputs.within_ceiling == 'true'
         continue-on-error: true
         run: |
           python scripts/meta_loop.py verify \
@@ -105,6 +141,7 @@ jobs:
             --report config/meta_loop/verification.json
 
       - name: Require a verification report
+        if: steps.ceiling.outputs.within_ceiling == 'true'
         run: |
           if [ ! -s config/meta_loop/verification.json ]; then
             echo "verify wrote no report; treating as a broken run" >&2
@@ -112,6 +149,7 @@ jobs:
           fi
 
       - name: Upload verification artifact
+        if: steps.ceiling.outputs.within_ceiling == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: meta-loop-verification
@@ -131,6 +169,7 @@ jobs:
 
       - name: Open proposal PR
         id: commit
+        if: steps.ceiling.outputs.within_ceiling == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -223,7 +262,13 @@ jobs:
       - name: Final summary
         run: |
           RESULT="${{ steps.commit.outputs.result || 'unknown' }}"
+          if [ "${{ steps.ceiling.outputs.within_ceiling }}" = "false" ]; then
+            RESULT="rejected_by_cost_ceiling"
+          fi
           echo "## Meta-loop Run Summary" >> $GITHUB_STEP_SUMMARY
           echo "- Run: #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
           echo "- Result: $RESULT" >> $GITHUB_STEP_SUMMARY
+          if [ -f config/meta_loop/ceiling.json ]; then
+            echo "- Ceiling: $(jq -r '.max_usd_per_mtok' config/meta_loop/ceiling.json) USD/Mtok (cap $(jq -r '.ceiling_usd_per_mtok' config/meta_loop/ceiling.json)), ${{ steps.ceiling.outputs.within_ceiling }}" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "- Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_STEP_SUMMARY

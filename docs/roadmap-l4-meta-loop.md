@@ -12,7 +12,7 @@ letting a nightly job rewrite **configuration only**.
 | 33 provider adapters | `rotator_library/providers/` | working |
 | Fallback chains (virtual models) | `config/virtual_models.yaml` | working |
 | Telemetry (TTFT/TPS/total_ms) | `src/proxy_app/telemetry/logger.py` -> SQLite | working |
-| Telemetry-driven chain reorder | `scripts/reorder_chains.py` + `.timer` (30 min) | working, **ungated** |
+| Telemetry-driven chain reorder | `scripts/reorder_chains.py` + `.timer` (30 min) | working, canary-gated (#1424) |
 | Scoring weights (U-formula) | `config/scoring_config.yaml` | working |
 | Cooldown policy (wait vs fallback) | `config/cooldown_policy.yaml` | working |
 | Dead-provider fast-skip | `config/dead_providers.yaml` | working |
@@ -91,6 +91,19 @@ Scoring rule used by `scripts/replay_policy.py` (call it the objective):
   `src/proxy_app/telemetry/`, `tests/`, or the verifier fails the job.
 - Rollback (timestamped `.bak`), canary, and a hard cost ceiling.
 - Acceptance: a diff touching `tests/` is rejected by CI.
+
+Status (2026-12-02):
+
+| Lever | Entry point | Enforced by |
+|---|---|---|
+| One-command rollback | `scripts/rollback_config.py [--list] [--dry-run]` | restore is atomic and byte-for-byte (`tests/test_loop_safety.py`) |
+| Canary + auto-revert | `scripts/reorder_chains.py --canary-state ... --check-canary` | window recorded after every rewrite; next tick reverts on a fallback/error-rate regression |
+| Cost ceiling (USD) | `scripts/meta_loop.py ceiling` | candidate above `cost_ceiling.max_usd_per_mtok` is rejected before `verify` |
+
+`config/loop_policy.yaml` holds the window, thresholds and cap. The ceiling is
+a unit price (USD per blended million tokens from `config/model_prices.yaml`),
+not C_opp: C_opp stays a U-formula scoring input and prunes nothing. An
+unpriced target is reported and counted, never treated as free.
 
 ## Hard constraints
 
