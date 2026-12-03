@@ -1,0 +1,9 @@
+{
+  "changed": true,
+  "config": "config/virtual_models.yaml",
+  "generated_at": "2026-12-03T00:00:34.678966+00:00",
+  "inject_bad": true,
+  "reordered": false,
+  "reordered_chains": [],
+  "scored_models": 0
+}

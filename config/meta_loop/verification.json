@@ -1,0 +1,125 @@
+{
+  "checks": [
+    {
+      "detail": "config/virtual_models.yaml",
+      "name": "config_exists",
+      "ok": true
+    },
+    {
+      "detail": "parsed",
+      "name": "yaml_parses",
+      "ok": true
+    },
+    {
+      "detail": "mapping",
+      "name": "top_level_mapping",
+      "ok": true
+    },
+    {
+      "detail": "18 virtual models",
+      "name": "virtual_models_present",
+      "ok": true
+    },
+    {
+      "detail": "all known",
+      "name": "providers_known",
+      "ok": true
+    },
+    {
+      "detail": "provider must be a non-empty string; priorities must be unique and cover 1..N",
+      "name": "chain[coding-free]",
+      "ok": false
+    },
+    {
+      "detail": "14 entries",
+      "name": "chain[glm5-elite]",
+      "ok": true
+    },
+    {
+      "detail": "56 entries",
+      "name": "chain[coding-elite]",
+      "ok": true
+    },
+    {
+      "detail": "19 entries",
+      "name": "chain[coding-smart]",
+      "ok": true
+    },
+    {
+      "detail": "34 entries",
+      "name": "chain[coding-fast]",
+      "ok": true
+    },
+    {
+      "detail": "6 entries",
+      "name": "chain[title-fast]",
+      "ok": true
+    },
+    {
+      "detail": "11 entries",
+      "name": "chain[chat-elite]",
+      "ok": true
+    },
+    {
+      "detail": "11 entries",
+      "name": "chain[chat-smart]",
+      "ok": true
+    },
+    {
+      "detail": "9 entries",
+      "name": "chain[chat-fast]",
+      "ok": true
+    },
+    {
+      "detail": "3 entries",
+      "name": "chain[auto]",
+      "ok": true
+    },
+    {
+      "detail": "13 entries",
+      "name": "chain[chat-rp]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-oracle]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-explore]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-librarian]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-build]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-metis]",
+      "ok": true
+    },
+    {
+      "detail": "20 entries",
+      "name": "chain[agent-momus]",
+      "ok": true
+    },
+    {
+      "detail": "7 entries",
+      "name": "chain[safe-coding]",
+      "ok": true
+    }
+  ],
+  "config": "config/virtual_models.yaml",
+  "errors": [
+    "chain[coding-free]: provider must be a non-empty string; priorities must be unique and cover 1..N"
+  ],
+  "generated_at": "2026-12-03T00:00:36.270195+00:00",
+  "ok": false
+}

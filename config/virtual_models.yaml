@@ -16,12 +16,12 @@ virtual_models:
     description: Pure free-tier agentic coding models (no paid fallback). Daily checkin
       required for freetheai. Updated 2026-06-23 from live probe.
     fallback_chain:
-    - provider: freetheai
+    - provider: ''
       model: opc/deepseek-v4-flash-free
       priority: 1
     - provider: freetheai
       model: glm/glm-5-turbo
-      priority: 2
+      priority: 1
     - provider: freetheai
       model: glm/glm-5.1
       priority: 3
