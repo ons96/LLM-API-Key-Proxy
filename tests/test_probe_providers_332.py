@@ -128,13 +128,17 @@ class TestSelectTargets:
         assert "kilo/auto-free" not in models
         assert "openrouter/auto" not in models
 
-    def test_only_filter(self, config_file):
+    def test_only_filter(self, config_file, monkeypatch):
+        # select_targets() skips any provider whose env_var is unset (#1447),
+        # so the groq key must exist for this test to observe groq at all.
+        monkeypatch.setenv("GROQ_API_KEY", "test-key")
         providers = probe_mod.load_provider_config(config_file)
         targets = probe_mod.select_targets(providers, only="groq")
         pids = {t[0] for t in targets}
         assert pids == {"groq"}
 
-    def test_max_models_cap(self, config_file):
+    def test_max_models_cap(self, config_file, monkeypatch):
+        monkeypatch.setenv("GROQ_API_KEY", "test-key")
         providers = probe_mod.load_provider_config(config_file)
         targets = probe_mod.select_targets(providers, only="groq", max_models=1)
         assert len(targets) == 1
