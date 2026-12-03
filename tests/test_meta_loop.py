@@ -287,6 +287,61 @@ def test_scorecard_without_a_table_is_entirely_unpriced(tmp_path: Path) -> None:
     assert card["cost_usd_total"] == 0.0
 
 
+def test_percentiles_are_observed_latencies(tmp_path: Path) -> None:
+    values = (100, 200, 300, 400, 1000)
+    path = tmp_path / "latency.json"
+    path.write_text(
+        json.dumps(
+            {
+                "rows": [
+                    {
+                        "provider": "p",
+                        "model": "m",
+                        "success": True,
+                        "response_time_ms": value,
+                    }
+                    for value in values
+                ]
+            }
+        )
+    )
+
+    entry = meta_loop.aggregate(path, prices=price_table())["models"]["p/m"]
+
+    # Nearest-rank: p50 must be a latency a request actually had.
+    assert entry["p50_latency_ms"] == 300.0
+    assert entry["p95_latency_ms"] == 1000.0
+
+
+def test_percentile_helper_handles_empty_and_single_samples() -> None:
+    assert meta_loop._percentile([], 0.5) is None
+    assert meta_loop._percentile([7.0], 0.95) == 7.0
+
+
+def test_fallback_rate_counts_retried_requests(tmp_path: Path) -> None:
+    rows = [
+        {"provider": "p", "model": "m", "success": False, "response_time_ms": 10, "request_id": "r1"},
+        {"provider": "p", "model": "m", "success": True, "response_time_ms": 20, "request_id": "r1"},
+        {"provider": "p", "model": "m", "success": True, "response_time_ms": 30, "request_id": "r2"},
+    ]
+    path = tmp_path / "fallbacks.json"
+    path.write_text(json.dumps({"rows": rows}))
+
+    card = meta_loop.aggregate(path, prices=price_table())
+
+    assert card["requests"] == 2
+    assert card["fallback_requests"] == 1
+    assert card["fallback_rate"] == pytest.approx(0.5)
+
+
+def test_fallback_rate_is_null_without_request_ids(tmp_path: Path) -> None:
+    card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
+
+    assert card["requests"] is None
+    assert card["fallback_requests"] is None
+    assert card["fallback_rate"] is None
+
+
 def test_markdown_shows_cost_and_unpriced_state(tmp_path: Path) -> None:
     card = meta_loop.aggregate(snapshot(tmp_path), prices=price_table())
 
@@ -296,6 +351,9 @@ def test_markdown_shows_cost_and_unpriced_state(tmp_path: Path) -> None:
     assert "unpriced" in markdown
     assert "0.59" in markdown
     assert "null" in markdown
+    assert "p50_latency_ms" in markdown
+    assert "p95_latency_ms" in markdown
+    assert "fallback_rate" in markdown
 
 
 def test_sqlite_aggregate_prices_token_columns(tmp_path: Path) -> None:
