@@ -59,6 +59,22 @@ letting a nightly job rewrite **configuration only**.
   producing a scorecard (quality, cost, p50/p95 latency, fallback rate).
 - Acceptance: replay produces a stable scorecard on a frozen fixture.
 
+Status: mostly landed. `prompt_category`/`policy_target`/`resolved_target`/
+`decision_reason` exist with an idempotent migration (#1414); `cost_usd` is
+nullable so unpriced != free (#432); the scorecard now carries cost, unit
+price, p50/p95 and fallback rate; `scripts/replay_policy.py` scores the golden
+corpus. `judge_score` is still absent: there is no judge producing it.
+
+Scoring rule used by `scripts/replay_policy.py` (call it the objective):
+- A route is **correct** when the target a policy names for a category is
+  reachable in `config/virtual_models.yaml` and its model satisfies the entry's
+  `requires` capability. Unreachable or phantom targets are errors.
+- The **quality floor** is the verifier's `scripts/quality_floor.py` stage, not
+  the classifier: routing may move only within chains that floor accepts.
+- Classifier agreement (labelled class vs predicted class) is reported and
+  gated at a ratchet floor that may only be raised; it is currently the weakest
+  link (see the disagreements list in the replay output).
+
 ### M3 - Meta-loop (GitHub Actions)
 - Nightly workflow (free public runner; no local inference):
   1. aggregate telemetry -> scorecard

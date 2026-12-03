@@ -49,6 +49,7 @@ PYTEST_TARGETS = [
     "tests/test_loop_safety.py",
     "tests/test_telemetry_cost_null.py",
     "tests/test_policy_dispatch.py",
+    "tests/test_replay_policy.py",
 ]
 
 
@@ -118,6 +119,14 @@ def main(argv: List[str]) -> int:
     )
     if replay_code != 0:
         failures.append(f"golden replay exited {replay_code}")
+
+    policy_code = run_stage(
+        "golden routing replay",
+        [sys.executable, str(REPO_ROOT / "scripts" / "replay_policy.py")],
+        env=stage_env,
+    )
+    if policy_code != 0:
+        failures.append(f"golden routing replay exited {policy_code}")
 
     floor_code = run_stage(
         "quality floor",
