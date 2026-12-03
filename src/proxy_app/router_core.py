@@ -1617,6 +1617,40 @@ class RouterCore:
                 },
             }
 
+    def _plan_policy_dispatch(self, candidates, features):
+        """#1413: plan the routing-policy ordering. Returns None when inert.
+
+        Default-off via ``L4_POLICY_DISPATCH``. Anything unexpected degrades to
+        None, which means the existing candidate order stands.
+        """
+        try:
+            from proxy_app.routing.policy_dispatch import (
+                plan_dispatch,
+                policy_dispatch_enabled,
+            )
+
+            if not policy_dispatch_enabled():
+                return None
+            from proxy_app.routing.routing_policy import load_routing_policy
+
+            policy = load_routing_policy(
+                os.path.join(
+                    os.path.dirname(self.config_path), "routing_policy.yaml"
+                )
+            )
+            category = getattr(getattr(features, "task_class", None), "value", None)
+            return plan_dispatch(
+                [(c.provider, c.model) for c in candidates],
+                category,
+                policy,
+                enabled=True,
+            )
+        except Exception as exc:
+            logger.debug(
+                "policy dispatch skipped: %s: %s", type(exc).__name__, exc
+            )
+            return None
+
     def _initialize_components(self):
         """Initialize all router components."""
         self._initialize_search_providers()
@@ -3281,6 +3315,11 @@ class RouterCore:
                 f"{type(_bump_exc).__name__}: {_bump_exc!r}"
             )
 
+        # #1413: the policy plan is filled in below, either by the smart-routing
+        # block (which already classified the request) or by its own classify
+        # pass when that stack is inert. None means "nothing to apply".
+        _policy_plan = None
+
         # ponytail: #481 smart-routing hook. Classify request -> pick chain via
         # ChainSelector (capability mask + tier floor + predicted E[time]).
         # ROUTER_ENABLED=1 reorders candidates; dry-run only logs X-Route-Chain.
@@ -3288,6 +3327,11 @@ class RouterCore:
             try:
                 _extract, _classify, _fmt = self._smart_fx
                 _features = _extract(request)
+                # Reuse the classification the smart stack just computed rather
+                # than classifying twice (#1413).
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, _features
+                )
                 _tier = _classify(
                     _features, header_override=request.get("x-route-tier")
                 )
@@ -3386,6 +3430,49 @@ class RouterCore:
                     request_id,
                     type(_smart_exc).__name__,
                     _smart_exc,
+                )
+
+        # #1413: apply the policy ordering. A no-op unless L4_POLICY_DISPATCH is
+        # on and the policy names a candidate that already survived health,
+        # quota and cooldown filtering above - the hook never adds a provider.
+        if _policy_plan is None and self._smart_fx is None:
+            try:
+                from proxy_app.routing.request_features import (
+                    extract_request_features,
+                )
+
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, extract_request_features(request)
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
+                )
+        if _policy_plan is not None and _policy_plan.changed:
+            try:
+                from proxy_app.routing.policy_dispatch import apply_plan
+
+                available_candidates = apply_plan(available_candidates, _policy_plan)
+                _policy_md = _policy_plan.metadata()
+                _lp = request.get("litellm_params")
+                if isinstance(_lp, dict) and isinstance(_lp.get("metadata"), dict):
+                    _lp["metadata"].update(_policy_md)
+                logger.info(
+                    "[%s] policy dispatch: category=%s target=%s resolved=%s",
+                    request_id,
+                    _policy_plan.category,
+                    _policy_plan.policy_target,
+                    _policy_plan.resolved_target,
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
                 )
 
         if requirements.streaming:
