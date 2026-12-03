@@ -1,4 +1,4 @@
-{"id":"code-edit-001","category":"code-edit","requires":["text"],"prompt":"def reverse(s): return s[::-1]"}
+{"id":"code-edit-001","category":"code-edit","requires":["text"],"prompt":"Fix this function so it handles None: def reverse(s): return s[::-1]"}
 {"id":"code-edit-002","category":"code-edit","requires":["text"],"prompt":"Fix the bug in my React component where state doesn't update"}
 {"id":"code-edit-003","category":"code-edit","requires":["text"],"prompt":"Refactor this function to use async/await"}
 {"id":"code-gen-001","category":"code-gen","requires":["text"],"prompt":"Write a Python function to sort a list of dicts by a key"}
