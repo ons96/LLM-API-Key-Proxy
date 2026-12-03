@@ -30,7 +30,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GH_TOKEN || github.token }}
+          # Must not be the default GITHUB_TOKEN. A PR authored by
+          # github-actions[bot] is not from a collaborator, so GitHub parks every
+          # workflow on it at ``action_required`` and the required checks never
+          # run. Opening the PR as a PAT owner keeps CI automatic.
+          token: ${{ secrets.GH_PAT || secrets.GH_TOKEN || github.token }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -129,7 +133,7 @@ jobs:
       - name: Open proposal PR
         id: commit
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GH_TOKEN || github.token }}
         run: |
           set -euo pipefail
 
