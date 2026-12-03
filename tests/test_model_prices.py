@@ -134,3 +134,47 @@ def test_cost_free_property_requires_priced() -> None:
     assert Cost(usd=None, priced=False).free is False
     assert Cost(usd=0.0, priced=True).free is True
     assert Cost(usd=0.01, priced=True).free is False
+
+
+FREE_TIER_PROVIDERS = [
+    "nvidia",
+    "blaze-free",
+    "cliproxyapi",
+    "aihubmix",
+    "g4f_gemini",
+    "g4f_groq",
+    "g4f_nvidia",
+    "kilo",
+    "kilocode",
+    "gemini",
+    "antigravity",
+    "mistral",
+    "freetheai",
+    "futureppo",
+    "pooled",
+    "iamhc",
+]
+
+
+@pytest.mark.parametrize("provider", FREE_TIER_PROVIDERS)
+def test_free_tier_providers_are_priced_at_zero(provider: str) -> None:
+    """Every provider the provider DB classifies free must resolve to $0.
+
+    Before this block existed, 122 of 133 routing targets were unpriced, so the
+    cost ceiling in scripts/meta_loop.py could not reject anything.
+    """
+    table = PriceTable.load(DEFAULT_PRICES_PATH)
+
+    cost = table.estimate(1_000_000, 1_000_000, f"{provider}/whatever-model")
+
+    assert cost.priced is True
+    assert cost.usd == 0.0
+    assert cost.free is True
+
+
+@pytest.mark.parametrize("provider", ["supacoder", "privaite", "tokenrouter"])
+def test_paid_providers_stay_unpriced(provider: str) -> None:
+    """Paid in the provider DB: no price means unpriced, never a silent zero."""
+    table = PriceTable.load(DEFAULT_PRICES_PATH)
+
+    assert table.estimate(1, 1, f"{provider}/whatever-model").priced is False
