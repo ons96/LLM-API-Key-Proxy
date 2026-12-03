@@ -10,6 +10,8 @@ rollback that is atomic, refuses a mismatched backup, and does nothing on
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import sys
 import time
@@ -318,3 +320,106 @@ def test_list_backups_reports_age_and_size(tmp_path: Path) -> None:
 )
 def test_format_age(seconds: float, expected: str) -> None:
     assert rb.format_age(seconds) == expected
+
+
+# --------------------------------------------------- canary: CLI + one command
+
+
+def test_cli_check_reverts_an_injected_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad-but-deployed config comes back byte-for-byte on one command."""
+    monkeypatch.setattr(canary, "_REPO_ROOT", tmp_path)
+    (tmp_path / "config").mkdir()
+    config = tmp_path / "config" / "virtual_models.yaml"
+    backup = tmp_path / "config" / "virtual_models.yaml.bak-1"
+    config.write_text("regressed: true\n")
+    backup.write_bytes(b"previous: yes\n  nested: value\n")
+    expected = hashlib.sha256(backup.read_bytes()).hexdigest()
+
+    now = time.time()
+    state_path = tmp_path / "state.json"
+    canary.save_canary_state(
+        state(deployed_at=now - 60, window_minutes=600), state_path
+    )
+    db = make_db(
+        tmp_path / "telemetry.db",
+        [(now - 30 + index, "fallback") for index in range(20)],
+    )
+    report = tmp_path / "canary.json"
+
+    code = canary.main(
+        [
+            "check",
+            "--state", str(state_path),
+            "--telemetry-db", str(db),
+            "--revert",
+            "--report", str(report),
+        ]
+    )
+
+    assert code == 0
+    assert hashlib.sha256(config.read_bytes()).hexdigest() == expected
+    assert canary.load_canary_state(state_path).active is False
+    payload = json.loads(report.read_text())
+    assert payload["regressed"] is True
+    assert payload["reverted"] is True
+
+
+def test_cli_check_without_revert_leaves_the_config_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(canary, "_REPO_ROOT", tmp_path)
+    (tmp_path / "config").mkdir()
+    config = tmp_path / "config" / "virtual_models.yaml"
+    config.write_text("regressed: true\n")
+    (tmp_path / "config" / "virtual_models.yaml.bak-1").write_text("previous\n")
+    now = time.time()
+    state_path = tmp_path / "state.json"
+    canary.save_canary_state(
+        state(deployed_at=now - 60, window_minutes=600), state_path
+    )
+    db = make_db(
+        tmp_path / "telemetry.db",
+        [(now - 30 + index, "fallback") for index in range(20)],
+    )
+
+    code = canary.main(
+        ["check", "--state", str(state_path), "--telemetry-db", str(db)]
+    )
+
+    assert code == 3
+    assert config.read_text() == "regressed: true\n"
+
+
+def test_cli_start_records_a_window(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "telemetry.db", [(time.time() - 5, "ok")])
+    state_path = tmp_path / "state.json"
+
+    code = canary.main(
+        [
+            "start",
+            "--config", "config/virtual_models.yaml",
+            "--backup", "config/virtual_models.yaml.bak-1",
+            "--state", str(state_path),
+            "--telemetry-db", str(db),
+        ]
+    )
+
+    assert code == 0
+    loaded = canary.load_canary_state(state_path)
+    assert loaded.active is True
+    assert loaded.backup_file == "config/virtual_models.yaml.bak-1"
+
+
+def test_rollback_is_byte_for_byte(tmp_path: Path) -> None:
+    """The acceptance property: the restored file hashes the same as the backup."""
+    config = tmp_path / "virtual_models.yaml"
+    config.write_text("current\n")
+    backup = tmp_path / "virtual_models.yaml.bak-100"
+    backup.write_bytes(b"previous: yes\n  nested: value\n")
+    expected = hashlib.sha256(backup.read_bytes()).hexdigest()
+
+    assert rb.rollback(config) is True
+
+    assert hashlib.sha256(config.read_bytes()).hexdigest() == expected

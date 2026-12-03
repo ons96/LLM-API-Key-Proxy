@@ -21,13 +21,18 @@ Environment=LLM_PROVIDERS_DB=/home/ubuntu/gateway-data/providers.db
 Environment=REPO_PATH=/home/ubuntu/LLM-API-Key-Proxy
 # ponytail: systemd does NOT expand ${REPO_PATH} in WorkingDirectory — must hardcode
 WorkingDirectory=/home/ubuntu/LLM-API-Key-Proxy
+# --check-canary reverts a regressed canary first and skips that tick's reorder.
+# --canary-state records a fresh window (with its .bak revert target) after
+# every rewrite, so a bad reorder is undone within one timer interval.
 ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/reorder_chains.py \
   --config ${REPO_PATH}/config/virtual_models.yaml \
   --telemetry-db ${TELEMETRY_DB_PATH} \
   --tier-config ${REPO_PATH}/config/tier_config.yaml \
   --use-u-formula \
   --window-h ${REORDER_WINDOW_H} \
-  --min-samples ${REORDER_MIN_SAMPLES}
+  --min-samples ${REORDER_MIN_SAMPLES} \
+  --canary-state ${REPO_PATH}/data/canary_state.json \
+  --check-canary
 
 # Restart gateway to pick up new config (optional; remove if hot-reload is wired).
 # Post-restart leaves a 5s window where the gateway is unavailable.
@@ -36,7 +41,7 @@ ExecStartPost=/bin/sh -c 'systemctl restart llm-gateway.service || true'
 # Security hardening
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/home/ubuntu/LLM-API-Key-Proxy/config
+ReadWritePaths=/home/ubuntu/LLM-API-Key-Proxy/config /home/ubuntu/LLM-API-Key-Proxy/data
 PrivateTmp=true
 
 [Install]

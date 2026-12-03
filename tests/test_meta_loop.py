@@ -479,3 +479,134 @@ def test_guard_reports_paths_outside_the_allowlist(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
 
     assert meta_loop.guard(["config"], root=repo) == ["scripts/stowaway.py"]
+
+
+# ------------------------------------------------------------ cost ceiling
+
+
+def ceiling_config(tmp_path: Path, entries: list[tuple[str, str]]) -> Path:
+    body = ["virtual_models:", "  chat-fast:", "    fallback_chain:"]
+    for index, (provider, model) in enumerate(entries, start=1):
+        body.extend(
+            [
+                f"      - provider: {provider}",
+                f"        model: {model}",
+                f"        priority: {index}",
+            ]
+        )
+    path = tmp_path / "virtual_models.yaml"
+    path.write_text("\n".join(body) + "\n")
+    return path
+
+
+def test_ceiling_rejects_a_candidate_above_the_cap(tmp_path: Path) -> None:
+    config = ceiling_config(tmp_path, [("cheap", "free-model"), ("pricey", "opus")])
+    card = {"models": {"pricey/opus": {"prompt_tokens": 100, "completion_tokens": 900}}}
+    table = PriceTable.from_mapping(
+        {
+            "prices": {
+                "cheap/free-model": {"input_per_mtok": 0.0, "output_per_mtok": 0.0},
+                "pricey/opus": {"input_per_mtok": 5.0, "output_per_mtok": 5.0},
+            }
+        }
+    )
+
+    report = meta_loop.project_cost(config, card, table, ceiling_usd=0.5)
+
+    assert report["ok"] is False
+    assert report["over_ceiling"] == ["pricey/opus"]
+    assert report["max_usd_per_mtok"] == pytest.approx(5.0)
+
+
+def test_ceiling_accepts_a_free_candidate(tmp_path: Path) -> None:
+    config = ceiling_config(tmp_path, [("cheap", "free-model")])
+    table = PriceTable.from_mapping(
+        {"prices": {"cheap/free-model": {"input_per_mtok": 0.0, "output_per_mtok": 0.0}}}
+    )
+
+    report = meta_loop.project_cost(config, {"models": {}}, table, ceiling_usd=0.5)
+
+    assert report["ok"] is True
+    assert report["max_usd_per_mtok"] == 0.0
+    assert report["over_ceiling"] == []
+
+
+def test_ceiling_never_reads_an_unpriced_target_as_free(tmp_path: Path) -> None:
+    config = ceiling_config(tmp_path, [("mystery", "unlisted")])
+    table = PriceTable.from_mapping({"prices": {}})
+
+    report = meta_loop.project_cost(config, {"models": {}}, table, ceiling_usd=0.5)
+
+    assert report["unpriced_targets"] == 1
+    assert report["unpriced_rate"] == pytest.approx(1.0)
+    assert report["max_usd_per_mtok"] is None
+    assert report["targets"]["mystery/unlisted"]["priced"] is False
+
+
+def test_ceiling_prices_the_token_mix_the_scorecard_observed(tmp_path: Path) -> None:
+    """90% completion at 10/Mtok and 10% prompt at 2/Mtok blends to 9.2."""
+    config = ceiling_config(tmp_path, [("paid", "model-a")])
+    card = {"models": {"paid/model-a": {"prompt_tokens": 100, "completion_tokens": 900}}}
+    table = PriceTable.from_mapping(
+        {"prices": {"paid/model-a": {"input_per_mtok": 2.0, "output_per_mtok": 10.0}}}
+    )
+
+    report = meta_loop.project_cost(config, card, table, ceiling_usd=20.0)
+
+    assert report["ok"] is True
+    assert report["max_usd_per_mtok"] == pytest.approx(9.2)
+
+
+def test_ceiling_without_a_cap_only_reports(tmp_path: Path) -> None:
+    config = ceiling_config(tmp_path, [("pricey", "opus")])
+    table = PriceTable.from_mapping(
+        {"prices": {"pricey/opus": {"input_per_mtok": 50.0, "output_per_mtok": 50.0}}}
+    )
+
+    report = meta_loop.project_cost(config, {"models": {}}, table, ceiling_usd=None)
+
+    assert report["ok"] is True
+    assert report["over_ceiling"] == []
+
+
+def test_ceiling_cli_exits_three_when_rejected(tmp_path: Path) -> None:
+    config = ceiling_config(tmp_path, [("pricey", "opus")])
+    card = tmp_path / "scorecard.json"
+    card.write_text(json.dumps({"models": {}}))
+    prices = tmp_path / "prices.yaml"
+    prices.write_text(
+        "prices:\n  pricey/opus:\n    input_per_mtok: 5.0\n    output_per_mtok: 5.0\n"
+    )
+
+    code = meta_loop.main(
+        [
+            "ceiling",
+            "--config", str(config),
+            "--scorecard", str(card),
+            "--prices", str(prices),
+            "--ceiling-usd", "0.5",
+        ]
+    )
+
+    assert code == 3
+
+
+def test_ceiling_defaults_to_the_loop_policy(tmp_path: Path) -> None:
+    policy = tmp_path / "loop_policy.yaml"
+    policy.write_text("cost_ceiling:\n  enabled: true\n  max_usd_per_mtok: 0.25\n")
+
+    assert meta_loop._policy_ceiling(policy) == pytest.approx(0.25)
+
+
+def test_ceiling_disabled_in_the_policy_means_no_cap(tmp_path: Path) -> None:
+    policy = tmp_path / "loop_policy.yaml"
+    policy.write_text("cost_ceiling:\n  enabled: false\n  max_usd_per_mtok: 0.25\n")
+
+    assert meta_loop._policy_ceiling(policy) is None
+
+
+def test_ceiling_falls_back_when_the_policy_is_unusable(tmp_path: Path) -> None:
+    policy = tmp_path / "loop_policy.yaml"
+    policy.write_text("cost_ceiling: [not, a, mapping]\n")
+
+    assert meta_loop._policy_ceiling(policy) == meta_loop.DEFAULT_COST_CEILING_USD
