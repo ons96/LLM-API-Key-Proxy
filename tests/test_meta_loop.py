@@ -206,6 +206,79 @@ def test_scorecard_counts_unpriced_models(tmp_path: Path) -> None:
     assert card["cost_usd_total"] == pytest.approx(0.59)
 
 
+def test_composite_is_unchanged_for_free_and_unpriced_models() -> None:
+    base = meta_loop._composite(0.9, 500.0)
+
+    assert meta_loop._composite(0.9, 500.0, 0.0) == base
+    assert meta_loop._composite(0.9, 500.0, None) == base
+
+
+def test_composite_halves_at_one_dollar_per_mtok() -> None:
+    base = meta_loop._composite(1.0, 1000.0)
+
+    assert meta_loop._composite(1.0, 1000.0, 1.0) == pytest.approx(base / 2, rel=1e-4)
+    assert meta_loop._composite(1.0, 1000.0, 0.5) < meta_loop._composite(1.0, 1000.0, 0.1)
+
+
+def test_free_model_outranks_an_identical_paid_model(tmp_path: Path) -> None:
+    twins = {
+        "rows": [
+            {
+                "provider": "paid",
+                "model": "model-a",
+                "success": True,
+                "response_time_ms": 200,
+                "prompt_tokens": 1_000,
+                "completion_tokens": 0,
+            },
+            {
+                "provider": "freeprov",
+                "model": "free-model",
+                "success": True,
+                "response_time_ms": 200,
+                "prompt_tokens": 1_000,
+                "completion_tokens": 0,
+            },
+        ]
+    }
+    path = tmp_path / "twins.json"
+    path.write_text(json.dumps(twins))
+
+    card = meta_loop.aggregate(path, prices=price_table())
+
+    paid = card["models"]["paid/model-a"]
+    free = card["models"]["freeprov/free-model"]
+    assert paid["usd_per_mtok"] == pytest.approx(0.59)
+    assert free["usd_per_mtok"] is None
+    assert free["score"] > paid["score"]
+
+
+def test_priced_model_without_token_counts_is_not_penalised(tmp_path: Path) -> None:
+    # No token columns means no unit price; guessing one would silently move a
+    # chain on a snapshot that simply did not record usage.
+    path = tmp_path / "no-tokens.json"
+    path.write_text(
+        json.dumps(
+            {
+                "rows": [
+                    {
+                        "provider": "paid",
+                        "model": "model-a",
+                        "success": True,
+                        "response_time_ms": 200,
+                    }
+                ]
+            }
+        )
+    )
+
+    card = meta_loop.aggregate(path, prices=price_table())
+
+    entry = card["models"]["paid/model-a"]
+    assert entry["usd_per_mtok"] is None
+    assert entry["score"] == meta_loop._composite(1.0, 200.0)
+
+
 def test_scorecard_without_a_table_is_entirely_unpriced(tmp_path: Path) -> None:
     card = meta_loop.aggregate(snapshot(tmp_path), prices=None)
     # prices=None loads config/model_prices.yaml, which knows none of the

@@ -28,8 +28,12 @@ letting a nightly job rewrite **configuration only**.
 1. **No verification gate.** `reorder_chains.py` mutates `virtual_models.yaml`
    with a `.bak` and trusts its own score. Nothing replays a golden dataset
    before the change goes live.
-2. **No cost objective.** Telemetry records latency/TPS but not spend, so the
-   loop can only optimize speed - not the stated cost/latency tradeoff.
+2. **Cost objective: partly closed.** The scorecard now prices every
+   provider/model from `config/model_prices.yaml` (`telemetry/costs.py`) and a
+   priced model's score is divided by `1 + usd_per_mtok`, so spend influences
+   chain order; free and unpriced models score exactly as before. Still
+   missing: per-request `cost_usd` in the telemetry schema, and a hard ceiling
+   in USD (#1424's ceiling is still denominated in `C_opp`).
 3. **Loop is VPS-local.** It runs from a 30-min systemd timer on a 954 MB box
    and cannot run the test suite or call a reasoning model to propose policy.
 4. **Optimization surface is one file.** Only chain priority is tunable; the
