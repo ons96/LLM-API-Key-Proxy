@@ -481,8 +481,15 @@ def _inject_bad_proposal(config_path: Path) -> None:
 def verify(
     config_path: Path,
     router_config_path: Optional[Path] = None,
+    baseline_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Validate a proposed config. Returns a report; ``ok`` is False on errors."""
+    """Validate a proposed config. Returns a report; ``ok`` is False on errors.
+
+    ``baseline_path`` is the pre-proposal config. When given, no chain may lose
+    entries and no virtual model may disappear: a proposal reorders chains, it
+    never trims them. Without that check a proposal that empties every chain
+    still passes, because each remaining entry is individually well formed.
+    """
     errors: List[str] = []
     checks: List[Dict[str, Any]] = []
 
@@ -574,6 +581,48 @@ def verify(
             not problems,
             "; ".join(problems) if problems else f"{len(chain)} entries",
         )
+
+    if baseline_path is not None:
+        baseline_vm: Dict[str, Any] = {}
+        try:
+            with baseline_path.open() as handle:
+                baseline_data = yaml.safe_load(handle) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            record("baseline_loaded", False, str(exc))
+        else:
+            record("baseline_loaded", True, str(baseline_path))
+            if isinstance(baseline_data, dict):
+                loaded = baseline_data.get("virtual_models")
+                if isinstance(loaded, dict):
+                    baseline_vm = loaded
+
+        if baseline_vm:
+            missing = sorted(set(baseline_vm) - set(virtual_models))
+            record(
+                "baseline_models_kept",
+                not missing,
+                "dropped: " + ", ".join(missing) if missing else "none dropped",
+            )
+            shrunk: List[str] = []
+            for name, spec in baseline_vm.items():
+                if name not in virtual_models:
+                    continue
+                before = spec.get("fallback_chain") if isinstance(spec, dict) else None
+                after_spec = virtual_models[name]
+                after = (
+                    after_spec.get("fallback_chain")
+                    if isinstance(after_spec, dict)
+                    else None
+                )
+                before_n = len(before) if isinstance(before, list) else 0
+                after_n = len(after) if isinstance(after, list) else 0
+                if after_n < before_n:
+                    shrunk.append(f"{name}: {before_n} -> {after_n}")
+            record(
+                "chains_not_shrunk",
+                not shrunk,
+                "; ".join(shrunk) if shrunk else "no chain lost entries",
+            )
 
     return {
         "generated_at": _now_iso(),
@@ -671,6 +720,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     agg.add_argument("--telemetry", type=Path, default=None)
     agg.add_argument("--out", type=Path, default=None)
     agg.add_argument("--report", type=Path, default=None)
+    agg.add_argument(
+        "--fail-on-empty",
+        action="store_true",
+        help="exit non-zero when the scorecard has no samples (dead telemetry)",
+    )
 
     prop = sub.add_parser("propose", help="propose a config change from a scorecard")
     prop.add_argument("--scorecard", type=Path, required=True)
@@ -686,6 +740,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ver.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ver.add_argument("--router-config", type=Path, default=DEFAULT_ROUTER_CONFIG)
     ver.add_argument("--report", type=Path, default=None)
+    ver.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="pre-proposal config; no chain may lose entries against it",
+    )
 
     rec = sub.add_parser("record", help="persist run state under config/")
     rec.add_argument("--path", type=Path, default=STATE_DIR / "run_state.json")
@@ -703,6 +763,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"scorecard: {scorecard['total_samples']} samples, "
             f"{len(scorecard['models'])} provider/model pairs"
         )
+        if args.fail_on_empty and scorecard["total_samples"] == 0:
+            print(
+                "aggregate: FAILED - no telemetry samples. The meta-loop is blind "
+                "without telemetry, so a green run here would be misleading.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     if args.command == "propose":
@@ -717,7 +784,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "verify":
-        report = verify(args.config, args.router_config)
+        report = verify(args.config, args.router_config, args.baseline)
         if args.report is not None:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             with args.report.open("w") as handle:

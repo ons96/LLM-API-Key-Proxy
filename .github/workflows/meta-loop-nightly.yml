@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       bad_proposal:
-        description: 'Inject a deliberately bad proposal to test the PR path'
+        description: 'Inject a deliberately bad proposal to test the failure path'
         type: boolean
         default: false
+      telemetry_db:
+        description: 'Path to a telemetry SQLite DB. Empty means no telemetry -> run fails closed.'
+        type: string
+        default: ''
   schedule:
     # Run nightly at 03:00 UTC (after telemetry has accumulated)
     - cron: "0 3 * * *"
@@ -36,12 +40,30 @@ jobs:
       - name: Install dependencies
         run: pip install pyyaml --quiet
 
+      - name: Snapshot pre-proposal config
+        run: |
+          set -euo pipefail
+          # verify --baseline rejects any proposal that trims a chain or drops
+          # a virtual model; the snapshot must be taken before propose runs.
+          cp config/virtual_models.yaml /tmp/virtual_models_baseline.yaml
+
       - name: Aggregate telemetry
         id: aggregate
+        env:
+          TELEMETRY_DB: ${{ github.event.inputs.telemetry_db }}
         run: |
+          set -euo pipefail
+          ARGS=""
+          if [ -n "${TELEMETRY_DB}" ]; then
+            ARGS="--telemetry ${TELEMETRY_DB}"
+          fi
+          # --fail-on-empty: with no telemetry the scorecard has 0 samples, the
+          # proposal is trivially "unchanged", and a green run would be a lie.
           python scripts/meta_loop.py aggregate \
+            $ARGS \
             --out config/meta_loop/scorecard.json \
-            --report config/meta_loop/scorecard.md
+            --report config/meta_loop/scorecard.md \
+            --fail-on-empty
           echo "scorecard_path=config/meta_loop/scorecard.json" >> $GITHUB_OUTPUT
           echo "report_path=config/meta_loop/scorecard.md" >> $GITHUB_OUTPUT
 
@@ -87,10 +109,18 @@ jobs:
       - name: Verify proposed config
         id: verify
         run: |
-          python scripts/meta_loop.py verify \
+          set -euo pipefail
+          # --baseline: a proposal may reorder chains, never trim them. Without
+          # it a config gutted to one entry per chain still verifies clean.
+          if ! python scripts/meta_loop.py verify \
             --config config/virtual_models.yaml \
             --router-config config/router_config.yaml \
-            --report config/meta_loop/verification.json
+            --baseline /tmp/virtual_models_baseline.yaml \
+            --report config/meta_loop/verification.json; then
+            echo "verify_failed=1" >> $GITHUB_OUTPUT
+          else
+            echo "verify_failed=0" >> $GITHUB_OUTPUT
+          fi
 
       - name: Upload verification artifact
         uses: actions/upload-artifact@v4
@@ -107,8 +137,9 @@ jobs:
 
       - name: Guard changes
         id: guard
-        continue-on-error: true
         run: |
+          set -euo pipefail
+          # Blocking, not advisory: the meta-loop may only touch config/.
           python scripts/meta_loop.py guard --allow config
 
       - name: Commit or create PR
@@ -117,51 +148,59 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          
-          # Read proposal and verification results
+
           PROPOSAL_CHANGED=$(jq -r '.changed // false' config/meta_loop/proposal.json)
           VERIFY_OK=$(jq -r '.ok // false' config/meta_loop/verification.json)
-          
-          # Check if there are any changes to config/
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          
+
           if [ "$PROPOSAL_CHANGED" = "false" ]; then
             echo "No config changes proposed - nothing to commit"
             echo "result=no_changes" >> $GITHUB_OUTPUT
             exit 0
           fi
-          
-          if [ "$VERIFY_OK" = "true" ]; then
-            echo "Verification passed - committing changes"
-            git add config/
-            if git diff --cached --quiet; then
-              echo "No changes to commit after guard"
-              echo "result=no_changes" >> $GITHUB_OUTPUT
-            else
-              git commit -m "chore(meta-loop): update virtual model fallback chains ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
-              git push
-              echo "result=committed" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "Verification failed - creating proposal PR"
-            BRANCH="meta-loop/proposal-$(date -u +%Y%m%d-%H%M%S)"
-            git checkout -b "$BRANCH"
-            git add config/
-            git commit -m "chore(meta-loop): proposed fallback chain update (verification failed)"
-            git push -u origin "$BRANCH"
-            
-            # Create PR
-            printf '## Meta-loop Proposed Config Update\n\nThis PR was created automatically by the nightly meta-loop workflow because the verification step failed.\n\nThe proposed changes reorder virtual model fallback chains based on recent telemetry, but the verifier rejected the configuration. Please review the changes and the verification report before merging.\n\n### Verification Report\n' > /tmp/pr_body.md
-            cat config/meta_loop/verification.json | jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"' >> /tmp/pr_body.md
-            PR_BODY=$(cat /tmp/pr_body.md)
-            
-            gh pr create \
-              --title "chore(meta-loop): proposed fallback chain update (verification failed)" \
-              --body "$PR_BODY" \
-              --label "meta-loop,needs-review"
-            echo "result=pr_created" >> $GITHUB_OUTPUT
+
+          git add config/
+          if git diff --cached --quiet; then
+            echo "No changes to commit after guard"
+            echo "result=no_changes" >> $GITHUB_OUTPUT
+            exit 0
           fi
+
+          # Every proposal goes through a PR, pass or fail. A direct push to
+          # main would be rejected once main requires the verifier check, which
+          # would deadlock the loop's own success path.
+          if [ "$VERIFY_OK" = "true" ]; then
+            BRANCH="meta-loop/pass-$(date -u +%Y%m%d-%H%M%S)"
+            TITLE="chore(meta-loop): update virtual model fallback chains"
+            HEADER="Automated fallback-chain reorder produced by the nightly meta-loop. Verification passed; a human still merges."
+            RESULT="pr_created_verified"
+          else
+            BRANCH="meta-loop/proposal-$(date -u +%Y%m%d-%H%M%S)"
+            TITLE="chore(meta-loop): proposed fallback chain update (verification failed)"
+            HEADER="Automated fallback-chain reorder whose verification FAILED. Do not merge without fixing the reported errors."
+            RESULT="pr_created_failed"
+          fi
+
+          git checkout -b "$BRANCH"
+          git commit -m "$TITLE"
+          git push -u origin "$BRANCH"
+
+          {
+            echo "## Meta-loop Proposed Config Update"
+            echo
+            echo "$HEADER"
+            echo
+            echo "### Verification Report"
+            echo
+            echo '```'
+            jq -r '.checks[] | "- \(.name): \(.ok) - \(.detail)"' config/meta_loop/verification.json
+            echo '```'
+          } > /tmp/pr_body.md
+
+          gh pr create --title "$TITLE" --body-file /tmp/pr_body.md
+          echo "result=$RESULT" >> $GITHUB_OUTPUT
 
       - name: Final summary
         run: |
