@@ -211,11 +211,24 @@ def start_canary(
 def check_canary(
     telemetry_db: Path = DEFAULT_TELEMETRY_DB,
     state_path: Path = DEFAULT_CANARY_STATE,
+    config_file: Optional[str] = None,
 ) -> tuple[CanaryState, Optional[str]]:
-    """Check active canary. Returns (state, revert_reason). Revert_reason is None if OK."""
+    """Check active canary. Returns (state, revert_reason). Revert_reason is None if OK.
+
+    When config_file is given, a canary deployed for a different config is
+    ignored: the state slot is global, so an unrelated canary must not block or
+    revert the caller's config.
+    """
     state = load_canary_state(state_path)
     if not state.active:
         return state, None
+
+    if config_file is not None and state.config_file and state.config_file != config_file:
+        logger.debug(
+            "Canary for %s not applicable to %s; ignoring",
+            state.config_file, config_file,
+        )
+        return CanaryState(), None
 
     now = time.time()
     if state.is_expired(now):
@@ -241,14 +254,20 @@ def check_canary(
     return state, None
 
 
+def _resolve(stored: str) -> Path:
+    """Stored paths may be repo-relative or absolute (config outside the repo)."""
+    path = Path(stored)
+    return path if path.is_absolute() else _REPO_ROOT / path
+
+
 def revert_canary(
     state: CanaryState,
     state_path: Path = DEFAULT_CANARY_STATE,
 ) -> bool:
     """Revert config from backup and clear canary state."""
     import shutil
-    config_path = _REPO_ROOT / state.config_file
-    backup_path = _REPO_ROOT / state.backup_file
+    config_path = _resolve(state.config_file)
+    backup_path = _resolve(state.backup_file)
     if not backup_path.exists():
         logger.error("Backup not found for revert: %s", backup_path)
         return False

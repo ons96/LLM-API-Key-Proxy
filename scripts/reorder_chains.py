@@ -105,6 +105,19 @@ STATIC_VIRTUAL_MODELS_PATH = _REPO_ROOT / "config" / "static_virtual_models.yaml
 DEFAULT_LOOP_POLICY = _REPO_ROOT / "config" / "loop_policy.yaml"
 DEFAULT_CANARY_STATE = _REPO_ROOT / "data" / "canary_state.json"
 
+
+def _repo_rel(path: Path) -> str:
+    """Path relative to the repo when possible, absolute otherwise.
+
+    Config paths may live outside the repo (tests, dry-run fixtures); plain
+    relative_to raises there.
+    """
+    try:
+        return str(path.relative_to(_REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
 # ---------------------------------------------------------------------------
 # Health-probe classification (task-board #484).
 #
@@ -685,7 +698,9 @@ def reorder_config(
     if not dry_run and CanaryState is not None and loop_policy.canary_enabled:
         canary_state = canary_state_path or DEFAULT_CANARY_STATE
         telemetry_db_path = Path(telemetry_db)
-        state, revert_reason = check_canary(telemetry_db_path, canary_state)
+        state, revert_reason = check_canary(
+            telemetry_db_path, canary_state, config_file=_repo_rel(config_path)
+        )
         if revert_reason:
             logger.warning("Canary regression detected: %s — reverting", revert_reason)
             if revert_canary(state, canary_state):
@@ -823,6 +838,20 @@ def reorder_config(
                 log_lines.append(f"[{model_id}] free-baseline demotions:")
                 log_lines.extend(f"  {line}" for line in baseline_logs)
 
+        # Never let a ranking pass empty a chain it was asked to reorder. An
+        # empty result means every entry was filtered out, which is data loss,
+        # not an ordering decision (#1441).
+        if not new_chain:
+            logger.warning(
+                "refusing to write empty chain for %s (%d entries); keeping original",
+                model_id, len(chain),
+            )
+            log_lines.append(
+                f"[{model_id}] REFUSED: ranking produced 0 of {len(chain)} entries, "
+                f"original chain preserved"
+            )
+            continue
+
         new_order = [(c.get("provider"), c.get("model")) for c in new_chain]
         if new_order != original_order:
             reordered_count += 1
@@ -883,8 +912,8 @@ def reorder_config(
             canary_state = canary_state_path or DEFAULT_CANARY_STATE
             telemetry_db_path = Path(telemetry_db)
             start_canary(
-                config_file=str(config_path.relative_to(_REPO_ROOT)),
-                backup_file=str(backup_path.relative_to(_REPO_ROOT)),
+                config_file=_repo_rel(config_path),
+                backup_file=_repo_rel(backup_path),
                 window_minutes=loop_policy.canary_window_minutes,
                 min_samples=loop_policy.canary_min_samples,
                 fallback_threshold=loop_policy.canary_fallback_rate_increase,
