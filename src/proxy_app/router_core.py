@@ -2299,6 +2299,63 @@ class RouterCore:
 
         return req
 
+    @staticmethod
+    def _fits_context_window(estimated_tokens: int, limit: int) -> bool:
+        """Inclusive fit: a request exactly at the limit is admitted (#380)."""
+        return estimated_tokens <= limit
+
+    def _model_context_limit(
+        self, provider: str, model: str, provider_caps: Dict[str, Any]
+    ) -> int:
+        """Return the smallest defensible context window for provider/model.
+
+        A provider-family cap is an upper bound, not the model's window: Groq's
+        family cap is 131072 while ``llama-3.1-8b-instant`` is 8192, so using
+        the family value admits requests the model must reject upstream (#380).
+
+        Priority: the catalogue's per-model ``context`` (measured), then the
+        provider adapter's model table, then the family cap as a last resort.
+        """
+        cache = getattr(self, "_model_ctx_cache", None)
+        if cache is None:
+            cache = self._model_ctx_cache = {}
+        key = (provider, model)
+        if key in cache:
+            return cache[key]
+
+        limit: Optional[int] = None
+        entry = self._providers_db_entries().get(provider, {})
+        for candidate_model in entry.get("free_models") or []:
+            if not isinstance(candidate_model, dict):
+                continue
+            model_id = str(candidate_model.get("id") or "")
+            if not model_id:
+                continue
+            if model_id != model and model_id.split("/")[-1] != model.split("/")[-1]:
+                continue
+            context = candidate_model.get("context")
+            if isinstance(context, int) and context > 0:
+                limit = context
+                break
+
+        if limit is None:
+            try:
+                from .provider_adapter import ProviderAdapterFactory
+
+                adapter = ProviderAdapterFactory.create_adapter(provider, model_list=[model])
+                caps = adapter.get_model_capabilities(model.split("/")[-1])
+                if caps is not None and caps.max_context_tokens:
+                    limit = int(caps.max_context_tokens)
+            except Exception as exc:
+                logger.debug(f"model context lookup failed for {provider}/{model}: {exc}")
+
+        if limit is None:
+            family_cap = (provider_caps.get(provider, {}) or {}).get("max_context_tokens")
+            limit = int(family_cap) if isinstance(family_cap, int) and family_cap > 0 else 8192
+
+        cache[key] = limit
+        return limit
+
     async def _get_candidates(
         self, model_id: str, requirements: CapabilityRequirements
     ) -> List[ProviderCandidate]:
@@ -2393,9 +2450,12 @@ class RouterCore:
                 # Replace with tiktoken if tokenizer added later (ceiling:
                 # needs a model file loaded in memory).
                 _caps = _load_provider_caps()
-                _cap = _caps.get(candidate_cfg["provider"], {})
-                _max_ctx = _cap.get("max_context_tokens", 8192)
-                if requirements.min_context_tokens > _max_ctx:
+                _max_ctx = self._model_context_limit(
+                    candidate_cfg["provider"], candidate_cfg["model"], _caps
+                )
+                if not self._fits_context_window(
+                    requirements.min_context_tokens, _max_ctx
+                ):
                     _oversized.append(
                         (candidate_cfg["provider"], candidate_cfg["model"], _max_ctx)
                     )
