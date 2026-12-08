@@ -3242,6 +3242,19 @@ class RouterCore:
         # Set GATEWAY_FORCE_TRY_COOLDOWN=true to ignore cooldown (try all)
         force_try_cooldown = os.getenv("GATEWAY_FORCE_TRY_COOLDOWN", "false").lower() == "true"
         available_candidates = []
+        # Every rejection is remembered so a zero-candidate request can explain
+        # itself instead of returning an opaque 503 (task-board #1448).
+        rejected: List[Dict[str, str]] = []
+
+        def _reject(candidate: ProviderCandidate, reason: str) -> None:
+            rejected.append(
+                {
+                    "provider": candidate.provider,
+                    "model": candidate.model,
+                    "reason": reason,
+                }
+            )
+
         for candidate in candidates:
             metrics = self._get_metrics(candidate.provider, candidate.model)
             if not metrics.is_healthy():
@@ -3253,6 +3266,8 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} in cooldown"
                     )
+                    remaining = max(0, int(metrics.cooldown_until - time.time()))
+                    _reject(candidate, f"in cooldown ({remaining}s remaining)")
                     continue
 
             # Check FREE_ONLY_MODE
@@ -3261,6 +3276,7 @@ class RouterCore:
                     candidate.provider, {}
                 )
                 if not provider_config.get("enabled", False):
+                    _reject(candidate, "provider disabled under free-only mode")
                     continue
 
                 # Check if provider has any free tier models
@@ -3270,13 +3286,25 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} not in free tier list"
                     )
+                    _reject(candidate, "not in provider free_tier_models")
                     continue
 
             available_candidates.append(candidate)
 
         if not available_candidates:
+            logger.warning(
+                f"[{request_id}] No usable candidates for '{model_id}': "
+                + "; ".join(
+                    f"{r['provider']}/{r['model']} {r['reason']}" for r in rejected
+                )
+            )
             raise HTTPException(
-                status_code=503, detail="No healthy providers available for the request"
+                status_code=503,
+                detail={
+                    "message": "No healthy providers available for the request",
+                    "model": model_id,
+                    "rejected": rejected,
+                },
             )
 
         # Sort by success rate and latency

@@ -179,9 +179,39 @@ class TestBoundedFailureSurface:
             await router.route_request(create_request(model="coding-smart"), request_id="all-cooldown")
 
         assert exc_info.value.status_code == 503
-        assert exc_info.value.detail == "No healthy providers available for the request"
+        detail = exc_info.value.detail
+        assert detail["message"] == "No healthy providers available for the request"
+        assert detail["model"] == "coding-smart"
+        # Every candidate explains itself (task-board #1448).
+        assert {r["provider"] for r in detail["rejected"]} == {
+            "provider_a",
+            "provider_b",
+            "provider_c",
+        }
+        assert all("in cooldown" in r["reason"] for r in detail["rejected"])
         # The router's own message, not provider text.
-        assert len(exc_info.value.detail) < 200
+        assert len(detail["message"]) < 200
+        json.dumps(detail)  # the 503 body must stay serialisable
+
+    @pytest.mark.asyncio
+    async def test_all_dead_chain_lists_each_rejection_reason(self, make_router):
+        """A 503 must name every rejected candidate and why (task-board #1448)."""
+        router = make_router()
+        # Three different gates reject the three candidates.
+        router._get_metrics("provider_a", "gpt-4o").set_cooldown(300)
+        router.config["providers"]["provider_b"]["enabled"] = False
+        router.config["providers"]["provider_c"]["free_tier_models"] = ["other-model"]
+
+        with pytest.raises(HTTPException) as exc_info:
+            await router.route_request(create_request(model="coding-smart"), request_id="all-dead")
+
+        assert exc_info.value.status_code == 503
+        detail = exc_info.value.detail
+        by_provider = {r["provider"]: r for r in detail["rejected"]}
+        assert by_provider["provider_a"]["model"] == "gpt-4o"
+        assert "in cooldown" in by_provider["provider_a"]["reason"]
+        assert "disabled" in by_provider["provider_b"]["reason"]
+        assert "free_tier_models" in by_provider["provider_c"]["reason"]
 
     @pytest.mark.asyncio
     async def test_unknown_model_is_a_bounded_400(self, make_router):
