@@ -35,6 +35,9 @@
 /tests/test_telemetry_cost_null.py      @ons96 @extrasunafraid184
 /tests/test_policy_dispatch.py          @ons96 @extrasunafraid184
 /tests/test_replay_policy.py            @ons96 @extrasunafraid184
+# Pinned by tests/test_verifier_contract.py even though verify.py does not list
+# it: the router's core behaviour suite, owned by the verifier contract.
+/tests/test_router_core.py              @ons96 @extrasunafraid184
 
 # --- files that can change how those tests run ---
 /tests/conftest.py                      @ons96 @extrasunafraid184
