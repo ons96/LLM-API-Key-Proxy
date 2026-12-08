@@ -5,9 +5,45 @@
 # GitHub branch protection must require the "protected-paths" check from
 # .github/workflows/verifier.yml so a PR touching these paths cannot merge
 # without a human approving review.
+#
+# "The evaluator" is defined by scripts/verify.py, not by the tests/ directory:
+# verify.py runs an explicit PYTEST_TARGETS list plus the replay and quality
+# scripts. Protecting all of /tests/ also rejected pull requests that merely
+# added a new test module the verifier never executes, which cannot influence
+# the verdict (task-board #1461). The patterns below name the verifier's real
+# surface, including the files that could weaken it indirectly (a conftest
+# that patches the subject under test, the test requirements, the pytest
+# configuration).
 
-/tests/                                  @ons96 @extrasunafraid184
+# --- verifier pytest targets (scripts/verify.py PYTEST_TARGETS) ---
+/tests/test_fault_injection.py          @ons96 @extrasunafraid184
+/tests/test_fallback_logic.py           @ons96 @extrasunafraid184
+/tests/test_chain_selector.py           @ons96 @extrasunafraid184
+/tests/test_chain_policy.py             @ons96 @extrasunafraid184
+/tests/test_free_only_mode.py           @ons96 @extrasunafraid184
+/tests/test_configuration.py            @ons96 @extrasunafraid184
+/tests/test_cooldown_policy.py          @ons96 @extrasunafraid184
+/tests/test_verifier_contract.py        @ons96 @extrasunafraid184
+/tests/test_protected_paths_gate.py     @ons96 @extrasunafraid184
+/tests/test_propose_policy.py           @ons96 @extrasunafraid184
+/tests/test_propose_policy_integration.py @ons96 @extrasunafraid184
+/tests/test_propose_policy_malformed.py @ons96 @extrasunafraid184
+/tests/test_meta_loop.py                @ons96 @extrasunafraid184
+/tests/test_meta_loop_config_surface.py @ons96 @extrasunafraid184
+/tests/test_model_prices.py             @ons96 @extrasunafraid184
+/tests/test_loop_safety.py              @ons96 @extrasunafraid184
+/tests/test_telemetry_cost_null.py      @ons96 @extrasunafraid184
+/tests/test_policy_dispatch.py          @ons96 @extrasunafraid184
+/tests/test_replay_policy.py            @ons96 @extrasunafraid184
+
+# --- files that can change how those tests run ---
+/tests/conftest.py                      @ons96 @extrasunafraid184
+/tests/requirements-test.txt            @ons96 @extrasunafraid184
+/pytest.ini                             @ons96 @extrasunafraid184
+
+# --- verifier stages and authority ---
 /scripts/replay_routing.py              @ons96 @extrasunafraid184
+/scripts/replay_policy.py               @ons96 @extrasunafraid184
 /scripts/golden/                        @ons96 @extrasunafraid184
 /scripts/quality_floor.py               @ons96 @extrasunafraid184
 /scripts/verify.py                      @ons96 @extrasunafraid184
