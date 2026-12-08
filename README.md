@@ -376,7 +376,12 @@ the next configured key. Keyless providers keep provider-wide counters. A 429
 on one key does not block sibling keys.
 
 ### 4. Health Checks
-A background `HealthChecker` periodically pings configured providers.
+A background `HealthChecker` periodically pings configured providers. It probes
+up to `HEALTH_PROBE_MODELS` models per provider (default 3, max 5) and reports
+model-level results, so one answering model cannot hide a dead catalog. Each
+provider carries the legacy `status` plus a richer `state`: `healthy`,
+`all_models_failing`, `auth_failing`, `rate_limited`, `unreachable`, `skipped`,
+along with `probes`, `models_probed` and `models_ok`.
 **Status Endpoint:** `GET /stats` returns real-time health and usage data.
 
 ## Deployment

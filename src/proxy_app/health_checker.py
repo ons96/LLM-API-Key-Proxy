@@ -15,10 +15,38 @@ _SECRET_IN_ERROR = re.compile(
     r"(?i)(api[_ -]?key|token|bearer)[=: ]+[A-Za-z0-9_./+=:-]+"
 )
 
+# #1449: a provider used to be judged on one model, so a provider whose entire
+# catalog 404'd still reported OK. Probe a few models (bounded for the 512M
+# unit) and report the aggregate.
+HEALTH_PROBE_MODELS_DEFAULT = 3
+MAX_PROBE_MODELS = 5
+
+_AUTH_CODES = (401, 403)
+_RATE_CODES = (429,)
+
+# States exposed additively alongside the legacy "status" key.
+STATE_HEALTHY = "healthy"
+STATE_ALL_MODELS_FAILING = "all_models_failing"
+STATE_AUTH_FAILING = "auth_failing"
+STATE_RATE_LIMITED = "rate_limited"
+STATE_UNREACHABLE = "unreachable"
+STATE_SKIPPED = "skipped"
+
 
 def _safe_error(error: object) -> str:
     """Prevent provider credentials from being copied into gateway logs."""
     return _SECRET_IN_ERROR.sub(r"\1=[REDACTED]", str(error))
+
+
+def _status_code_of(error: object) -> int | None:
+    """Best-effort HTTP status for any adapter error shape."""
+    code = getattr(error, "status_code", None)
+    if code is None:
+        code = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(code, int):
+        return code
+    match = re.search(r"\b(4\d\d|5\d\d)\b", str(error))
+    return int(match.group(1)) if match else None
 
 
 class HealthChecker:
@@ -65,32 +93,54 @@ class HealthChecker:
         if skip:
             logger.info(f"Health checks skipping {len(skip)} providers: {sorted(skip)}")
 
+        probe_limit = self._probe_model_limit()
+
         async def check_single_provider(
             provider_name: str, adapter
         ) -> tuple[str, Dict[str, Any]]:
             """Check a single provider and return status."""
             try:
-                # Use a lightweight model for ping if possible
                 models = await adapter.list_models()
                 if not models:
-                    return provider_name, {"status": "skipped", "reason": "no_models"}
+                    return provider_name, {
+                        "status": "skipped",
+                        "state": STATE_SKIPPED,
+                        "reason": "no_models",
+                    }
 
-                # Pick the first one
-                test_model = models[0]
+                # Bounded: never probe a whole catalog inside the health loop.
+                test_models = list(models[:probe_limit])
+                probes = [
+                    await self._probe_model(provider_name, model)
+                    for model in test_models
+                ]
+                serving = [p for p in probes if p["ok"]]
 
-                start_time = time.time()
-                success = await self._ping_provider(provider_name, test_model)
-                latency = (time.time() - start_time) * 1000
+                if serving:
+                    state = STATE_HEALTHY
+                    latency = min(p["latency_ms"] for p in serving)
+                else:
+                    state = self._failure_state(probes)
+                    latency = None
+                    logger.warning(
+                        f"Health check {state} for {provider_name}: "
+                        + ", ".join(
+                            f"{p['model']} ({p['error'] or 'failed'})" for p in probes
+                        )
+                    )
 
                 status = {
-                    "status": "healthy" if success else "unhealthy",
-                    "avg_latency_ms": latency if success else None,
+                    # Legacy key kept for existing consumers: only a provider
+                    # with at least one serving model is "healthy".
+                    "status": "healthy" if state == STATE_HEALTHY else "unhealthy",
+                    "state": state,
+                    "avg_latency_ms": latency,
                     "last_check": time.time(),
-                    "model_used": test_model,
+                    "model_used": test_models[0],
+                    "models_probed": len(probes),
+                    "models_ok": len(serving),
+                    "probes": probes,
                 }
-
-                if not success:
-                    logger.warning(f"Health check failed for {provider_name}")
 
                 return provider_name, status
 
@@ -100,6 +150,7 @@ class HealthChecker:
                 )
                 return provider_name, {
                     "status": "error",
+                    "state": STATE_UNREACHABLE,
                     "error": _safe_error(e),
                     "last_check": time.time(),
                 }
@@ -147,32 +198,69 @@ class HealthChecker:
             except Exception as e:
                 logger.debug(f"Could not persist health for {provider_name}: {e}")
 
-    async def _ping_provider(self, provider: str, model: str) -> bool:
-        """Send a minimal request to the provider."""
+    @staticmethod
+    def _probe_model_limit() -> int:
+        """How many models to probe per provider (bounded for the 512M unit)."""
         try:
-            # We use litellm directly or via adapter?
-            # Adapter has 'chat_completions' method.
-            # But adapter requires full request dict.
-            # Let's try to use the adapter interface if possible to reuse auth logic.
+            limit = int(
+                os.environ.get("HEALTH_PROBE_MODELS", HEALTH_PROBE_MODELS_DEFAULT)
+            )
+        except (TypeError, ValueError):
+            limit = HEALTH_PROBE_MODELS_DEFAULT
+        return max(1, min(limit, MAX_PROBE_MODELS))
 
-            request = {
-                "model": f"{provider}/{model}",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 50,
+    @staticmethod
+    def _failure_state(probes: List[Dict[str, Any]]) -> str:
+        """Name why every probed model failed, without bare "unhealthy"."""
+        codes = [p.get("http_status") for p in probes]
+        if probes and all(code in _AUTH_CODES for code in codes):
+            return STATE_AUTH_FAILING
+        if probes and all(code in _RATE_CODES for code in codes):
+            return STATE_RATE_LIMITED
+        return STATE_ALL_MODELS_FAILING
+
+    async def _probe_model(self, provider: str, model: str) -> Dict[str, Any]:
+        """Send one minimal request and record what happened."""
+        started = time.time()
+        request = {
+            "model": f"{provider}/{model}",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+        }
+
+        adapter = self.router_integration.adapters.get(provider)
+        if not adapter:
+            return {
+                "model": model,
+                "ok": False,
+                "http_status": None,
+                "error": "no adapter",
+                "latency_ms": (time.time() - started) * 1000,
             }
 
-            # Use adapter
-            adapter = self.router_integration.adapters.get(provider)
-            if not adapter:
-                return False
-
-            # Execute
+        try:
             await adapter.chat_completions(request)
-            return True
-
+            return {
+                "model": model,
+                "ok": True,
+                "http_status": 200,
+                "error": None,
+                "latency_ms": (time.time() - started) * 1000,
+            }
         except Exception as e:
-            logger.debug(f"Ping failed for {provider}/{model}: {e}")
-            return False
+            code = _status_code_of(e)
+            logger.debug(f"Ping failed for {provider}/{model}: {_safe_error(e)}")
+            return {
+                "model": model,
+                "ok": False,
+                "http_status": code,
+                "error": _safe_error(e)[:200],
+                "latency_ms": (time.time() - started) * 1000,
+            }
+
+    async def _ping_provider(self, provider: str, model: str) -> bool:
+        """Single-model ping kept for callers that only need a boolean."""
+        return (await self._probe_model(provider, model))["ok"]
 
     def get_stats(self) -> Dict[str, Any]:
         """Return current health stats."""
