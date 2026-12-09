@@ -16,6 +16,7 @@ from src.proxy_app.router_core import (
     ProviderCandidate,
     ErrorCategory,
 )
+from src.proxy_app import router_core as router_core_module
 
 
 @pytest.fixture
@@ -93,6 +94,24 @@ class TestCapabilityRequirements:
         req = router._extract_requirements(request)
 
         assert req.needs_tools
+
+
+class TestRouterCutoverFlag:
+    def test_cutover_flag_enables_smart_reordering_without_legacy_flag(
+        self, mock_config_file, monkeypatch
+    ):
+        monkeypatch.delenv("ROUTER_ENABLED", raising=False)
+        monkeypatch.setenv("ROUTER_CUTOVER_ENABLED", "1")
+        router = RouterCore(mock_config_file)
+
+        assert router._router_enabled is True
+
+    def test_cutover_flag_defaults_off(self, mock_config_file, monkeypatch):
+        monkeypatch.delenv("ROUTER_ENABLED", raising=False)
+        monkeypatch.delenv("ROUTER_CUTOVER_ENABLED", raising=False)
+        router = RouterCore(mock_config_file)
+
+        assert router._router_enabled is False
 
 
 class TestProviderMetrics:
@@ -328,17 +347,8 @@ class TestErrorClassification:
         assert usage[key]["block_reason"] == "RATE_LIMIT"
 
 
-class TestTruncatedContinuation:
-    @pytest.mark.asyncio
-    async def test_handle_truncated_response_returns_original_when_not_length(self):
-        router = RouterCore()
-        response = {
-            "choices": [{"finish_reason": "stop", "message": {"content": "done"}}]
-        }
-        request = {"messages": [{"role": "user", "content": "hi"}]}
-        result = await router._handle_truncated_response(response, request, "req-1")
-        assert result == response
-
+# #373 removed _handle_truncated_response entirely: a truncated response is
+# returned unchanged (see tests/test_routing_integrity_369.py).
 
 class TestRouterConfiguration:
     """Test router configuration loading."""
@@ -363,8 +373,15 @@ class TestModelResolution:
     """Test model resolution logic."""
 
     @pytest.fixture
-    def simple_router(self):
+    def simple_router(self, monkeypatch):
         """Router with simple configuration."""
+        # Model-resolution tests should exercise their local candidate config,
+        # not the repository's live dead-provider policy.
+        monkeypatch.setattr(
+            router_core_module,
+            "_dead_providers_cache",
+            (set(), [], set(), []),
+        )
         router = RouterCore()
         router.virtual_models = {
             "router/test": {
@@ -383,6 +400,7 @@ class TestModelResolution:
             "free_only_mode": True,
             "safety": {"forbidden_providers_under_free_mode": ["openai"]},
         }
+        router._check_conditions = AsyncMock(return_value=True)
         return router
 
     async def test_virtual_model_resolution(self, simple_router):
@@ -393,6 +411,22 @@ class TestModelResolution:
         assert len(candidates) == 2
         assert candidates[0].provider == "groq"  # Higher priority first
         assert candidates[1].provider == "gemini"
+
+    async def test_duplicate_virtual_candidates_are_removed(self, simple_router):
+        """The fallback loop must not retry one provider/model pair twice."""
+        simple_router.virtual_models["router/test"]["candidates"].append(
+            {"provider": "groq", "model": "test-model-1", "priority": 99}
+        )
+
+        candidates = await simple_router._get_candidates(
+            "router/test", CapabilityRequirements()
+        )
+
+        assert [(c.provider, c.model) for c in candidates] == [
+            ("groq", "test-model-1"),
+            ("gemini", "test-model-2"),
+        ]
+        assert candidates[0].priority == 1
 
     async def test_direct_model_resolution(self, simple_router):
         """Test resolving direct model reference."""
@@ -570,20 +604,23 @@ class TestDeadProviderFastSkip:
         assert dead_policy._is_dead_candidate("groq", "dead-model") is True
         assert dead_policy._is_dead_candidate("cerebras", "legacy-8b") is True
 
-    def test_repo_policy_keeps_gemini_blocked(self, monkeypatch):
-        """Regression guard: the real config/dead_providers.yaml is honoured.
+    def test_repo_policy_blocks_retired_gemini_models(self, monkeypatch):
+        """Regression guard: retired gemini ids stay blocked, verified live ones do not.
 
-        The 2026-09-10 "daily free quota exhausted" entry for gemini was
-        removed in the running host config (captured 2026-10-20, which is the
-        source of truth), so gemini is no longer dead. The prefix rule must
-        still take effect, so this guard still exercises the real file.
+        The provider-level gemini block was stale (probed 2026-11-02: 2.5/1.5
+        return 404 while gemini-3-flash-preview answers 200), so the policy now
+        blocks per-model instead of the whole provider.
         """
         import src.proxy_app.router_core as rc
 
         monkeypatch.setattr(rc, "_dead_providers_cache", None)
         monkeypatch.delenv("SKIP_REAL_DEAD_PROVIDERS", raising=False)
-        assert rc._is_dead_candidate("gemini", "gemini-3-flash") is False
-        assert rc._is_dead_candidate("g4f_nvidia", "any-model") is True
+        assert rc._is_dead_candidate("gemini", "gemini-2.5-flash") is True
+        assert rc._is_dead_candidate("gemini", "gemini-2-5-pro-preview-06-05") is True
+        assert rc._is_dead_candidate("gemini", "gemini-1.5-pro") is True
+        assert rc._is_dead_candidate("gemini", "gemini-3-flash-preview") is False
+        assert rc._is_dead_candidate("gemini", "gemini-3.1-flash-lite") is False
+
 
 
 # Integration Tests (require mocking)

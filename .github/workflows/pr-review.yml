@@ -4,6 +4,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.prNumber }}
   cancel-in-progress: false
 
+# SECURITY: pull_request_target grants this workflow repo secrets.
+# Never add `ref:` to actions/checkout here, and never run npm/pip/scripts
+# from the PR branch. If PR code must run, use pull_request + workflow_run.
 on:
   pull_request_target:
     types: [opened, synchronize, ready_for_review]
@@ -16,17 +19,50 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
+  preflight:
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+
+    runs-on: ubuntu-latest
+    # Secrets cannot be used in a job-level `if:`, so surface them as env and
+    # publish the answer as an output. Without a GitHub App the reviewer has no
+    # token, so it reports and skips instead of failing every pull request.
+    env:
+      BOT_APP_ID: ${{ secrets.BOT_APP_ID }}
+      BOT_PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check bot credentials
+        id: check
+        run: |
+          if [ -n "$BOT_APP_ID" ] && [ -n "$BOT_PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=PR review skipped::BOT_APP_ID/BOT_PRIVATE_KEY are not set; this reviewer needs a GitHub App to post reviews."
+          fi
+
   review-pr:
+    needs: preflight
     if: |
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.action == 'opened' && github.event.pull_request.draft == false) ||
-      github.event.action == 'ready_for_review' ||
-      (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'Agent Monitored')) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request &&
-        (contains(github.event.comment.body, '/mirrobot-review') || contains(github.event.comment.body, '/mirrobot_review'))
+      needs.preflight.outputs.configured == 'true' && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event.action == 'opened' && github.event.pull_request.draft == false) ||
+        github.event.action == 'ready_for_review' ||
+        (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'Agent Monitored')) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          (contains(github.event.comment.body, '/mirrobot-review') || contains(github.event.comment.body, '/mirrobot_review'))
+        )
       )
     runs-on: ubuntu-latest
     permissions:
@@ -46,6 +82,10 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Full history is needed for merge-base and PR diffs. This checks
+          # out the base ref only; PR code is never checked out or executed.
+          fetch-depth: 0
 
       - name: Bot Setup
         id: setup
@@ -455,7 +495,6 @@ jobs:
             echo "$resolved_sha" > last_review_sha.txt
             # Keep is_first_review as previously set (default false unless none found)
           else
-            if [ "${{ steps.review_type.outputs.is_first_review }}" != "true" ]; then :; fi
             echo "Could not determine last reviewed SHA automatically. Agent will need to identify the last summary in-session."
             echo "last_reviewed_sha=" >> $GITHUB_OUTPUT
             echo "" > last_review_sha.txt
@@ -466,12 +505,24 @@ jobs:
       - name: Save secure prompt from base branch
         run: cp .github/prompts/pr-review.md /tmp/pr-review.md
 
-      - name: Checkout PR head
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.PR_HEAD_SHA }}
-          token: ${{ steps.setup.outputs.token }}
-          fetch-depth: 0  # Full history needed for diff generation
+      - name: Fetch PR head (never check it out)
+        env:
+          PR_NUMBER: ${{ env.PR_NUMBER }}
+          PR_HEAD_SHA: ${{ env.PR_HEAD_SHA }}
+        run: |
+          # SECURITY: this job runs on pull_request_target and holds the bot
+          # token. Fetch the head commit so `git diff` can see it, but never
+          # check it out into the workspace where `opencode run` executes.
+          if git fetch --no-tags origin "pull/${PR_NUMBER}/head" 2>/dev/null; then
+            echo "Fetched pull/${PR_NUMBER}/head"
+          else
+            echo "::warning::Could not fetch pull/${PR_NUMBER}/head"
+          fi
+          if git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            echo "PR head commit present: ${PR_HEAD_SHA}"
+          else
+            echo "::warning::PR head ${PR_HEAD_SHA} is not present; diffs will fall back to the changed-files list."
+          fi
 
       - name: Generate PR Diff for First Review
         if: steps.review_type.outputs.is_first_review == 'true'

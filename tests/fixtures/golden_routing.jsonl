@@ -1,0 +1,18 @@
+{"id":"code-edit-001","category":"code-edit","requires":["text"],"prompt":"Fix this function so it handles None: def reverse(s): return s[::-1]"}
+{"id":"code-edit-002","category":"code-edit","requires":["text"],"prompt":"Fix the bug in my React component where state doesn't update"}
+{"id":"code-edit-003","category":"code-edit","requires":["text"],"prompt":"Refactor this function to use async/await"}
+{"id":"code-gen-001","category":"code-gen","requires":["text"],"prompt":"Write a Python function to sort a list of dicts by a key"}
+{"id":"code-gen-002","category":"code-gen","requires":["text"],"prompt":"Write a SQL query that returns the top 5 customers by revenue"}
+{"id":"greeting-001","category":"greeting","requires":["text"],"prompt":"hi"}
+{"id":"greeting-002","category":"greeting","requires":["text"],"prompt":"thanks!"}
+{"id":"short-qa-001","category":"short-qa","requires":["text"],"prompt":"what time is it?"}
+{"id":"short-qa-002","category":"short-qa","requires":["text"],"prompt":"how are you doing today?"}
+{"id":"reasoning-001","category":"reasoning","requires":["text"],"prompt":"Explain the CAP theorem with examples"}
+{"id":"reasoning-002","category":"reasoning","requires":["text"],"prompt":"Should a startup pick microservices or a monolith? Weigh the consequences."}
+{"id":"reasoning-003","category":"reasoning","requires":["text"],"prompt":"Think step by step: a bat and ball cost 1.10 total, the bat costs 1.00 more. What does the ball cost?"}
+{"id":"agentic-001","category":"agentic-multi-step","requires":["text"],"prompt":"Plan a multi-step agent workflow to triage issues"}
+{"id":"agentic-002","category":"agentic-multi-step","requires":["text"],"prompt":"Clone the repo, run the test suite, and open a PR with the fixes"}
+{"id":"tools-001","category":"agentic-multi-step","requires":["text","tool_calling"],"prompt":"Execute the tool to list files in this directory","tools":true}
+{"id":"vision-001","category":"vision-caption","requires":["text","vision"],"prompt":"What is in this image?","image":true}
+{"id":"file-001","category":"file-analysis","requires":["text","file_parsing"],"prompt":"Summarize the attached report","file":true}
+{"id":"summarization-001","category":"summarization","requires":["text"],"prompt":"Summarize this article in three bullet points: distributed systems trade availability for consistency under partition."}

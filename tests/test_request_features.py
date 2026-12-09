@@ -216,6 +216,63 @@ def test_default_short_qa():
 
 
 # ---------------------------------------------------------------------------
+# Task-class regressions (#1444): phrasings the golden routing corpus showed
+# were landing in SHORT_QA, which starves policy dispatch on those categories.
+# ---------------------------------------------------------------------------
+
+
+def test_thanks_is_a_greeting():
+    f = extract_request_features(_req([_text_msg("thanks!")]))
+    assert f.task_class == TaskClass.GREETING
+
+
+def test_generation_intent_without_code_is_code_gen():
+    f = extract_request_features(
+        _req([_text_msg("Write a SQL query that returns the top 5 customers by revenue")])
+    )
+    assert f.task_class == TaskClass.CODE_GEN
+
+
+def test_concise_explain_is_reasoning():
+    f = extract_request_features(_req([_text_msg("Explain the CAP theorem with examples")]))
+    assert f.task_class == TaskClass.REASONING
+
+
+def test_question_about_a_choice_is_reasoning():
+    f = extract_request_features(
+        _req([_text_msg("Should a startup pick microservices or a monolith? Weigh the consequences.")])
+    )
+    assert f.task_class == TaskClass.REASONING
+
+
+def test_multi_step_intent_is_agentic_without_tools():
+    f = extract_request_features(
+        _req([_text_msg("Plan a multi-step agent workflow to triage issues")])
+    )
+    assert f.task_class == TaskClass.AGENTIC
+
+
+def test_sequence_of_actions_is_agentic_without_tools():
+    f = extract_request_features(
+        _req([_text_msg("Clone the repo, run the test suite, and open a PR with the fixes")])
+    )
+    assert f.task_class == TaskClass.AGENTIC
+
+
+def test_hyphenated_words_are_not_math():
+    # The bare symbol class matched the hyphen inside a word and pushed plain
+    # prose into REASONING. ("multi-step" would legitimately be AGENTIC now,
+    # so the fixture uses a hyphenated word with no routing intent.)
+    f = extract_request_features(_req([_text_msg("a well-known bakery in the old town")]))
+    assert f.task_class == TaskClass.SHORT_QA
+
+
+def test_social_small_talk_stays_short_qa():
+    f = extract_request_features(_req([_text_msg("how are you doing today?")]))
+    assert f.task_class == TaskClass.SHORT_QA
+
+
+# ---------------------------------------------------------------------------
 # Estimates, buckets, flags
 # ---------------------------------------------------------------------------
 
@@ -296,6 +353,29 @@ def test_mixed_multimodal_content():
     assert f.requires(Capabilities.VISION)
     assert f.requires(Capabilities.FILE_PARSING)
     assert f.image_count == 1 and f.file_count == 1
+
+
+def test_non_iterable_messages_degrade_not_raise():
+    # Regression (#765): messages as a scalar must honor the never-raise contract.
+    f = extract_request_features({"messages": 42})
+    assert f.capabilities == Capabilities.TEXT
+    assert f.task_class == TaskClass.SHORT_QA
+    f = extract_request_features({"messages": {"role": "user", "content": "hi"}})
+    assert f.capabilities == Capabilities.TEXT
+
+
+def test_non_string_reasoning_effort_ignored():
+    f = extract_request_features(_req([_text_msg("hi")], reasoning_effort=42))
+    assert f.reasoning_effort is None
+    f = extract_request_features(_req([_text_msg("hi")], reasoning_effort={"level": "high"}))
+    assert f.reasoning_effort is None
+
+
+def test_non_list_modalities_ignored():
+    # Sneaky case: a bare string "image" would satisfy naive substring checks.
+    f = extract_request_features(_req([_text_msg("hi")], modalities="image"))
+    assert f.capabilities == Capabilities.TEXT
+    assert f.image_count == 0
 
 
 # ---------------------------------------------------------------------------

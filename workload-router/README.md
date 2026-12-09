@@ -1,7 +1,7 @@
 # AI Workload Router
 
 This repository records the resource-light router work for the Oracle VPS at
-`40.233.101.233`. The current release is running as a side-by-side,
+`<VPS40_IP>`. The current release is running as a side-by-side,
 loopback-only canary; it has not replaced the existing gateway.
 
 ## Status: parallel and gated, not production-wired
@@ -23,6 +23,59 @@ the live request path:
 
 Design: `docs/workload-router-architecture.md`. Session checkpoints: `STATE.md`.
 
+**Current design delta (read before changing routing behaviour):
+`docs/DESIGN-v2-verified-routing.md`** — verified-correct objective, cascade,
+shadow-priced quota, credit hazard model, placement. Reviewer instructions are
+in its section 0.
+
+## New-API sidecar local verification
+
+The separate `newapi_server.py` entrypoint is opt-in and requires a strict
+management audit plus authorized channel-key proofs. It does not change the
+legacy gateway or the native New-API v1 prototype. See
+`docs/newapi-v1-v2-roadmap.md` for the staged boundaries and
+`docs/channel-proof-helper.md` for the operator contract.
+
+From this directory, run the provider-free suite and disposable integration:
+
+```sh
+python3 -m pytest tests -o addopts= --quiet
+python3 tools/verify_newapi.py --binary /home/osees/new-api/bin/new-api --artifacts /tmp/opencode
+```
+
+The verifier requires Linux `unshare` and `ip`, an unmodified pinned binary,
+and an existing artifact parent. It creates a private network namespace and
+fresh databases with scripted local providers. It checks the actual entrypoint's
+missing/invalid-proof rejection, TOTP-authorized boot, chat/coding/SSE, graceful
+stop and durable restart, in addition to quota failover and catalog/benchmark
+checks. Reports and generated test credentials remain in owner-only artifacts;
+inspect public report fields, not logs or seeds. This is not live-provider or
+VPS deployment evidence. Add `--opencode "$(command -v opencode)"` to the verifier
+for the installed-client boot and scripted read tool-loop gate; that flag uses
+separate HOME/XDG state and no real provider quota. Operator preview/apply,
+last-good catalogs and priority-only updates are also verified. See
+`docs/operator-commands.md` for the exact scope and remaining live gates.
+
+Real-provider checks are separate and explicit in
+`tools/verify_newapi_live.py`: catalog-only by default, with bounded chat/SSE,
+one read-only OpenCode loop, deterministic coding/tool cases (`--workload`) or
+injected-429 failover after `--execute`. Existing keys stay in memory in the
+host process, outside the disposable gateway namespace. The workload mode is
+capped at ten requests and 5120 output tokens, keeps tools intact, fails closed
+on unverified case capabilities and reports transport and deterministic
+correctness separately. It waits once for a short exhausted per-minute window
+(bounded at 65 seconds) before reporting a case unavailable. See
+`docs/live-provider-verification.md` for input format, budgets, actual results
+and the remaining production gates. A later bounded continuation validated
+Mistral chat/SSE and injected-429 failover to real responses in both
+Mistral/OpenRouter directions. A 2026-11-04 live one-target workload batch
+reached the workload path after fixing a child-wiring bug; at a 256-token cap
+it graded 2/2 attempted cases but hit the cap and skipped the rest. After
+raising the cap to 512 and adding the bounded wait, all five cases ran and
+graded 5/5 correct with actual usage and no skips (`passed:true`). This is one
+live free route and one batch, not canary or production evidence. Canary and
+VPS gates remain.
+
 The gateway changes currently deployed are:
 
 - runtime enforcement of the mapping-based dead-provider policy;
@@ -33,6 +86,32 @@ The gateway changes currently deployed are:
 The production implementation remains in the VPS repository
 `/home/ubuntu/LLM-API-Key-Proxy`. This repository contains portable review and
 validation artifacts for the router project.
+
+## Parallel and gated, not production-wired
+
+This component runs **parallel to the gateway and is gated**: it is not wired
+into the live request path, and it never changes `virtual_models.yaml` chains
+or gateway fallback behavior. Two controls keep it that way:
+
+- `ROUTER_CUTOVER_ENABLED` - env-var feature flag that would apply router
+  decisions to live routing. **Defaults OFF.** Any run without an explicit
+  truthy value (`1`, `true`, `yes`, `on`) stays observe-only.
+- Dry-run logging - every routed request emits one JSON line to stderr with
+  `mode`, `tier`, `deployment`, and `why`, so decisions are reviewable without
+  affecting routing:
+
+  ```text
+  {"deployment": "...", "mode": "dry_run", "tier": 1, "why": "chain_top", ...}
+  ```
+
+  Disable with `ROUTER_DRY_RUN_LOG=0` (logging is on by default because it is
+  read-only). The `GET /v1/router/route` response also reports
+  `cutover_enabled`.
+
+Cutover plan: keep the flag OFF in all environments, validate decisions via
+dry-run logs and `trace_replay.py` shadow replay against a fixed baseline,
+then enable `ROUTER_CUTOVER_ENABLED=1` in a later, separately reviewed change
+that wires the router into the gateway path.
 
 The latest VPS verification confirmed that the systemd service and socket are
 active, the unauthenticated endpoint responds with HTTP 401, and the gateway
@@ -113,7 +192,13 @@ explicit `ROUTER_DEPLOYMENTS` catalog takes precedence. Use
 `GET /v1/router/groups` to inspect the resulting groups and chain order.
 
 Quota class and remaining quota are soft scoring inputs. An exhausted quota is
-penalized, but quota metadata never removes every candidate by itself.
+penalized, but quota metadata never removes every candidate by itself. The
+sidecar distinguishes `free_unlimited`, `free_limited`, `free_credits` and
+`paid`; one-time credit routes use a separate notional credit tariff so their
+customer price stays zero while the grant depletes. The provider classifications
+in `llm_providers.db` are the read-only source; `newapi_operator.py classify`
+previews route mismatches without rewriting them. See
+`docs/free-tier-classes.md`.
 
 `stall_detector.py` tracks repeated bounded action identifiers and failed
 verification signals without retaining raw tool history. It supports one-way

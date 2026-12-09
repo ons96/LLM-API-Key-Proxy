@@ -2,9 +2,9 @@
 
 Canonical specification for the LLM-API-Key-Proxy gateway. Status tags: `[built]` = live in production, `[partial]` = implemented with gaps, `[planned]` = not yet implemented.
 
-Truth source: live code in `src/proxy_app/` + `src/rotator_library/` + `config/` on VPS 40.233.101.233. This SPEC consolidates all subsystems (former DESIGN.md + INTEGRATION_ROADMAP.md content folded in 2026-07-10).
+Truth source: live code in `src/proxy_app/` + `src/rotator_library/` + `config/` on VPS <VPS40_IP>. This SPEC consolidates all subsystems (former DESIGN.md + INTEGRATION_ROADMAP.md content folded in 2026-07-10).
 
-**Repo:** `ons96/LLM-API-Key-Proxy` (private). **VPS:** 40.233.101.233 (Tailscale 100.71.95.75:8000, SSH-only firewall). **Task-board:** `ons96/task-board` (issues = tracker).
+**Repo:** `ons96/LLM-API-Key-Proxy` (private). **VPS:** <VPS40_IP> (Tailscale 100.71.95.75:8000, SSH-only firewall). **Task-board:** `ons96/task-board` (issues = tracker).
 
 ---
 
@@ -284,7 +284,7 @@ Endpoints exposing gateway state for monitoring + router consumption.
 
 ## Deployment
 
-**VPS-40** (40.233.101.233): gateway-only, ~954MB RAM, Tailscale firewall (port 8000 restricted to 100.64.0.0/10). SSH key `~/.ssh/oracle.key`, user `ubuntu`.
+**VPS-40** (<VPS40_IP>): gateway-only, ~954MB RAM, Tailscale firewall (port 8000 restricted to 100.64.0.0/10). SSH key `~/.ssh/oracle.key`, user `ubuntu`.
 
 **systemd unit:** `llm-gateway.service` (NOT PM2 -- #258 explicitly resolved). Manage: `sudo systemctl [start|stop|restart|status] llm-gateway.service`.
 
@@ -373,6 +373,8 @@ The former DESIGN.md (331L) scoped the dynamic-fallback subsystem. The former IN
 - `BUGS.md` -- known bugs snapshot (Jan 15 2026, item #2 resolved via #340)
 - `HANDOFF_OPUS_2026-06-24.md` -- dynamic_chain/distributed_gate/cost_efficiency wiring
 - `AGENTS.md` -- STALE (2026-02-05), historical only
+- `docs/archive/` -- superseded handoffs, one-off completion reports and setup
+  guides; kept for provenance only (20 files moved 2026-11-23)
 
 **Consolidated 2026-07-10:** former `DESIGN.md` (331L, dynamic-fallback subsystem) and `INTEGRATION_ROADMAP.md` (362L, evolution log) folded into this SPEC; original files deleted via `git rm`.
 

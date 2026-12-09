@@ -1,0 +1,28 @@
+RULE DIGEST - Routing Policy Constraints
+
+1. FREE TIER ONLY: All providers must be free-tier (no paid API keys required).
+   Allowed: groq, gemini, cerebras, nvidia, openrouter (free models), freetheai, blaze-free, futureppo, tokenrouter, pooled, kilo, kilocode, antigravity, supacoder, cliproxyapi, aihubmix.
+
+2. CHAIN HEALTH ORDERING: Reorder fallback chains to put healthiest providers first.
+   - Success rate > 95% and low latency -> move to front
+   - Success rate < 85% or consecutive failures >= 3 -> move to back or remove
+   - Active rate limits (TPM/RPM) -> deprioritize until reset
+
+3. CHAIN LENGTH: Maximum 30 entries per virtual model fallback chain.
+
+4. NO NEW PROVIDERS/MODELS: Only reorder existing entries. Do not add providers or models not already in the current policy.
+
+5. PRIORITY CONTIGUITY: Priorities must be 1, 2, 3... N with no gaps.
+
+6. SETTINGS PRESERVATION: Keep existing timeout_ms, retry_on_rate_limit, auto_continue_on_truncate settings unless telemetry strongly suggests change.
+
+7. VIRTUAL MODEL SCOPES:
+   - coding-*: Prioritize coding-specialized models (GLM, Nemotron, Qwen, DeepSeek)
+   - chat-*: Prioritize general chat models (Gemini, Llama, Mistral)
+   - agent-*: Prioritize reasoning/tool-capable models (Nemotron, Llama-3.3)
+   - auto: Keep diverse fallback for semantic routing
+   - title-fast: Keep NVIDIA-optimized for TTFT
+
+8. FREE BASELINE: Non-free providers scoring below the worst free provider should be demoted to priority 99+.
+
+9. PROMPT CACHE AWARENESS: Providers with prompt caching (gemini, anthropic, openai) should wait on 429 rather than immediate fallback.

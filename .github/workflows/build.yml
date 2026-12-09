@@ -19,6 +19,9 @@ on:
       - '.github/workflows/build.yml'
       - 'cliff.toml'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -30,7 +33,7 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@v4
+      uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
       with:
         enable-cache: true
         cache-dependency-glob: "requirements.txt"
@@ -138,6 +141,9 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         BRANCH_NAME=${{ github.ref_name }}
+        # Branch names may contain slashes; archive filenames must not create
+        # nested directories when the release assets are zipped.
+        SAFE_BRANCH_NAME=$(printf '%s' "$BRANCH_NAME" | sed 's/[^A-Za-z0-9._-]/-/g')
         DATE_STAMP_NEW=$(date +'%Y%m%d')
         DATE_STAMP_OLD=$(date +'%Y.%m.%d')
         
@@ -154,7 +160,7 @@ jobs:
         # Define all naming components
         echo "release_title=Build ($BRANCH_NAME): $VERSION" >> $GITHUB_OUTPUT
         echo "release_tag=$BRANCH_NAME/build-$VERSION" >> $GITHUB_OUTPUT
-        echo "archive_version_part=$BRANCH_NAME-$VERSION" >> $GITHUB_OUTPUT
+        echo "archive_version_part=$SAFE_BRANCH_NAME-$VERSION" >> $GITHUB_OUTPUT
         echo "version=$VERSION" >> $GITHUB_OUTPUT
         echo "timestamp=$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_OUTPUT
 

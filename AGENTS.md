@@ -4,6 +4,15 @@
 **Commit:** 12e0ccb
 **Branch:** main
 
+## CURRENT DIRECTION (read first)
+
+New-API becomes the transport on `:8001`; the `workload-router/` sidecar is the
+router brain in front of it; LiteLLM on `:8000` is the rollback path. Do not add
+prompt classification or quota logic to this gateway, and do not build another
+router. Layers, repo roles and the ordered work list (alias collision,
+review findings #370-#389, `s0-cost-vector` merge, gradual cutover) are in
+[`docs/ARCHITECTURE-DECISION-2026-11-22.md`](docs/ARCHITECTURE-DECISION-2026-11-22.md).
+
 ## OVERVIEW
 
 FastAPI-based LLM API proxy with virtual models and automatic fallback. Routes requests through 33 free LLM providers (groq, gemini, cerebras, nvidia, mistral, openrouter, sambanova, together, cloudflare, bluesminds, kilo, freemodel, freemodel-anthropic, supacoder, wiwi, iflow, xinjianya, g4f_*, github-models, aihubmix, antigravity, brave_search, duckduckgo, exa, jina, tavily, cloudflare, zyf, etc.) with telemetry-driven fallback chains.
@@ -100,12 +109,20 @@ Gateway runs in free-only mode by default (`FREE_ONLY_MODE=true`). No paid API k
 
 ## CONVENTIONS
 
+### Python tooling
+- Prefer `uv` for Python environments, dependency installation, and command execution when available (for example, `uv run pytest` or `uv pip install`).
+- Fall back to `python -m pip` only when `uv` is unavailable or would add unnecessary setup; document the fallback in the session summary.
+
 ### Python
 - **Formatting:** Black, 88-char line limit
 - **Type hints:** Required for function signatures
 - **Async:** Heavy use of async/await + httpx
 - **Imports:** `from pathlib import Path` (not `os.path`)
 - **Logging:** `logging.getLogger(__name__)`
+
+### System packages
+- Prefer `nala` over `apt-get` for Debian/Ubuntu package operations when `nala` is available.
+- Use `apt-get` only when `nala` is unavailable or cannot perform the required operation, and document that fallback.
 
 ### FastAPI
 - **Dependencies:** Use `Depends()` for injection (get_rotating_client, verify_api_key)
@@ -149,11 +166,11 @@ python3 src/rotator_library/distributed_gate.py  # -> 'distributed_gate self-tes
 
 ```bash
 # Test gateway running
-curl http://40.233.101.233:8000/v1/models \
+curl http://<VPS40_IP>:8000/v1/models \
   -H "Authorization: Bearer $VPS_GATEWAY_API_KEY"
 
 # Test virtual model
-curl -X POST http://40.233.101.233:8000/v1/chat/completions \
+curl -X POST http://<VPS40_IP>:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $VPS_GATEWAY_API_KEY" \
   -d '{"model": "coding-elite", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 10}'
@@ -166,7 +183,7 @@ curl -X POST http://40.233.101.233:8000/v1/chat/completions \
 
 ```bash
 # On VPS-40
-ssh -i ~/.ssh/oracle.key ubuntu@40.233.101.233
+ssh -i ~/.ssh/oracle.key ubuntu@<VPS40_IP>
 cd ~/LLM-API-Key-Proxy
 git pull
 

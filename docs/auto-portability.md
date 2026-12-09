@@ -1,6 +1,8 @@
 # 'auto' Virtual Model Portability Guide
 
-Status: **PARTIAL** — `auto` model shipped in PR #272 (branch `feat/auto-semantic-routing`), awaiting merge to `main` and gateway redeploy. This doc covers the config template that makes `auto` portable across opencode instances.
+Status: **SHIPPED, keyword-tier only.** `auto` is on `main`; the optional FastEmbed encoder is
+**not** installed on the gateway (`requirements-optional.txt`), so `auto` resolves through the
+keyword detector. Why, and what the alternatives cost — see "Encoder placement" below.
 
 Refs: task-board #203, #197 (PR #272), #194 (parent epic).
 
@@ -83,7 +85,7 @@ Once PR #272 merges to `main` and the gateway is redeployed on VPS-40:
 
 2. **VPS-155 smoke** (PC unavailable scenario):
    ```bash
-   ssh ubuntu@155.248.217.255
+   ssh ubuntu@<VPS155_IP>
    curl -s http://100.71.95.75:8000/v1/models | jq '.data[].id' | grep auto
    curl -s http://100.71.95.75:8000/v1/chat/completions \
      -H "Authorization: Bearer $VPS_GATEWAY_API_KEY" \
@@ -108,23 +110,37 @@ Once PR #272 merges to `main` and the gateway is redeployed on VPS-40:
 
 4. **Check gateway logs** for the auto-route decision:
    ```bash
-   ssh ubuntu@40.233.101.233 'journalctl -u llm-gateway -n 50 | grep -i "auto-route\|semantic_router"'
+   ssh ubuntu@<VPS40_IP> 'journalctl -u llm-gateway -n 50 | grep -i "auto-route\|semantic_router"'
    ```
    Expect: `auto-route source=semantic intent=CODING_COMPLEX chain=coding-elite` style log lines.
 
 ## Sync flow
 
-`~/CodingProjects/scripts/sync-opencode-config.sh --host ubuntu@155.248.217.255` merges the local `command.work` + `command.task` templates into VPS-155's `opencode.json`, preserving VPS-155 providers/models/permissions/MCPs/plugins. The gateway provider entry + `auto` model key should be added to the local template once, then synced.
+`~/CodingProjects/scripts/sync-opencode-config.sh --host ubuntu@<VPS155_IP>` merges the local `command.work` + `command.task` templates into VPS-155's `opencode.json`, preserving VPS-155 providers/models/permissions/MCPs/plugins. The gateway provider entry + `auto` model key should be added to the local template once, then synced.
 
 To add `auto` to the sync template:
 1. Edit local `~/.config/opencode/opencode.json` → `provider.vps-gateway.models` → add `"auto": {}`.
-2. Run `~/CodingProjects/scripts/sync-opencode-config.sh --host ubuntu@155.248.217.255 --dry-run` to preview.
+2. Run `~/CodingProjects/scripts/sync-opencode-config.sh --host ubuntu@<VPS155_IP> --dry-run` to preview.
 3. Run without `--dry-run` to push.
-4. Restart opencode on VPS-155: `ssh ubuntu@155.248.217.255 'systemctl --user restart opencode'` (or however opencode runs there).
+4. Restart opencode on VPS-155: `ssh ubuntu@<VPS155_IP> 'systemctl --user restart opencode'` (or however opencode runs there).
 
 ## Limitations (current)
 
-- **`auto` not yet on `main`**: PR #272 open, awaiting review/merge. Once merged, redeploy gateway on VPS-40: `ssh ubuntu@40.233.101.233 'cd ~/LLM-API-Key-Proxy && git pull origin main && sudo systemctl restart llm-gateway'`.
-- **`semantic-router[local]` not yet in gateway `requirements.txt`**: PR #272 adds it. Without it, gateway falls back to keyword `intent_detector.py` — still works, just less accurate on ambiguous prompts.
+- **`auto` not yet on `main`**: PR #272 open, awaiting review/merge. Once merged, redeploy gateway on VPS-40: `ssh ubuntu@<VPS40_IP> 'cd ~/LLM-API-Key-Proxy && git pull origin main && sudo systemctl restart llm-gateway'`.
+- **Encoder is opt-in, and stays off the gateway.** `semantic-router[fastembed]` lives in
+  `requirements-optional.txt`; the code lazily imports it and falls back to `intent_detector.py`.
+  Measured on 2026-10-21: `uv pip install fastembed` = **179 MB on disk**, and loading
+  `BAAI/bge-small-en-v1.5` + embedding two strings peaks at **288 MB RSS** (23 s, first run
+  includes the model download; the encoder process alone, doing nothing else). The gateway VPS has
+  **954 MB total / ~220–290 MB available** (sampled; 624 MB of swap already in use), so the encoder
+  would consume essentially all headroom and push the gateway into swap on a box with a documented
+  OOM history. It is not a "maybe later" — it does not fit.
+- **If semantic routing is ever wanted here, use an API, not ONNX.** The gateway already serves
+  `/v1/embeddings` (`src/proxy_app/main.py`), and `opencode-phase-router`'s Tier-2 already calls it
+  for ambiguous prompts. That path costs ~0 RAM at the gateway and one network round trip; it is
+  the option to extend, not a local encoder.
+- **Phase header beats both for opencode clients.** When a client sends
+  `X-Phase-Router-Phase`, `resolve_auto()` trusts that classification and skips local inference
+  entirely (`PHASE_CHAIN_MAP`), which is the cheapest accurate route available on this hardware.
 - **No per-machine telemetry yet**: gateway logs the auto-route decision, but opencode clients don't currently log which chain was picked. Future enhancement: have the gateway echo `X-Auto-Route-Chain` header.
 - **No opencode skill for `auto`**: users still need to manually select `auto` in the opencode model picker. Future: add a skill that defaults to `auto` for all prompts.

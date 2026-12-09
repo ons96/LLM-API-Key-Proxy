@@ -224,14 +224,14 @@ def test_escalation_pool_contains_stronger_models():
         "groq/llama-3.1-8b-instant": 0.10,  # below T2 floor -> dropped from chain
         "cerebras/gpt-oss-120b": 0.30,  # below T2 floor -> dropped
         "openai/gpt-4o-mini": 0.45,  # meets T2 floor -> chain
-        "anthropic/claude-haiku-4-5": 0.80,  # meets T2 floor -> chain
+        "anthropic/claude-haiku-4-5": 0.80,  # meets T2 and T3 floors
     }
     sel = ChainSelector(model_scores=scores, capabilities={}, predictor=None)
     res = sel.select(_features(), Tier.T2, CANDIDATES)
     assert [c.model for c in res.chain] == ["gpt-4o-mini", "claude-haiku-4-5"]
-    # T3 floor is 0.55: only claude-haiku qualifies as escalation-capable
-    # but it's already in the chain; weak models are dropped entirely.
-    assert all(c.model in ("gpt-4o-mini", "claude-haiku-4-5") for c in res.escalation)
+    # T3 is the next tier: the stronger candidate must be available for
+    # capability failures or other escalation-triggering errors.
+    assert [c.model for c in res.escalation] == ["claude-haiku-4-5"]
 
 
 def test_on_error_capability_escalates():
@@ -319,6 +319,64 @@ def test_load_capabilities_missing_files():
     assert load_capabilities(None, None) == {}
 
 
+def test_capability_overrides_win_over_provider_database(tmp_path):
+    providers = tmp_path / "providers.yaml"
+    providers.write_text(
+        "providers:\n"
+        "  - id: demo\n"
+        "    capabilities: [vision]\n"
+        "    free_models:\n"
+        "      - id: model\n"
+        "        capabilities: [vision]\n",
+        encoding="utf-8",
+    )
+    overrides = tmp_path / "overrides.yaml"
+    overrides.write_text(
+        "demo/model: [tools]\n",
+        encoding="utf-8",
+    )
+
+    caps = load_capabilities(str(providers), str(overrides))
+    assert caps["demo/model"] == Capabilities.TEXT | Capabilities.TOOL_CALLING
+    assert not caps["demo/model"] & Capabilities.VISION
+
+
+def test_duplicate_candidates_are_stably_deduplicated():
+    sel = ChainSelector(model_scores={"p/a": 0.45, "p/b": 0.80}, capabilities={})
+    candidates = [
+        {"provider": "p", "model": "a", "priority": 1},
+        {"provider": "p", "model": "a", "priority": 2},
+        {"provider": "p", "model": "b", "priority": 3},
+        {"provider": "p", "model": "b", "priority": 4},
+    ]
+
+    result = sel.select(_features(), Tier.T2, candidates)
+
+    assert [(c.provider, c.model) for c in result.chain] == [("p", "a"), ("p", "b")]
+    assert [c.priority for c in result.chain] == [1, 3]
+    assert [c.model for c in result.escalation] == ["b"]
+
+
+def test_duplicate_pins_produce_one_pinned_candidate():
+    sel = ChainSelector(
+        model_scores={},
+        capabilities={},
+        pins=[{"provider": "p", "model": "a"}, {"provider": "p", "model": "a"}],
+    )
+    result = sel.select(
+        _features(),
+        Tier.T1,
+        [
+            {"provider": "p", "model": "a", "priority": 2},
+            {"provider": "p", "model": "a", "priority": 3},
+        ],
+    )
+
+    assert [(c.provider, c.model) for c in result.chain] == [("p", "a")]
+    assert result.chain[0].reason == "PINNED"
+    assert result.chain[0].priority == 1
+
+
 def test_media_only_model_excluded():
     caps = {}
     sel = ChainSelector(model_scores={}, capabilities=caps, predictor=None)
@@ -340,3 +398,57 @@ def test_perf_50_candidates():
     elapsed = (time.monotonic() - start) * 1000
     assert len(res.chain) == 50
     assert elapsed < 100.0
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_real_catalog_has_a_live_vision_candidate():
+    """A vision request must reach a model that accepts images (#486 AC1).
+
+    gemini free ids are dead/quota'd and cerebras has no vision model, so the
+    catalog has to carry at least one live vision path or case 3 of the smoke
+    matrix can only ever fail with no candidates.
+    """
+    import yaml
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import chain_policy
+
+    db_path = REPO_ROOT / "config" / "providers_database.yaml"
+    caps = load_capabilities(str(db_path), str(REPO_ROOT / "config" / "model_capabilities.yaml"))
+    policy = chain_policy.load_policy()
+    database = yaml.safe_load(db_path.read_text())
+
+    vision = []
+    for provider in database["providers"]:
+        if not provider.get("enabled", True):
+            continue
+        pid = provider["id"]
+        for model in provider.get("free_models") or []:
+            mid = model["id"]
+            key = f"{pid}/{mid}"
+            if not (caps.get(key, Capabilities.TEXT) & Capabilities.VISION):
+                continue
+            if chain_policy.blocked_reason(pid, mid, policy):
+                continue
+            vision.append((pid, mid))
+
+    assert ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b") in vision
+    assert ("mistral", "pixtral-12b-2409") in vision
+
+    sel = ChainSelector(
+        model_scores={f"{p}/{m}": 0.5 for p, m in vision},
+        capabilities=caps,
+        predictor=None,
+    )
+    candidates = [
+        {"provider": p, "model": m, "priority": i + 1} for i, (p, m) in enumerate(vision)
+    ]
+    res = sel.select(
+        _features(capabilities=Capabilities.TEXT | Capabilities.VISION),
+        Tier.T2,
+        candidates,
+    )
+    assert res.chain
+    assert all(c.capabilities & Capabilities.VISION for c in res.chain)

@@ -1,0 +1,48 @@
+# Loop policy for the meta-loop (#1424).
+#
+# What is enforced, and where:
+#
+#   canary.*              scripts/reorder_chains.py records a window after every
+#                         rewrite (--canary-state) and reverts it on the next tick
+#                         (--check-canary). Read through load_canary_policy().
+#   cost_ceiling.max_usd_per_mtok  scripts/meta_loop.py ceiling rejects a candidate
+#                         whose priciest target projects above it, before verify.
+#   rollback.*            scripts/rollback_config.py restores the newest .bak.
+#
+# NOT enforced yet: cost_ceiling.max_c_opp is a U-formula scoring input
+# (scripts/rank_models.py), not a filter. Nothing prunes a chain on C_opp alone.
+# Pruning uses the free-model baseline in reorder_chains.apply_free_baseline.
+
+# Cost ceiling: maximum projected unit price for a candidate config.
+# USD per blended million tokens, priced with config/model_prices.yaml.
+# An unpriced target is reported and counted, never treated as free.
+cost_ceiling:
+  enabled: true
+  max_usd_per_mtok: 0.50
+  # Legacy U-formula input; see the header note above.
+  max_c_opp: 10.0  # Allow free tiers, reject paid (C_opp=100) and scarce one-time (C_opp=5)
+  # Per-virtual-model overrides (optional)
+  per_model:
+    coding-elite: 100.0   # Elite tier can use paid as last resort
+    chat-elite: 100.0
+    # coding-fast: 2.0    # Fast tier: only free_unlimited/free_daily
+    # chat-fast: 2.0
+
+# Canary: new config active for bounded window with auto-revert on regression.
+canary:
+  enabled: true
+  window_minutes: 30     # Must match reorder-chains.timer interval (30 min)
+  metrics:
+    - fallback_rate      # Fraction of requests that fall back to next provider
+    - error_rate         # Fraction of requests returning 5xx/429
+  thresholds:
+    fallback_rate_increase: 0.10   # Revert if fallback rate increases >10pp
+    error_rate_increase: 0.05      # Revert if error rate increases >5pp
+  # Minimum samples required in canary window to trigger revert
+  min_samples: 50
+
+# Rollback: one-command restore from timestamped .bak files.
+# (Implemented in scripts/rollback_config.py)
+rollback:
+  max_backups: 10        # Max .bak files to retain per config (oldest pruned)
+  prune_on_write: true   # Prune old backups when creating new one
