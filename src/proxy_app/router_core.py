@@ -3353,6 +3353,10 @@ class RouterCore:
         # Set GATEWAY_FORCE_TRY_COOLDOWN=true to ignore cooldown (try all)
         force_try_cooldown = os.getenv("GATEWAY_FORCE_TRY_COOLDOWN", "false").lower() == "true"
         available_candidates = []
+        # #1448: keep the reason for every dropped candidate. When the chain ends
+        # empty the caller otherwise gets a bare string and has to re-run the
+        # gate probes by hand to learn why nothing was usable.
+        rejected: List[Dict[str, str]] = []
         for candidate in candidates:
             metrics = self._get_metrics(candidate.provider, candidate.model)
             if not metrics.is_healthy():
@@ -3364,6 +3368,13 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} in cooldown"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "in cooldown",
+                        }
+                    )
                     continue
 
             # Check FREE_ONLY_MODE
@@ -3372,6 +3383,13 @@ class RouterCore:
                     candidate.provider, {}
                 )
                 if not provider_config.get("enabled", False):
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "provider disabled",
+                        }
+                    )
                     continue
 
                 # Check if provider has any free tier models
@@ -3381,13 +3399,36 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} not in free tier list"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "not in free-tier model list",
+                        }
+                    )
                     continue
 
             available_candidates.append(candidate)
 
         if not available_candidates:
+            # #1448: at WARNING, because this request is failing and the reason
+            # list is the only explanation that survives the request.
+            if rejected:
+                logger.warning(
+                    f"[{request_id}] No usable candidates for {model_id}: "
+                    + ", ".join(
+                        f"{r['provider']}/{r['model']} ({r['reason']})"
+                        for r in rejected[:10]
+                    )
+                    + (f" ... {len(rejected) - 10} more" if len(rejected) > 10 else "")
+                )
             raise HTTPException(
-                status_code=503, detail="No healthy providers available for the request"
+                status_code=503,
+                detail={
+                    "message": "No healthy providers available for the request",
+                    "model": model_id,
+                    "rejected": rejected[:20],
+                },
             )
 
         # Sort by success rate and latency
