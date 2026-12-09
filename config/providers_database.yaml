@@ -364,6 +364,14 @@ providers:
     - chat
     - code
     free: true
+  - id: nvidia/nemotron-3.5-super-vl-120b-a12b
+    context: 131072
+    tps: 60
+    capabilities:
+    - chat
+    - code
+    - vision
+    free: true
   last_verified: '2026-03-17'
   free_quota:
     free_type: daily_renewable
@@ -406,6 +414,14 @@ providers:
     capabilities:
     - chat
     - code
+    free: true
+  - id: pixtral-12b-2409
+    context: 131072
+    tps: 60
+    capabilities:
+    - chat
+    - code
+    - vision
     free: true
   last_verified: '2026-03-17'
   free_quota:
@@ -1239,15 +1255,13 @@ providers:
   - chat
   rate_limits:
     rpm: 0
-  notes: >-
-    Direct anonymous access to the legacy text.pollinations.ai host, bypassing
-    the g4f.space hop. Measured 2026-10-20 from laptop and VPS-155: 150 requests
-    in 4.3s all HTTP 200, no 429, no x-ratelimit headers. Only openai-fast
-    answers without a key; every other model id returns 402 FREE_LIMIT.
-    Deliberately NOT in any virtual-model chain: GPT-OSS 20B (AA ~12-15) is far
-    below the coding bar, and reorder_chains.py only permutes existing chains so
-    omission is durable. rpm 0 == no gateway-side cap (rate_limiter.py:406
-    treats 0 as falsy).
+  notes: 'Direct anonymous access to the legacy text.pollinations.ai host, bypassing
+    the g4f.space hop. Measured 2026-10-20 from laptop and VPS-155: 150 requests in
+    4.3s all HTTP 200, no 429, no x-ratelimit headers. Only openai-fast answers without
+    a key; every other model id returns 402 FREE_LIMIT. Deliberately NOT in any virtual-model
+    chain: GPT-OSS 20B (AA ~12-15) is far below the coding bar, and reorder_chains.py
+    only permutes existing chains so omission is durable. rpm 0 == no gateway-side
+    cap (rate_limiter.py:406 treats 0 as falsy).'
   free_models:
   - id: openai-fast
     context: 131072
@@ -1564,7 +1578,8 @@ providers:
   base_url: https://api.iflow.cn/v1
   enabled: true
   free_tier: true
-  notes: Free DeepSeek/Qwen/Kimi models via Chinese aggregator. Requires OAuth (WeChat or Chinese phone).
+  notes: Free DeepSeek/Qwen/Kimi models via Chinese aggregator. Requires OAuth (WeChat
+    or Chinese phone).
   capabilities:
   - chat
   - code
@@ -2623,7 +2638,8 @@ providers:
     rpm: 10
     daily: 5000000
     daily_reset_utc: 00:00
-  notes: 'Free starter plan: 41 models. Paid plans: Pro $10/mo, Max $20/mo. $20 signup credit.'
+  notes: 'Free starter plan: 41 models. Paid plans: Pro $10/mo, Max $20/mo. $20 signup
+    credit.'
   free_models: []
   last_verified: '2026-04-10'
   free_quota:
@@ -3014,7 +3030,8 @@ providers:
   capabilities:
   - chat
   - reasoning
-  notes: 429 limit_error during initial validation (transient); provider confirmed alive
+  notes: 429 limit_error during initial validation (transient); provider confirmed
+    alive
   free_models:
   - id: zxz/claude-opus-4-6
     capabilities:
@@ -3061,7 +3078,8 @@ providers:
   capabilities:
   - chat
   - reasoning
-  notes: "Gemini models; chat confirmed 200 on gemini-2.5-pro. pseudo-streaming variants (\u5047\u6D41\u5F0F-*) skipped."
+  notes: "Gemini models; chat confirmed 200 on gemini-2.5-pro. pseudo-streaming variants\
+    \ (\u5047\u6D41\u5F0F-*) skipped."
   free_models:
   - id: gemini-2.5-pro
     capabilities:
@@ -3099,7 +3117,8 @@ providers:
   - chat
   - image
   - video
-  notes: Chat confirmed 200 on agnes-1.5-flash. agnes-image-* and agnes-video-* are non-chat multimodal endpoints (not OpenAI chat compatible).
+  notes: Chat confirmed 200 on agnes-1.5-flash. agnes-image-* and agnes-video-* are
+    non-chat multimodal endpoints (not OpenAI chat compatible).
   free_models:
   - id: agnes-1.5-flash
     capabilities:
@@ -3129,7 +3148,8 @@ providers:
   enabled: false
   free_tier: true
   capabilities: []
-  notes: "ARCHIVED 2026-07-13 \u2014 401 Invalid token on all auth variants. new_api framework."
+  notes: "ARCHIVED 2026-07-13 \u2014 401 Invalid token on all auth variants. new_api\
+    \ framework."
 - id: euromodels
   name: EuroModels (euromodels.xyz)
   signup_url: ''
@@ -3285,7 +3305,8 @@ providers:
   - id: ling-2.6-flash-free
     context: 131072
     free: true
-  notes: Discovered 2026-08-17, 17 free models (11 useful added), 50 rpd + 200K tok/day cap
+  notes: Discovered 2026-08-17, 17 free models (11 useful added), 50 rpd + 200K tok/day
+    cap
 - id: requesty
   name: Requesty
   enabled: false
@@ -3352,7 +3373,8 @@ providers:
     - reasoning
     - vision
     free: true
-  notes: Community shared key from dlabkeys Discord 2026-10-11; Kimi K3 + GLM 5.3 free tier
+  notes: Community shared key from dlabkeys Discord 2026-10-11; Kimi K3 + GLM 5.3
+    free tier
 - id: crowllm
   name: CrowLLM
   env_var: CROWLLM_API_KEY
@@ -3428,69 +3450,331 @@ providers:
   enabled: true
   free_tier: true
   capabilities:
+  - chat
+  - code
+  - tools
+  free_models:
+  - id: poolside/laguna-s-2.1:free
+    context: 262144
+    capabilities:
     - chat
     - code
     - tools
-  free_models:
-    - id: poolside/laguna-s-2.1:free
-      context: 262144
-      capabilities:
-        - chat
-        - code
-        - tools
-      free: true
-    - id: poolside/laguna-xs-2.1:free
-      context: 262144
-      capabilities:
-        - chat
-        - code
-        - tools
-      free: true
-    - id: upstage/solar-mini4:free
-      context: 524288
-      capabilities:
-        - chat
-        - code
-        - tools
-        - reasoning
-      free: true
-    - id: stepfun/step-5-preview:free
-      context: 1048576
-      capabilities:
-        - chat
-        - code
-        - tools
-        - reasoning
-      free: true
-    - id: meituan/longcat-2.0:free
-      context: 1048756
-      capabilities:
-        - chat
-        - code
-        - tools
-      free: true
-    - id: stepfun/step-3.7-flash:free
-      context: 262144
-      capabilities:
-        - chat
-        - code
-        - tools
-        - reasoning
-      free: true
-    - id: meituan/longcat-2.5-preview:free
-      context: 1048576
-      capabilities:
-        - chat
-        - code
-        - tools
-      free: true
-    - id: stealth/missingno
-      context: 262144
-      capabilities:
-        - chat
-        - code
-        - tools
-        - reasoning
-      free: true
+    free: true
+  - id: poolside/laguna-xs-2.1:free
+    context: 262144
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+  - id: upstage/solar-mini4:free
+    context: 524288
+    capabilities:
+    - chat
+    - code
+    - tools
+    - reasoning
+    free: true
+  - id: stepfun/step-5-preview:free
+    context: 1048576
+    capabilities:
+    - chat
+    - code
+    - tools
+    - reasoning
+    free: true
+  - id: meituan/longcat-2.0:free
+    context: 1048756
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+  - id: stepfun/step-3.7-flash:free
+    context: 262144
+    capabilities:
+    - chat
+    - code
+    - tools
+    - reasoning
+    free: true
+  - id: meituan/longcat-2.5-preview:free
+    context: 1048576
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+  - id: stealth/missingno
+    context: 262144
+    capabilities:
+    - chat
+    - code
+    - tools
+    - reasoning
+    free: true
   last_verified: +TS+
   notes: Synced catalog 2026-10-16 (8 free models, pricing=0 via /v1/models)
+- id: hcnsec
+  name: HCNSEC
+  env_var: HCNSEC_API_KEY
+  base_url: https://api.hcnsec.cn/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - code
+  - tools
+  - reasoning
+  rate_limits:
+    rpm: 10
+    daily_reset_utc: 00:00
+  notes: Paid provider with free daily check-in credits; user holds a large free credit
+    balance. Some models are free, many are paid. Daily check-in grants free credits.
+  free_unlimited: false
+  free_daily: true
+  checkin_required: true
+  checkin_unlimited: false
+  free_one_time: false
+  last_verified: '2026-11-03'
+  free_models:
+  - id: DeepSeek-V4-Flash
+  - id: DeepSeek-V4.1-Flash
+  - id: MiniMax-M3.1-Flash
+  - id: glm-5.3-flash
+- id: coffeevps
+  name: CoffeeVPS
+  env_var: COFFEEVPS_API_KEY
+  base_url: https://ai.coffeevps.com/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - tools
+  - reasoning
+  notes: Rotated key 2026-11-17; all 6 live models $0 (4 chat + 2 image); gemma-4-26b-a4b
+    gone from catalog.
+  free_unlimited: false
+  free_daily: false
+  checkin_required: false
+  checkin_unlimited: false
+  free_one_time: false
+  last_verified: '2026-11-17'
+  free_models:
+  - id: deepseek-v4.1-flash
+  - id: glm-5.2
+  - id: glm-5.3-flash
+  - id: haiku-5.5
+- id: fasfas
+  name: FasFas
+  env_var: FASFAS_API_KEY
+  base_url: https://ai.coffeevps.com/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - tools
+  - reasoning
+  - vision
+  notes: FasFas key added 2026-11-19; 5 chat + 2 image models, all $0.
+  free_unlimited: false
+  free_daily: false
+  checkin_required: false
+  checkin_unlimited: false
+  free_one_time: false
+  last_verified: '2026-11-19'
+  free_models:
+  - id: deepseek-v4.1-flash
+  - id: kimi-k3.1-pro
+  - id: glm-5.3-flash
+  - id: glm-5.2
+  - id: haiku-5.5
+  - id: mai-image-2.7-flash
+  - id: mai-image-2.7
+- id: respan
+  name: Respan
+  env_var: RESPAN_API_KEY
+  base_url: https://gateway.respan.ai/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - code
+  - tools
+  - reasoning
+  - vision
+  notes: Free routes use the :free suffix (muse-ember:free, gemini-4-carbon:free).
+    Non-suffixed ids need credits. Free calls have hourly and daily caps.
+  free_unlimited: false
+  free_daily: false
+  checkin_required: false
+  checkin_unlimited: false
+  free_one_time: false
+  last_verified: '2026-11-12'
+  free_models:
+  - id: muse-ember:free
+  - id: gemini-4-carbon:free
+- id: jasper
+  name: Jasper
+  env_var: VERIFIED_JASPER_API_KEY
+  base_url: https://api.yjs.im/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - tools
+  - reasoning
+  free_models:
+  - deepseek-v4-flash
+  - deepseek-v4-flash-0731
+  - deepseek-v4.1-flash
+  - deepseek-v4.1-flash-1017
+  last_verified: 20261112T194022Z
+  notes: '2026-11-12: user-listed four DeepSeek Flash IDs have zero input/output/cache-read
+    prices (current period; Rice group). All four authenticated catalog and tool calls
+    verified; 1M context advertised, not load-tested. Snapshot IDs return generic
+    upstream model names; version pinning not independently verified. Other models
+    retained, not verified free.'
+- id: freegg
+  name: Freegg
+  env_var: FREEGG_API_KEY
+  base_url: http://127.0.0.1:8769/v1
+  enabled: true
+  free_tier: true
+  no_api_key_required: false
+  signup_url: https://freegg.app
+  free_models:
+  - id: gpt-6.1-sol
+    context: 8192
+- id: numes
+  name: Numes AI
+  env_var: NUMES_API_KEY
+  base_url: https://api.numes.ai/api/v1
+  enabled: true
+  free_tier: true
+  no_api_key_required: false
+  signup_url: https://api.numes.ai
+  capabilities:
+  - chat
+  - code
+  - tools
+  - reasoning
+  free_models:
+  - id: dealignai/deepseek-v4.1-flash-uncensored-fp8:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: dealignai/glm-5.3-flash-uncensored-fp8:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: dealignai/glm-5.3-uncensored-fp8:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: deepseek/deepseek-v4.1-flash:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: moonshotai/kimi-k3.1-pro:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: nvidia/nemotron-3-ultra-550b-a55b:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: uniboshi/kimi-k3-abliterated-v1:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: z-ai/glm-5.3-flash:free
+    context: 1048576
+    capabilities:
+    - chat
+    - tools
+  - id: z-ai/glm-5.3:free
+    context: 262144
+    capabilities:
+    - chat
+    - tools
+  last_verified: 20261121T013627Z
+  notes: '2026-11-21: all 9 catalog :free ids live-probed 200 with cost 0 (browser
+    UA). Tool calls verified on z-ai/glm-5.3-flash:free. nemotron rejects reasoning_effort=max
+    (400), use high.'
+- id: moonmath
+  name: MoonMath ZRO
+  signup_url: https://zro.moonmath.ai
+  env_var: MOONMATH_API_KEY
+  base_url: https://zro.moonmath.ai/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - code
+  - tools
+  - reasoning
+  rate_limits: {}
+  free_models:
+  - id: deepseek-v4.1-flash
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+    notes: live 200 on 2026-11-27
+  - id: zro/deepseek-v4.1-flash
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+    notes: live 200 on 2026-11-27
+  last_verified: '2026-11-27T05:15:00Z'
+  free_quota:
+    note: free key, 4 catalog ids, chat+tool-call verified
+- id: coarena
+  name: Coarena
+  signup_url: https://coarena.ai
+  env_var: COARENA_API_KEY
+  base_url: https://coarena.ai/api/v1
+  enabled: true
+  free_tier: true
+  capabilities:
+  - chat
+  - code
+  - tools
+  - reasoning
+  rate_limits: {}
+  free_models:
+  - id: deepseek-v4-1-flash-1017
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+    notes: live 200 + tool_calls 2026-11-27
+  - id: gemini-3-8-flash
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+    notes: live 200 + tool_calls 2026-11-27
+  - id: gpt-6-luna
+    capabilities:
+    - chat
+    - code
+    - tools
+    free: true
+    notes: live 200 + tool_calls 2026-11-27
+  last_verified: '2026-11-27T05:25:00Z'
+  free_quota:
+    note: 3 free models per provider catalog

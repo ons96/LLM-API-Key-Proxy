@@ -14,3 +14,9 @@ coding-elite:
 coding-smart:
 - provider: cliproxyapi
   model: gemini-3.1-pro-preview
+
+chat-fast:
+- provider: coarena
+  model: gpt-6-luna
+- provider: coarena
+  model: deepseek-v4-1-flash-1017

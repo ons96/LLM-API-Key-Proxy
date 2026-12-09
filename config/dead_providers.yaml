@@ -65,6 +65,11 @@ blocked_providers:
   reason: BadGateway 502 - provider unreachable from VPS-40 (not the laptop :8400
     daemon)
   last_confirmed_dead: '2026-09-10'
+- provider: crax
+  reason: Empty or invalid response from LLM endpoint (observed 2026-11-17);
+    excluded from dispatch until a probe succeeds
+  last_confirmed_dead: '2026-11-17'
+
 blocked_provider_prefixes:
 - prefix: g4f_
   reason: g4f provider variants are unreliable fallbacks

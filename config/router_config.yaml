@@ -8,14 +8,8 @@ providers:
     base_url: https://inference-api.nousresearch.com/v1
     free_tier: true
     free_tier_models:
-    - poolside/laguna-s-2.1:free
-    - poolside/laguna-xs-2.1:free
-    - upstage/solar-mini4:free
-    - stepfun/step-5-preview:free
-    - meituan/longcat-2.0:free
-    - stepfun/step-3.7-flash:free
-    - meituan/longcat-2.5-preview:free
-    - stealth/missingno
+    - tencent/hy4-flash:free
+    - meituan/longcat-2.5:free
   privaite:
     enabled: true
     env_var: PRIVAITE_API_KEY
@@ -134,6 +128,7 @@ providers:
     - nvidia/llama-3.1-405b-instruct
     - nvidia/gemma-2-27b-it
     - moonshotai/kimi-k3.1-pro
+    - nvidia/nemotron-3.5-super-vl-120b-a12b
   mistral:
     enabled: true
     env_var: MISTRAL_API_KEY
@@ -143,6 +138,7 @@ providers:
     - mistral-large-latest
     - codestral-latest
     - mistral-nemo
+    - pixtral-12b-2409
   openrouter:
     enabled: true
     env_var: OPENROUTER_API_KEY
@@ -825,16 +821,122 @@ providers:
     base_url: https://api.yjs.im/v1
     free_tier: true
     free_tier_models:
-    - nemotron-3-super-120b-a12b
     - deepseek-v4.1-flash
+    - deepseek-v4-flash
+    - deepseek-v4-flash-0731
+    - deepseek-v4.1-flash-1017
   crax:
     env_var: CRAX_API_KEY
     base_url: https://gpt.crax.lol/v1
     enabled: true
-    # Unverified as of 2026-10-20: no free model list captured. Empty list keeps
-    # free-only mode fail-closed instead of implicitly trusting the provider.
     free_tier: true
-    free_tier_models: []
+    free_tier_models:
+    - qwen3.8-max
+    - qwen3.7-max
+    - qwen3.7-plus
+    - qwen3.5-omni-plus
+    - qwen3.8-omni-flash
+    - gpt-6-luna
+    - gpt-5.4-mini
+    - claude-haiku-5-5
+    - mistral-small-2603
+    - gpt-oss-120b
+    - gemma4-31b
+    - gpt-6.1-sol
+    - gpt-6-astra
+    - gpt-6-sol
+    - ask-gpt-6-luna
+    - gpt-5.6
+    - gpt-5.4
+    - gpt-5.6-mini
+    - claude-opus-5
+    - claude-sonnet-5
+    - claude-sonnet-5.5
+    - gemini-2.5-flash
+    - gemini-3.8-flash
+    - grok-4.6
+    - grok-4.7
+  coffeevps:
+    env_var: COFFEEVPS_API_KEY
+    base_url: https://ai.coffeevps.com/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - qwen-3.5-122b-a10b
+    - qwen-3.5-2b
+  fasfas:
+    env_var: FASFAS_API_KEY
+    base_url: https://ai.coffeevps.com/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - qwen-3.5-122b-a10b
+    - qwen-3.5-2b
+  respan:
+    env_var: RESPAN_API_KEY
+    base_url: https://gateway.respan.ai/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - muse-ember:free
+    - gemini-4-carbon:free
+  freegg:
+    enabled: true
+    env_var: FREEGG_API_KEY
+    base_url: http://127.0.0.1:8769/v1
+    free_tier: true
+    free_tier_models:
+    - gpt-6.1-sol
+  numes:
+    env_var: NUMES_API_KEY
+    base_url: https://api.numes.ai/api/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - dealignai/deepseek-v4.1-flash-uncensored-fp8:free
+    - dealignai/glm-5.3-flash-uncensored-fp8:free
+    - dealignai/glm-5.3-uncensored-fp8:free
+    - deepseek/deepseek-v4.1-flash:free
+    - moonshotai/kimi-k3.1-pro:free
+    - nvidia/nemotron-3-ultra-550b-a55b:free
+    - uniboshi/kimi-k3-abliterated-v1:free
+    - z-ai/glm-5.3-flash:free
+    - z-ai/glm-5.3:free
+  moonmath:
+    env_var: MOONMATH_API_KEY
+    base_url: https://zro.moonmath.ai/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - deepseek-v4.1-flash
+    - zro/deepseek-v4.1-flash
+  coarena:
+    env_var: COARENA_API_KEY
+    base_url: https://coarena.ai/api/v1
+    enabled: true
+    free_tier: true
+    free_tier_models:
+    - deepseek-v4-1-flash-1017
+    - gemini-3-8-flash
+    - gpt-6-luna
+    - ergo-1-0
+  sharellm:
+    enabled: true
+    env_var: SHARELLM_API_KEY
+    base_url: https://sharellm.net
+    free_tier: true
+    free_tier_models:
+    - spark-x2.6
+    - dots3-note
+    - deepseek-v4-flash-0731
+    - deepseek-v4.1-flash
+    - step-5
+    - nemotron-3-ultra
+    - nemotron-3.5-lightning
+    - minimax-m3.1-flash
+    - glm-5.3-flash
+    - sensenova-6.8-flash-lite
+    - xing4.1
 search:
   default_enabled: true
   max_additional_searches: 2

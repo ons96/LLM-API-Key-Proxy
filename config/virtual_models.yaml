@@ -11,13 +11,13 @@ metadata:
   - build
   - metis
   - momus
-  last_reorder_at: '2026-10-20T22:00:05Z'
+  last_reorder_at: '2026-12-09T06:23:41Z'
   last_reorder_stats:
     total_models: 19
-    reordered: 0
+    reordered: 1
     window_h: 24
     min_samples: 5
-    mode: u_formula
+    mode: composite
 virtual_models:
   coding-free:
     description: Pure free-tier agentic coding models (no paid fallback). Daily checkin
@@ -104,6 +104,12 @@ virtual_models:
     - provider: jasper
       model: deepseek-v4.1-flash
       priority: 5
+    - provider: mistral
+      model: pixtral-12b-2409
+      priority: 6
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      priority: 7
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
@@ -122,6 +128,12 @@ virtual_models:
     - provider: blaze-free
       model: MiniMax-M3-official
       priority: 4
+    - provider: mistral
+      model: pixtral-12b-2409
+      priority: 5
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      priority: 6
     settings:
       timeout_ms: 30000
       retry_on_rate_limit: true
@@ -155,51 +167,72 @@ virtual_models:
     - provider: crowllm
       model: minimax-m2.5:free
       priority: 6
-    - provider: g4fpool
-      model: gemini-claude-opus-4-6-thinking
-      priority: 7
     settings:
       timeout_ms: 300000
       retry_on_rate_limit: true
   chat-smart:
     description: Best intelligence-to-speed ratio (g4f OK, no Claude, no iflow)
     fallback_chain:
-    - provider: cliproxyapi
-      model: gemini-3-flash
+    - provider: mistral
+      model: codestral-latest
       priority: 1
-    - provider: cliproxyapi
-      model: gemini-2.5-flash
+    - provider: groq
+      model: openai/gpt-oss-20b
       priority: 2
-    - provider: g4fpool
-      model: gemini-3.8-flash
+    - provider: groq
+      model: openai/gpt-oss-120b
       priority: 3
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 4
-    - provider: jasper
-      model: deepseek-v4.1-flash
+    - provider: coarena
+      model: deepseek-v4-1-flash-1017
       priority: 5
-    - provider: crowllm
-      model: gemini-3-flash:free
+    - provider: coarena
+      model: gpt-6-luna
       priority: 6
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      priority: 7
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      priority: 8
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
   chat-fast:
-    description: Fastest chat models (TPS/TTFT ranked, g4f OK)
+    description: Fastest chat models (live-probed 2026-12-04, tier-0 free only)
     fallback_chain:
-    - provider: cliproxyapi
-      model: gemini-2.5-flash
+    - provider: coarena
+      model: deepseek-v4-1-flash-1017
       priority: 1
-    - provider: g4fpool
-      model: qwen/qwen3.8-27b
+    - provider: coarena
+      model: gpt-6-luna
       priority: 2
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
+    - provider: groq
+      model: allam-2-7b
       priority: 3
-    - provider: crowllm
-      model: gemini-3-flash:free
+    - provider: mistral
+      model: codestral-latest
       priority: 4
+    - provider: groq
+      model: openai/gpt-oss-20b
+      priority: 5
+    - provider: groq
+      model: openai/gpt-oss-120b
+      priority: 6
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      priority: 7
+    - provider: mistral
+      model: pixtral-12b-2409
+      priority: 8
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      priority: 9
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      priority: 10
     settings:
       timeout_ms: 15000
       retry_on_rate_limit: true
@@ -222,23 +255,23 @@ virtual_models:
     description: Roleplay and creative writing models (no g4f, no llama 3.3 70b at
       top, NIM-first, fixed 2026-06-02)
     fallback_chain:
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
-      priority: 1
     - provider: nvidia
       model: mistralai/mistral-small-4-119b-2603
-      priority: 2
+      priority: 1
     - provider: nvidia
       model: mistralai/mistral-large-3-675b-instruct-2512
-      priority: 3
+      priority: 2
     - provider: nvidia
       model: mistralai/mistral-nemotron
-      priority: 4
+      priority: 3
     - provider: nvidia
       model: meta/llama-3.3-70b-instruct
-      priority: 5
+      priority: 4
     - provider: nvidia
       model: upstage/solar-10.7b-instruct
+      priority: 5
+    - provider: jasper
+      model: nemotron-3-super-120b-a12b
       priority: 6
     - provider: nvidia
       model: mistralai/mistral-7b-instruct-v0.3

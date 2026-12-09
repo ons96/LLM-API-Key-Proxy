@@ -38,6 +38,12 @@ Exit codes:
     2 = no reorder needed (all chains already optimal)
 
 Refs: task-board #195, #194. Depends on #196 (PenaltyStore), #163 (telemetry).
+
+DEPRECATED FOR new-api ORDERING (2026-12-01).
+This module is litellm-only and its U-formula is latency-dominant, so it is
+not used to order new-api channels. Current rules:
+~/CodingProjects/newapi-ranking-rules.md
+Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
 """
 
 from __future__ import annotations

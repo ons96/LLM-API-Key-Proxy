@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 
 from .router_core import RouterCore, CapabilityRequirements
 from .provider_adapter import ProviderAdapterFactory
+from .safe_errors import safe_error_detail
 
 logger = logging.getLogger(__name__)
 
@@ -178,9 +179,7 @@ class RouterIntegration:
         """Main chat completions endpoint integrated with router."""
 
         # Generate request ID
-        # Honour an id supplied by the HTTP layer so it can read the routing
-        # decision back for the X-Gateway-Decision header.
-        request_id = request_data.get("_gw_request_id") or f"req_{uuid.uuid4().hex[:16]}"
+        request_id = f"req_{uuid.uuid4().hex[:16]}"
 
         # Log request if enabled
         if enable_logging:
@@ -195,18 +194,13 @@ class RouterIntegration:
         except HTTPException:
             raise
         except Exception as e:
+            # Full message stays in the log; the client only ever sees
+            # exception metadata (upstream text can carry credentials/URLs).
             logger.error(f"[{request_id}] Router failed: {e}")
-            raise HTTPException(status_code=500, detail=f"Router error: {str(e)}")
-
-    def get_decision(self, request_id: str):
-        """Routing decision for one request, or None. Observability only."""
-        router = getattr(self, "router", None)
-        if router is None or not hasattr(router, "get_decision"):
-            return None
-        try:
-            return router.get_decision(request_id)
-        except Exception:
-            return None
+            raise HTTPException(
+                status_code=500,
+                detail=safe_error_detail(e, request_id=request_id),
+            )
 
     async def _handle_with_router(
         self, request_data: Dict[str, Any], request_id: str
@@ -240,7 +234,10 @@ class RouterIntegration:
             raise
         except Exception as e:
             logger.error(f"[{request_id}] Router request failed: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise HTTPException(
+                status_code=500,
+                detail=safe_error_detail(e, request_id=request_id),
+            )
 
     async def _wrap_streaming_response(
         self,

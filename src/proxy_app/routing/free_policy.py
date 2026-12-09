@@ -219,7 +219,7 @@ def provider_type(cache: dict[str, Any], provider: str) -> str:
 
 def model_is_free(cache: dict[str, Any], provider: str, model: str) -> bool:
     """Free if the catalog says so, or if the model id itself is marked free."""
-    if str(model).endswith(":free"):
+    if str(model).endswith((":free", "-free")):
         return True
     free_models = _lookup(cache["models"], provider, set()) or set()
     return bool(free_models) and model in free_models

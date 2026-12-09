@@ -9,6 +9,7 @@ MoE support, web-search augmentation, and $0-only guarantees.
 import os
 import sys
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -30,11 +31,15 @@ from proxy_app.main import (
     ModelCard,
     ModelList,
 )
+from fastapi import Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+
 from proxy_app.router_integration import RouterIntegration
 # FastAPI symbols used by the endpoints below but never imported, which made
 # this module fail at import time (NameError on `Request`).
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from proxy_app.safe_errors import safe_error_detail
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +77,10 @@ def preserve_original_endpoints() -> None:
     pass
 
 
-# Enhanced model list endpoint
-@app.get("/v1/models")
+# Enhanced model list helper (#329).
+# NOTE: /v1/models is owned by proxy_app.main; registering it here would add a
+# duplicate route to the shared app object where main.py's handler (registered
+# first) always wins. Keep the helper callable, but do not register the route.
 async def enhanced_models_list(request: Request) -> ModelList:
     """Enhanced models endpoint that includes virtual router models."""
     try:
@@ -122,8 +129,9 @@ async def enhanced_models_list(request: Request) -> ModelList:
         )
 
 
-# Enhanced health endpoint showing router status
-@app.get("/health")
+# Enhanced health endpoint showing router status.
+# NOTE: /health is owned by proxy_app.main (#329); only the unique /v1/health
+# alias is registered here.
 @app.get("/v1/health")
 async def enhanced_health_check(request: Request) -> Dict[str, Any]:
     """Enhanced health check showing router and provider status."""
@@ -142,13 +150,15 @@ async def enhanced_health_check(request: Request) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error(f"Health check failed: {e}")
-        return {"status": "degraded", "error": str(e)}
+        return {"status": "degraded", "error": safe_error_detail(e)}
 
 
-# Enhanced chat completions endpoint
-# response_model=None: the handler returns either a dict or an async SSE
-# generator, which FastAPI refuses to build a response model from.
-@app.post("/v1/chat/completions", response_model=None)
+# Enhanced chat completions helper (#329).
+# NOTE: /v1/chat/completions is owned by proxy_app.main — its handler delegates
+# to the router and is the one the running server serves. Registering the route
+# here also added a second handler to the shared app object, but FastAPI matches
+# main.py's copy (registered first), so this route was dead at the HTTP layer.
+# The handler remains for direct use (tests call it) but must not be routed.
 async def enhanced_chat_completions(
     request: Request, auth: str = Depends(verify_api_key)
 ) -> Union[Dict[str, Any], AsyncGenerator[str, None]]:
@@ -185,7 +195,11 @@ async def enhanced_chat_completions(
                 logger.error(f"[{request_id}] StreamingResponse construction failed: {stream_err}")
 
                 async def _error_stream():
-                    yield f"data: {{\"error\": \"{str(stream_err)}\"}}\n\n"
+                    # Client-visible SSE text: metadata only, full text is logged.
+                    err = safe_error_detail(
+                        stream_err, request_id=request_id, prefix="Gateway stream error"
+                    )
+                    yield f"data: {json.dumps({'error': err})}\n\n"
                     yield "data: [DONE]\n\n"
                 return StreamingResponse(_error_stream(), media_type="text/event-stream")
         else:
@@ -198,7 +212,9 @@ async def enhanced_chat_completions(
     except Exception as e:
         duration_ms = (time.time() - start_time) * 1000
         logger.error(f"[{request_id}] Request failed after {duration_ms:.1f}ms: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500, detail=safe_error_detail(e, request_id=request_id)
+        )
 
 
 async def _wrap_streaming_response(
@@ -254,7 +270,8 @@ async def _wrap_streaming_response(
     except Exception as e:
         duration_ms = (time.time() - start_time) * 1000
         logger.error(f"[{request_id}] Stream failed after {duration_ms:.1f}ms: {e}")
-        yield f'data: {{"error": "{str(e)}"}}\n\n'
+        err = safe_error_detail(e, request_id=request_id, prefix="Gateway stream error")
+        yield f"data: {json.dumps({'error': err})}\n\n"
         yield "data: [DONE]\n\n"
 
 
@@ -282,7 +299,7 @@ async def router_status(request: Request) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error(f"Router status failed: {e}")
-        return {"error": str(e)}
+        return {"error": safe_error_detail(e)}
 
 
 # Router metrics endpoint
@@ -325,7 +342,7 @@ async def router_metrics(request: Request) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error(f"Router metrics failed: {e}")
-        return {"error": str(e)}
+        return {"error": safe_error_detail(e)}
 
 
 # Configuration refresh endpoint
@@ -341,13 +358,29 @@ async def refresh_router_config(request: Request) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error(f"Router refresh failed: {e}")
-        return {"error": str(e)}
+        return {"error": safe_error_detail(e)}
 
 
-# Dynamic search endpoint for testing
+def _router_search_core():
+    """The RouterCore that owns the search providers, or None.
+
+    Imported lazily: `router_wrapper` pulls in RouterCore, and enhanced_proxy is
+    imported before the router exists in the normal startup order.
+    """
+    try:
+        from .router_wrapper import get_router
+
+        return get_router().router_integration.router
+    except (ImportError, RuntimeError, AttributeError):
+        return None
+
+
+# Gateway-side web search (#1123). The chat path already injects results when a
+# chain entry sets `search_enabled`; this exposes the same provider ladder to
+# clients that cannot search for themselves.
 @app.post("/v1/search")
 async def perform_search(request: Request) -> Dict[str, Any]:
-    """Perform web search using configured search providers."""
+    """Search through the configured providers and return cited results."""
     try:
         request_data = await request.json()
         query = request_data.get("query", "")
@@ -356,15 +389,42 @@ async def perform_search(request: Request) -> Dict[str, Any]:
         if not query:
             raise HTTPException(status_code=400, detail="Query is required")
 
-        # Search is not implemented yet (#261). Report that honestly instead of
-        # returning a fabricated success payload that clients would trust.
-        raise HTTPException(status_code=501, detail="Search functionality is not implemented yet")
+        core = _router_search_core()
+        if core is None or not getattr(core, "search_providers", None):
+            # Not a fabricated success: with no provider there is nothing to
+            # return, and #261 exists precisely because that used to look real.
+            raise HTTPException(
+                status_code=503, detail="No search providers are configured"
+            )
+
+        try:
+            results = await core.search(query, max_results=max_results)
+        except Exception as e:
+            logger.error(f"Search failed: {e}")
+            raise HTTPException(
+                status_code=502, detail=safe_error_detail(e, prefix="Search error")
+            )
+
+        citations: List[str] = []
+        for result in results:
+            url = result.get("url")
+            if url and url not in citations:
+                citations.append(url)
+
+        return {
+            "query": query,
+            "results": results,
+            "citations": citations,
+            "degraded": not results,
+        }
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Search failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Search error: {str(e)}")
+        raise HTTPException(
+            status_code=500, detail=safe_error_detail(e, prefix="Search error")
+        )
 
 
 def enhance_proxy() -> None:
@@ -378,9 +438,10 @@ def enhance_proxy() -> None:
     logger.info("  - router/best-coding-moe")
     logger.info(f"FREE_ONLY_MODE: {os.getenv('FREE_ONLY_MODE', 'true')}")
 
-    # Note: The actual endpoints are defined above with enhanced_* prefixes
-    # The existing main.py endpoints will co-exist with these enhanced versions
-    # The enhanced versions handle virtual models and fall back appropriately
+    # NOTE (#329): /v1/chat/completions, /v1/models, and /health are owned by
+    # proxy_app.main; this module only registers unique routes (/v1/health,
+    # /v1/router/*, /v1/search). The enhanced_* handlers remain callable for
+    # direct use, but are not separately routed on the shared app.
 
 
 if __name__ == "__main__":

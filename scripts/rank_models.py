@@ -1,3 +1,9 @@
+"""DEPRECATED FOR new-api ORDERING (2026-12-01).
+This module is litellm-only and its U-formula is latency-dominant, so it is
+not used to order new-api channels. Current rules:
+~/CodingProjects/newapi-ranking-rules.md
+Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
+"""
 #!/usr/bin/env python3
 """
 U-formula model ranking: U = A * (I^w / (C_opp * T)).

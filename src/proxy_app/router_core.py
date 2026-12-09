@@ -6,14 +6,18 @@ Maintains OpenAI API compatibility throughout.
 """
 
 import asyncio
+import copy
 import time
 import json
 import logging
 import hashlib
+import inspect
 from typing import Dict, List, Optional, Any, AsyncGenerator, Union, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 import yaml
+
+from proxy_app.routing.yaml_cache import load_yaml_cached
 from pathlib import Path
 import os
 
@@ -138,10 +142,6 @@ def _is_dead_candidate(provider: str, model: str) -> bool:
 logger = logging.getLogger(__name__)
 
 from .litellm_fallback import build_litellm_fallback_kwargs  # noqa: E402
-from .routing import free_policy  # noqa: E402
-from .routing import quota_ledger  # noqa: E402
-from .routing.decision import HEADER_NAME as _DECISION_HEADER  # noqa: E402
-from .routing.decision import Decision as _Decision  # noqa: E402
 
 
 def _strip_cache_control(obj: Any) -> Any:
@@ -162,6 +162,68 @@ def _strip_cache_control(obj: Any) -> Any:
     return obj
 
 
+# Upper bound on an honored Retry-After hint. One long server hint must not
+# park a candidate (or hold a request) for hours (#383).
+MAX_RETRY_AFTER_S = int(os.environ.get("MAX_RETRY_AFTER_S", "300"))
+
+
+def _parse_retry_after(value: Any) -> Optional[int]:
+    """Parse a Retry-After header value into whole seconds.
+
+    Handles both RFC 7231 forms: delta-seconds (``"30"``) and HTTP-date
+    (``"Wed, 21 Oct 2026 07:28:00 GMT"``). Returns ``None`` when the value is
+    missing or unparseable so the caller can apply its own default; ``"0"``
+    parses to 0 rather than being replaced by the default (#383). The result
+    is clamped to ``[0, MAX_RETRY_AFTER_S]``.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            from datetime import timezone
+            from email.utils import parsedate_to_datetime
+
+            when = parsedate_to_datetime(text)
+            if when is None:
+                return None
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = when.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    if seconds != seconds:  # NaN
+        return None
+    return int(max(0.0, min(seconds, float(MAX_RETRY_AFTER_S))))
+
+
+def _retry_after_from_error(error: Exception) -> Optional[int]:
+    """Read Retry-After from whichever header container the error carries.
+
+    LiteLLM exposes ``error.response.headers``; adapters and raw httpx errors
+    may only expose ``error.headers`` (#383).
+    """
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        headers = getattr(error, "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after")
+        if value is None:
+            value = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    return _parse_retry_after(value)
+
+
 class ProviderStatus(Enum):
     """Provider health status."""
 
@@ -175,7 +237,7 @@ class ProviderStatus(Enum):
 # cross-upstream retry layer (_stream_with_fallback advances candidates on
 # failure). This loop wraps ONLY the pre-stream adapter/litellm acquisition
 # call. Phase 2.A replaces hardcoded value with max_retries_for() per-request.
-MAX_UPSTREAM_RETRIES = int(os.environ.get("MAX_UPSTREAM_RETRIES", "2"))  # 2 = 1 retry
+MAX_UPSTREAM_RETRIES = int(os.environ.get("MAX_UPSTREAM_RETRIES", "2"))  # retries after the first attempt
 UPSTREAM_RETRY_BASE_MS = int(os.environ.get("UPSTREAM_RETRY_BASE_MS", "400"))
 
 
@@ -187,6 +249,81 @@ class ErrorCategory(Enum):
     AUTH_ERROR = "auth_error"  # Disable provider
     INVALID_REQUEST = "invalid_request"  # Fail immediately
     PROVIDER_ERROR = "provider_error"  # Try next provider
+
+
+# #378: a 429 says "slow down", not "the allowance is spent". Throttling and
+# concurrency wording must never mark a finite-credit key exhausted, because a
+# transient 429 would then burn a one-time credit for a provider that was only
+# busy. These marker sets are the single source of that distinction, used both
+# for credit accounting and for usage-cap cooldowns.
+_THROTTLE_MARKERS = (
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "concurrency",
+    "capacity",
+    "overloaded",
+    "temporarily",
+    "try again",
+    "slow down",
+    "busy",
+    "1302",  # GLM-specific concurrency error
+)
+_QUOTA_SUBJECTS = (
+    "quota",
+    "credit",
+    "allowance",
+    "billing",
+    "insufficient_quota",
+    "daily",  # "daily limit reached" is exhaustion, not speed
+)
+_QUOTA_BREACHES = (
+    "exceed",
+    "exhaust",
+    "insufficient",
+    "spent",
+    "used up",
+    "reached",
+    "out of",
+    "depleted",
+    "limit reached",
+)
+
+
+def quota_exhaustion_text(text: str) -> bool:
+    """True only when the message says the allowance is spent, not that the
+    upstream is busy (#378).
+
+    A throttle marker always wins: "rate limit reached" and "concurrency
+    exceeded" are backoff signals, never proof that a credit is gone. A quota
+    subject plus a breach verb is the narrowest wording that still catches the
+    real failures ("You exceeded your current quota", "daily limit reached",
+    "insufficient_quota", "billing hard limit").
+    """
+    lowered = (text or "").lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _THROTTLE_MARKERS):
+        return False
+    has_subject = any(subject in lowered for subject in _QUOTA_SUBJECTS)
+    return has_subject and any(breach in lowered for breach in _QUOTA_BREACHES)
+
+
+def is_quota_exhaustion(error: Exception) -> bool:
+    """Structured-first wrapper around :func:`quota_exhaustion_text`.
+
+    Providers disagree about where the reason lives, so the structured fields
+    are read before the exception message: a body/code that names the condition
+    outranks any wording in ``str(error)``.
+    """
+    parts = []
+    for attr in ("body", "error_body", "response_text", "code"):
+        value = getattr(error, attr, None)
+        if value:
+            parts.append(str(value))
+    parts.append(str(error))
+    return quota_exhaustion_text(" ".join(parts))
 
 
 @dataclass
@@ -271,6 +408,9 @@ class ProviderCandidate:
     role: Optional[str] = None  # For MoE mode
     search_enabled: bool = False
     free_tier_only: bool = True
+    # Effective limits are resolved during candidate construction so execution
+    # uses the same model/candidate overrides the selector checked.
+    rate_limits: Dict[str, Any] = field(default_factory=dict)
 
     def matches_requirements(self, requirements: CapabilityRequirements) -> bool:
         """Check if candidate matches capability requirements.
@@ -768,7 +908,6 @@ class DuckDuckGoSearchProvider(SearchProvider):
 
 
 from .rate_limiter import RateLimitTracker
-from .model_ranker import ModelRanker
 from .provider_adapter import ProviderAdapterFactory
 from .model_registry import ModelRegistry
 
@@ -790,14 +929,9 @@ class RouterCore:
         self.search_providers: Dict[str, Any] = {}
 
         self.rate_limiter = RateLimitTracker()
-        self.model_ranker = ModelRanker()
         self.scoring_engine = get_scoring_engine(get_telemetry_manager())
         self.provider_configs = self.config.get("providers", {})
         self._providers_db_cache: Optional[dict] = None
-        self._free_policy_cache: Optional[dict] = None
-        # Bounded map request_id -> routing decision, drained by the endpoint
-        # that attaches X-Gateway-Decision. Observability only.
-        self._decisions: Dict[str, "_Decision"] = {}
         self.model_registry = ModelRegistry(self.config_path)
 
         self._initialize_components()
@@ -809,10 +943,16 @@ class RouterCore:
         self._smart_selectors: Dict[str, Any] = {}
         self._smart_default: Any = None
         self._smart_output_est: Any = None
+        self._smart_log_decision: Any = None
         self._router_enabled = os.environ.get("ROUTER_ENABLED", "0").lower() in (
             "1",
             "true",
             "yes",
+        ) or os.environ.get("ROUTER_CUTOVER_ENABLED", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
         self._router_dry_run = os.environ.get("ROUTER_DRY_RUN", "1").lower() in (
             "1",
@@ -833,6 +973,7 @@ class RouterCore:
                 )
                 from proxy_app.routing.latency_predictor import LatencyPredictor
                 from proxy_app.routing.output_estimator import OutputEstimator
+                from proxy_app.routing.decision_observer import log_decision
 
                 _base_dir = os.path.dirname(self.config_path)
                 _model_scores = load_model_scores(
@@ -847,12 +988,9 @@ class RouterCore:
                 try:
                     import yaml
 
-                    with open(
-                        os.path.join(_base_dir, "chain_pins.yaml"),
-                        "r",
-                        encoding="utf-8",
-                    ) as _pf:
-                        _pins = yaml.safe_load(_pf) or {}
+                    _pins_path = os.path.join(_base_dir, "chain_pins.yaml")
+                    with open(_pins_path, "r", encoding="utf-8"):
+                        _pins = load_yaml_cached(_pins_path, {}) or {}
                 except Exception:
                     _pins = {}
                 for _vid, _pin_list in _pins.items():
@@ -869,6 +1007,7 @@ class RouterCore:
                     classify_request,
                     to_debug_header,
                 )
+                self._smart_log_decision = log_decision
                 logger.info(
                     "smart router enabled (ROUTER_ENABLED=%s, ROUTER_DRY_RUN=%s): "
                     "%d pinned selectors, %d ranked models",
@@ -879,6 +1018,7 @@ class RouterCore:
                 )
             except Exception as _smart_exc:
                 self._smart_fx = None
+                self._smart_log_decision = None
                 logger.warning(
                     "smart router init failed, routing disabled: %r", _smart_exc
                 )
@@ -893,6 +1033,7 @@ class RouterCore:
         success: bool,
         error_category: Optional["ErrorCategory"] = None,
         response: Optional[Any] = None,
+        api_key: Optional[str] = None,
     ):
         """Update metrics and rate limit tracking.
 
@@ -934,11 +1075,15 @@ class RouterCore:
 
             total_tokens = input_tokens + output_tokens
             if total_tokens > 0:
-                await self.rate_limiter.record_tokens(provider, model, total_tokens)
+                await self.rate_limiter.record_tokens(
+                    provider, model, total_tokens, api_key=api_key
+                )
 
         try:
             telemetry = get_telemetry_manager()
-            response_time_ms = int(response_time * 1000)
+            # All callers already pass milliseconds (see docstring). The old
+            # *1000 inflated stored latency 1000x and crushed TPS (#382).
+            response_time_ms = int(response_time)
             tps: Optional[float] = None
             if output_tokens > 0 and response_time_ms > 0:
                 tps = (output_tokens / response_time_ms) * 1000.0
@@ -960,39 +1105,106 @@ class RouterCore:
         except Exception as telemetry_err:
             logger.debug(f"Telemetry record failed (non-fatal): {telemetry_err}")
 
-    def _resolve_llm_api_key(self, candidate_cfg: Dict[str, Any], provider: str) -> Optional[str]:
-        """Resolve the API key for a provider from env vars (config + per-provider fallbacks).
+    def _resolve_llm_api_keys(
+        self, candidate_cfg: Dict[str, Any], provider: str
+    ) -> List[str]:
+        """Resolve all configured keys for a provider, base key first.
 
-        # ponytail: 3x duplication at _execute_single_candidate + streaming variant; this
-        # consolidates the 2 identical-shape sites. The env_var_map.get site (~L1031) has
-        # a different shape and is left untouched.
+        Supports ``PROVIDER_API_KEY`` plus numbered ``PROVIDER_API_KEY_N``
+        env vars, in numeric order. Values are deduplicated and never logged.
         """
         provider_cfg = self.config.get("providers", {}).get(provider, {})
-        env_var = provider_cfg.get("env_var")
-        api_key = None
+        env_var = (candidate_cfg or {}).get("env_var") or provider_cfg.get("env_var")
+        names: List[Tuple[int, str]] = []
         if env_var:
-            api_key = os.getenv(env_var) or os.getenv(f"{env_var}_1")
+            names.append((0, env_var))
+            prefix = f"{env_var}_"
+            for name in os.environ:
+                if not name.startswith(prefix):
+                    continue
+                suffix = name[len(prefix) :]
+                if suffix.isdigit():
+                    names.append((int(suffix), name))
 
-        if provider == "groq":
-            api_key = api_key or os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_KEY_1")
-        elif provider == "gemini":
-            api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY_1")
-        elif provider == "kilo":
-            api_key = api_key or os.getenv("KILO_API_KEY") or os.getenv("KILO_API_KEY_1")
-        return api_key
+        aliases = {
+            "groq": ["GROQ_API_KEY"],
+            "gemini": ["GEMINI_API_KEY"],
+            "kilo": ["KILO_API_KEY"],
+        }.get(provider, [])
+        for alias in aliases:
+            if alias != env_var:
+                names.append((10_000, alias))
+
+        keys: List[str] = []
+        for _, name in sorted(names):
+            value = os.getenv(name)
+            if value and value not in keys:
+                keys.append(value)
+        return keys
+
+    def _resolve_llm_api_key(
+        self, candidate_cfg: Dict[str, Any], provider: str
+    ) -> Optional[str]:
+        """Backward-compatible single-key lookup (first configured key)."""
+        keys = self._resolve_llm_api_keys(candidate_cfg, provider)
+        return keys[0] if keys else None
+
+    def _ensure_providers_db_loaded(self) -> None:
+        """Load providers_database.yaml once into ``_providers_db_cache``."""
+        if self._providers_db_cache is not None:
+            return
+        repo_root = Path(__file__).resolve().parents[2]
+        db_path = repo_root / "config" / "providers_database.yaml"
+        if not db_path.exists():
+            db_path = Path("/home/ubuntu/LLM-API-Key-Proxy/config/providers_database.yaml")
+        with open(db_path, "r") as fp:
+            self._providers_db_cache = yaml.safe_load(fp) or {}
+
+    def _providers_db_entries(self) -> Dict[str, Dict[str, Any]]:
+        """Return providers_database.yaml entries keyed by provider id.
+
+        The shipped file is ``providers:`` followed by a **list** of provider
+        mappings, while fixtures and older caches hold the same data as an
+        ``{id: cfg}`` mapping. Both shapes are accepted so a test double and
+        the production file take one code path (#376).
+        """
+        try:
+            self._ensure_providers_db_loaded()
+        except Exception as exc:
+            logger.debug(f"providers_database.yaml load failed: {exc}")
+            return {}
+        cache = self._providers_db_cache or {}
+        providers = cache.get("providers", {}) if isinstance(cache, dict) else {}
+        if isinstance(providers, list):
+            return {
+                str(entry["id"]): entry
+                for entry in providers
+                if isinstance(entry, dict) and entry.get("id")
+            }
+        if isinstance(providers, dict):
+            return {k: v for k, v in providers.items() if isinstance(v, dict)}
+        return {}
 
     def _get_provider_credit_cfg(self, provider: str) -> Dict[str, Any]:
-        """Return providers_database.yaml config for credit taxonomy."""
+        """Return providers_database.yaml config for credit taxonomy.
+
+        The catalogue nests the taxonomy under ``free_quota`` (``free_type``,
+        ``initial_allowance``, ``reset_period``). Those three are lifted to the
+        top level so callers keep one lookup path and a nested value is not
+        mistaken for a missing one (#376).
+        """
         try:
-            if self._providers_db_cache is None:
-                repo_root = Path(__file__).resolve().parents[2]
-                db_path = repo_root / "config" / "providers_database.yaml"
-                if not db_path.exists():
-                    db_path = Path("/home/ubuntu/LLM-API-Key-Proxy/config/providers_database.yaml")
-                with open(db_path, "r") as fp:
-                    self._providers_db_cache = yaml.safe_load(fp) or {}
-            providers = (self._providers_db_cache or {}).get("providers", {})
-            return providers.get(provider, {}) or {}
+            self._ensure_providers_db_loaded()
+            entry = self._providers_db_entries().get(provider, {})
+            if not entry:
+                return {}
+            cfg = dict(entry)
+            quota = entry.get("free_quota")
+            if isinstance(quota, dict):
+                for key in ("free_type", "initial_allowance", "reset_period"):
+                    if cfg.get(key) is None and quota.get(key) is not None:
+                        cfg[key] = quota[key]
+            return cfg
         except Exception as exc:
             logger.debug(f"_get_provider_credit_cfg({provider}) failed: {exc}")
             return {}
@@ -1055,12 +1267,25 @@ class RouterCore:
                     or db_cfg.get("reset_period")
                     or ("daily" if free_type == "daily_renewable" else "never")
                 )
+                # A daily-renewable key with no reset_date can never be reset by
+                # the exhaustion check below, so it stays blocked forever. Stamp
+                # the next UTC midnight at registration (#376).
+                reset_date = None
+                if reset_period == "daily":
+                    from datetime import datetime, timedelta
+
+                    now = datetime.utcnow()
+                    reset_date = (
+                        now.replace(hour=0, minute=0, second=0, microsecond=0)
+                        + timedelta(days=1)
+                    ).isoformat()
                 tm.register_llm_provider_credits(
                     provider=provider,
                     api_key=api_key,
                     free_type=free_type,
                     initial_allowance=initial_allowance,
                     reset_period=reset_period,
+                    reset_date=reset_date,
                 )
                 status = tm.get_llm_provider_credit_status(provider, api_key)
 
@@ -1092,31 +1317,80 @@ class RouterCore:
     ) -> bool:
         """Check rate limits AND credit exhaustion for a candidate."""
         provider_cfg = self.config.get("providers", {}).get(provider, {})
-        api_key = self._resolve_llm_api_key(candidate_cfg, provider)
+        api_keys = self._resolve_llm_api_keys(candidate_cfg, provider)
         if (
             provider_cfg.get("env_var")
             and not provider_cfg.get("no_api_key_required", False)
-            and not api_key
+            and not api_keys
         ):
             logger.info("Skipping %s/%s: API key unavailable", provider, model)
             return False
 
         limits = self._compute_rate_limits(provider, model, candidate_cfg)
 
-        can_use = await self.rate_limiter.can_use_provider(provider, model, limits)
-        if isinstance(can_use, tuple):
-            if not can_use[0]:
+        # Pick the first key under its limits. Execution reserves it atomically;
+        # this check only decides whether the candidate is worth enqueueing.
+        selected_key: Optional[str] = None
+        if api_keys:
+            allowed = False
+            for key in api_keys:
+                allowed, _ = await self.rate_limiter.can_use_provider(
+                    provider, model, limits, api_key=key
+                )
+                if allowed:
+                    selected_key = key
+                    break
+            if not allowed:
                 return False
-        elif not can_use:
-            return False
+        else:
+            can_use = await self.rate_limiter.can_use_provider(provider, model, limits)
+            if isinstance(can_use, tuple):
+                if not can_use[0]:
+                    return False
+            elif not can_use:
+                return False
 
         # Credit / quota exhaustion check (task-board #290 Phase 2).
-        if not self._check_credit_exhaustion(candidate_cfg, provider, api_key):
+        if not self._check_credit_exhaustion(candidate_cfg, provider, selected_key):
             logger.info(
                 f"Skipping {provider}/{model}: credits exhausted (will retry after daily reset)"
             )
             return False
         return True
+
+    async def _reserve_api_key(
+        self,
+        provider: str,
+        model: str,
+        candidate_cfg: Dict[str, Any],
+        limits: Dict[str, Any],
+    ) -> Tuple[bool, Optional[str], str]:
+        """Atomically reserve the first configured key under its limits.
+
+        Returns ``(allowed, api_key, reason)``. Keyless providers reserve the
+        aggregate provider/model counter with ``api_key=None``.
+        """
+        api_keys = self._resolve_llm_api_keys(candidate_cfg, provider)
+        if not api_keys:
+            allowed, reason = await self.rate_limiter.reserve_request(
+                provider, model, limits
+            )
+            return allowed, None, reason
+
+        last_reason = ""
+        for key in api_keys:
+            allowed, reason = await self.rate_limiter.reserve_request(
+                provider, model, limits, api_key=key
+            )
+            if allowed:
+                return True, key, ""
+            last_reason = reason
+        return False, None, last_reason
+
+    def _has_multiple_api_keys(self, provider: str) -> bool:
+        """Whether a provider has independent keys that can survive a 429."""
+        provider_cfg = self.config.get("providers", {}).get(provider, {})
+        return len(self._resolve_llm_api_keys(provider_cfg, provider)) > 1
 
     def _is_provider_allowed_in_free_mode(self, provider: str) -> bool:
         """Check if a provider is allowed under FREE_ONLY_MODE.
@@ -1144,36 +1418,30 @@ class RouterCore:
         3) candidate conditions (max_*)
         """
 
+        def _apply(src: Any) -> None:
+            if not isinstance(src, dict):
+                return
+            for key in ("rpm", "tpm", "daily", "daily_requests", "daily_tokens"):
+                if src.get(key) is not None:
+                    limits["daily" if key == "daily_requests" else key] = src[key]
+
         limits: Dict[str, Any] = {}
         provider_cfg = self.provider_configs.get(provider, {})
         rate_limits = provider_cfg.get("rate_limits", {})
+        # providers_database.yaml carries the measured free-tier limits. It is
+        # the base layer, not a replacement: router_config.yaml stays the
+        # deployment-specific override, so a deliberately tightened value there
+        # still wins (#376).
+        db_limits = self._get_provider_credit_cfg(provider).get("rate_limits") or {}
 
-        # Base limits from provider config
-        if "rpm" in rate_limits:
-            limits["rpm"] = rate_limits["rpm"]
-        if "tpm" in rate_limits:
-            limits["tpm"] = rate_limits["tpm"]
-        if "daily" in rate_limits:
-            limits["daily"] = rate_limits["daily"]
-        if "daily_requests" in rate_limits:
-            limits["daily"] = rate_limits["daily_requests"]
-        if "daily_tokens" in rate_limits:
-            limits["daily_tokens"] = rate_limits["daily_tokens"]
+        # 1) catalogue limits, then deployment config base limits
+        _apply(db_limits)
+        _apply(rate_limits)
 
-        # Model-specific overrides
-        model_overrides = rate_limits.get("model_overrides", {})
-        if model in model_overrides:
-            model_limits = model_overrides[model]
-            if "rpm" in model_limits:
-                limits["rpm"] = model_limits["rpm"]
-            if "tpm" in model_limits:
-                limits["tpm"] = model_limits["tpm"]
-            if "daily" in model_limits:
-                limits["daily"] = model_limits["daily"]
-            if "daily_requests" in model_limits:
-                limits["daily"] = model_limits["daily_requests"]
-            if "daily_tokens" in model_limits:
-                limits["daily_tokens"] = model_limits["daily_tokens"]
+        # 2) model-specific overrides: catalogue first, config last
+        if isinstance(db_limits, dict):
+            _apply((db_limits.get("model_overrides") or {}).get(model, {}))
+        _apply((rate_limits.get("model_overrides") or {}).get(model, {}))
 
         # Candidate-level caps
         conditions = candidate_cfg.get("conditions", {})
@@ -1188,12 +1456,57 @@ class RouterCore:
 
         return limits
 
+    def _prepare_candidate_payload(
+        self,
+        request: Dict[str, Any],
+        candidate: ProviderCandidate,
+        request_id: str,
+    ) -> Dict[str, Any]:
+        """Build the per-candidate upstream payload.
+
+        Deep-copies the caller's request first: ``_strip_cache_control`` walks
+        nested structures, so sharing them across candidates mutated the
+        original payload (candidate A's strip removed candidate B's directives)
+        and leaked into retries (#386). An explicit caller ``max_tokens`` is
+        forwarded unchanged — provider/model limits belong to context
+        admission, not to a silent global rewrite (#372).
+        """
+        payload = copy.deepcopy(
+            {
+                k: v
+                for k, v in request.items()
+                if not k.startswith("_") and k != "stream"
+            }
+        )
+        payload["model"] = f"{candidate.provider}/{candidate.model}"
+        _strip_cache_control(payload)
+        # ponytail: stash prefix_hash so telemetry can upsert
+        # prefix_cache_state. _prefix_hash reads stable blocks (system prompt +
+        # tool schemas) from the untouched original request.
+        prefix_hash = self._prefix_hash(request)
+        if prefix_hash:
+            payload.setdefault("metadata", {})["prefix_hash"] = prefix_hash
+        return payload
+
     async def _execute_single_candidate(
         self, candidate: ProviderCandidate, request: Dict[str, Any], request_id: str
     ) -> Any:
         """Execute request against a single candidate."""
-        # Record request attempt
-        await self.rate_limiter.record_request(candidate.provider, candidate.model)
+        provider_cfg = self.config.get("providers", {}).get(candidate.provider, {})
+        limits = candidate.rate_limits or self._compute_rate_limits(
+            candidate.provider, candidate.model, provider_cfg
+        )
+        allowed, api_key, reason = await self._reserve_api_key(
+            candidate.provider, candidate.model, provider_cfg, limits
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"No API key under rate limits for "
+                    f"{candidate.provider}/{candidate.model}: {reason}"
+                ),
+            )
 
         start_time = time.time()
         try:
@@ -1202,40 +1515,16 @@ class RouterCore:
                 # ... (search logic would go here)
                 pass
 
-            # Prepare request
-            # Remove router-specific fields
-            # Stream is passed separately to adapter, not in request
-            request_clean = {
-                k: v
-                for k, v in request.items()
-                if not k.startswith("_") and k != "stream"
-            }
-            requested_max_tokens = request_clean.get("max_tokens")
-            if isinstance(requested_max_tokens, int) and requested_max_tokens > 1024:
-                logger.info(
-                    f"[{request_id}] Capping max_tokens {requested_max_tokens} -> 1024 for provider fallback"
-                )
-                request_clean["max_tokens"] = 1024
-            request_clean["model"] = f"{candidate.provider}/{candidate.model}"
-            _strip_cache_control(request_clean)
-
-            # ponytail: stash prefix_hash so telemetry logger can upsert
-            # prefix_cache_state. _prefix_hash reads stable blocks (system
-            # prompt + tool schemas) — see helper cluster L1364.
-            ph = self._prefix_hash(request)
-            if ph:
-                request_clean.setdefault("metadata", {})["prefix_hash"] = ph
+            # Deep-copied, per-candidate sanitized payload (#386).
+            request_clean = self._prepare_candidate_payload(
+                request, candidate, request_id
+            )
 
             logger.info(
                 f"[{request_id}] Executing via {candidate.provider}/{candidate.model}"
             )
 
             # Try adapter creation for all providers (config-driven)
-            provider_cfg = self.config.get("providers", {}).get(
-                candidate.provider, {}
-            )
-            api_key = self._resolve_llm_api_key(provider_cfg, candidate.provider)
-
             api_base = provider_cfg.get("base_url")
             model_list = provider_cfg.get("free_tier_models", [])
 
@@ -1300,7 +1589,12 @@ class RouterCore:
             # Record success
             elapsed_ms = (time.time() - start_time) * 1000
             await self._update_metrics(
-                candidate.provider, candidate.model, elapsed_ms, True, response=response
+                candidate.provider,
+                candidate.model,
+                elapsed_ms,
+                True,
+                response=response,
+                api_key=api_key,
             )
             try:
                 from rotator_library.telemetry import get_telemetry_manager
@@ -1321,7 +1615,9 @@ class RouterCore:
 
             if error_type == ErrorCategory.RATE_LIMIT:
                 await self.rate_limiter.record_rate_limit_hit(
-                    candidate.provider, candidate.model
+                    candidate.provider,
+                    candidate.model,
+                    api_key=api_key,
                 )
 
             await self._update_metrics(
@@ -1330,24 +1626,21 @@ class RouterCore:
                 (time.time() - start_time) * 1000,
                 False,
                 error_type,
+                api_key=api_key,
             )
-            # Map rate-limit errors to quota_exceeded for credit accounting.
-            # _classify_error already folds quota keywords into RATE_LIMIT, so any
-            # RATE_LIMIT likely indicates quota exhaustion for credit-tracked providers.
+            # Only a structured/daily exhaustion signal may mark a finite-credit
+            # key exhausted. A bare 429 is a throttle, and charging it as
+            # exhaustion would burn a one-time credit for a provider that was
+            # merely busy (#378).
+            exhausted = error_type == ErrorCategory.RATE_LIMIT and is_quota_exhaustion(e)
             try:
                 from rotator_library.telemetry import get_telemetry_manager
 
                 get_telemetry_manager().record_llm_call_outcome(
                     provider=candidate.provider,
-                    api_key=self._resolve_llm_api_key(
-                        self.config.get("providers", {}).get(candidate.provider, {}),
-                        candidate.provider,
-                    )
-                    or "",
+                    api_key=api_key or "",
                     success=False,
-                    error_type="quota_exceeded"
-                    if error_type == ErrorCategory.RATE_LIMIT
-                    else None,
+                    error_type="quota_exceeded" if exhausted else None,
                     model=candidate.model,
                 )
             except Exception as telemetry_err:
@@ -1360,8 +1653,10 @@ class RouterCore:
     def _load_config(self, config_path: str) -> Dict[str, Any]:
         """Load configuration from YAML file."""
         try:
-            with open(config_path, "r") as f:
-                return yaml.safe_load(f)
+            data = load_yaml_cached(config_path, None)
+            if data is not None:
+                return data
+            raise ValueError("empty config")
         except Exception as e:
             logger.warning(f"Failed to load config from {config_path}: {e}")
             # Return default config - minimal cooldowns for instant fallback
@@ -1373,6 +1668,40 @@ class RouterCore:
                 },
             }
 
+    def _plan_policy_dispatch(self, candidates, features):
+        """#1413: plan the routing-policy ordering. Returns None when inert.
+
+        Default-off via ``L4_POLICY_DISPATCH``. Anything unexpected degrades to
+        None, which means the existing candidate order stands.
+        """
+        try:
+            from proxy_app.routing.policy_dispatch import (
+                plan_dispatch,
+                policy_dispatch_enabled,
+            )
+
+            if not policy_dispatch_enabled():
+                return None
+            from proxy_app.routing.routing_policy import load_routing_policy
+
+            policy = load_routing_policy(
+                os.path.join(
+                    os.path.dirname(self.config_path), "routing_policy.yaml"
+                )
+            )
+            category = getattr(getattr(features, "task_class", None), "value", None)
+            return plan_dispatch(
+                [(c.provider, c.model) for c in candidates],
+                category,
+                policy,
+                enabled=True,
+            )
+        except Exception as exc:
+            logger.debug(
+                "policy dispatch skipped: %s: %s", type(exc).__name__, exc
+            )
+            return None
+
     def _initialize_components(self):
         """Initialize all router components."""
         self._initialize_search_providers()
@@ -1380,73 +1709,6 @@ class RouterCore:
         self._load_new_virtual_models()  # NEW: Load from config/virtual_models.yaml
         self._load_aliases()  # NEW: Load aliases from config/aliases.yaml
         logger.info(f"Router initialized with FREE_ONLY_MODE={self.free_only_mode}")
-
-    def _free_tiers(self) -> dict:
-        """Quota-tier view of every provider, from the catalog artifact.
-
-        Cached; ``free_policy`` invalidates on the artifact's mtime, so a hot
-        reload of catalog.json is picked up without a restart.
-        """
-        root_dir = Path(__file__).resolve().parent.parent.parent
-        return free_policy.load_tiers(root_dir, self.config)
-
-    def _free_policy_verdict(self, provider: str, model: str, pinned: bool = False):
-        """(allowed, reason) for one candidate under the current free mode."""
-        if free_policy.policy_skipped():
-            return True, "free policy skipped by SKIP_REAL_FREE_POLICY"
-        return free_policy.allowed_in_free_mode(
-            self._free_tiers(),
-            provider,
-            model,
-            free_only=self.free_only_mode,
-            pinned=pinned,
-        )
-
-    def record_decision(
-        self,
-        request_id: str,
-        *,
-        alias: str = "",
-        provider: str = "",
-        model: str = "",
-        tier: Optional[int] = None,
-        attempt: int = 0,
-        fallbacks: int = 0,
-        wait_ms: int = 0,
-        reason: str = "selected",
-    ) -> None:
-        """Store the routing decision for one request (bounded, best effort)."""
-        try:
-            if len(self._decisions) > 512:
-                # Keep memory flat on a 1 GB host; oldest keys go first.
-                for key in list(self._decisions)[:256]:
-                    self._decisions.pop(key, None)
-            self._decisions[request_id] = _Decision(
-                alias=alias,
-                provider=provider,
-                model=model,
-                tier=tier,
-                attempt=attempt,
-                fallbacks=fallbacks,
-                wait_ms=wait_ms,
-                reason=reason,
-            )
-        except Exception as exc:  # observability must never break routing
-            logger.debug(f"record_decision failed: {exc}")
-
-    def get_decision(self, request_id: str) -> Optional["_Decision"]:
-        """Pop the decision for a request; None when routing never got that far."""
-        return self._decisions.pop(request_id, None)
-
-    def _tier_of(self, provider: str) -> Optional[int]:
-        try:
-            return free_policy.provider_tier(self._free_tiers(), provider)
-        except Exception:
-            return None
-
-    def _ledger(self):
-        """Process-wide quota ledger (lazy; degrades to a no-op if unusable)."""
-        return quota_ledger.get_ledger()
 
     def _load_new_virtual_models(self):
         """Load virtual models from config/virtual_models.yaml."""
@@ -1461,8 +1723,8 @@ class RouterCore:
 
         if vm_path.exists():
             try:
-                with open(vm_path, "r") as f:
-                    data = yaml.safe_load(f)
+                with open(vm_path, "r"):
+                    data = load_yaml_cached(str(vm_path), {}) or {}
                     new_models = data.get("virtual_models", {})
                     # Convert new format to internal format if needed, or just merge
                     # The internal format expects a dictionary of model_id -> config
@@ -1499,8 +1761,8 @@ class RouterCore:
         self.aliases = {}
         if alias_path.exists():
             try:
-                with open(alias_path, "r") as f:
-                    data = yaml.safe_load(f)
+                with open(alias_path, "r"):
+                    data = load_yaml_cached(str(alias_path), {}) or {}
                     self.aliases = data.get("aliases", {})
                 logger.info(f"Loaded {len(self.aliases)} aliases from {alias_path}")
             except Exception as e:
@@ -1693,9 +1955,12 @@ class RouterCore:
             cur = conn.cursor()
             # Anthropic 5min default, Gemini 3-5min, OpenAI 1hr. 300s is the
             # conservative floor.
+            # #387: several rows can match one prefix hash; the newest one is
+            # the only defensible answer without an ORDER BY.
             cur.execute(
                 "SELECT provider, model, last_seen_ts FROM prefix_cache_state "
-                "WHERE prefix_hash = ? AND last_seen_ts > ?",
+                "WHERE prefix_hash = ? AND last_seen_ts > ? "
+                "ORDER BY last_seen_ts DESC LIMIT 1",
                 (prefix_hash, time.time() - 300),
             )
             row = cur.fetchone()
@@ -1806,21 +2071,11 @@ class RouterCore:
             if status_code == 404:
                 # Model/provider gone — skip immediately, never retry.
                 return ErrorCategory.PROVIDER_ERROR, None
-            if status_code == 402:
-                # Payment required: the key has no credit for this provider.
-                # Permanent, so never retry it as a transient fault.
-                return ErrorCategory.PROVIDER_ERROR, None
             if status_code == 429:
-                retry_after = None
-                response = getattr(error, "response", None)
-                if response is not None:
-                    retry_after = response.headers.get("retry-after")
-                    if retry_after:
-                        try:
-                            retry_after = int(retry_after)
-                        except ValueError:
-                            retry_after = 10  # Fast fallback
-                return ErrorCategory.RATE_LIMIT, retry_after or 10
+                retry_after = _retry_after_from_error(error)
+                return ErrorCategory.RATE_LIMIT, (
+                    retry_after if retry_after is not None else 10
+                )
             if status_code in (500, 501, 502, 503, 504):
                 return ErrorCategory.TRANSIENT, None
             if status_code in (401, 403):
@@ -1850,16 +2105,10 @@ class RouterCore:
                 "capacity",
             ]
         ):
-            retry_after = None
-            response = getattr(error, "response", None)
-            if response:
-                retry_after = response.headers.get("retry-after")
-                if retry_after:
-                    try:
-                        retry_after = int(retry_after)
-                    except ValueError:
-                        retry_after = 10  # Fast fallback
-            return ErrorCategory.RATE_LIMIT, retry_after or 10
+            retry_after = _retry_after_from_error(error)
+            return ErrorCategory.RATE_LIMIT, (
+                retry_after if retry_after is not None else 10
+            )
 
         # Authentication errors
         if any(
@@ -1918,30 +2167,28 @@ class RouterCore:
     ) -> None:
         """Apply cooldown/blocking decisions based on classified errors."""
         if error_category == ErrorCategory.RATE_LIMIT:
-            reason = REASON_RATE_LIMIT
-            # Detect usage caps (permanent limits) vs temporary rate limits
-            if any(
-                keyword in error_text
-                for keyword in [
-                    "quota",
-                    "daily",
-                    "usage cap",
-                    "exceeded",
-                    "exhausted",
-                    "insufficient",
-                    "1302",  # GLM-specific usage error
-                    "concurrency",
-                ]
-            ):
-                reason = REASON_USAGE_CAP
-            await self.rate_limiter.record_rate_limit_hit(
-                provider,
-                model,
-                retry_after=float(retry_after or 0.5),
-                reason=reason,
+            # Usage caps (the allowance is spent) vs temporary throttling.
+            # Concurrency and rate-limit wording must not become a usage-cap
+            # block, or one busy minute looks like an exhausted provider (#378).
+            reason = (
+                REASON_USAGE_CAP
+                if quota_exhaustion_text(error_text)
+                else REASON_RATE_LIMIT
             )
+            # The per-key execution path already recorded the hit against the
+            # exact key. Do not duplicate it as an aggregate, provider-wide
+            # block when sibling keys can still serve the request.
+            multi_key = self._has_multiple_api_keys(provider)
+            if not multi_key:
+                await self.rate_limiter.record_rate_limit_hit(
+                    provider,
+                    model,
+                    retry_after=float(retry_after or 0.5),
+                    reason=reason,
+                )
             metrics = self._get_metrics(provider, model)
-            metrics.cooldown_until = time.time() + float(retry_after or 0.5)
+            if not multi_key:
+                metrics.cooldown_until = time.time() + float(retry_after or 0.5)
         elif error_category == ErrorCategory.AUTH_ERROR:
             metrics = self._get_metrics(provider, model)
             metrics.cooldown_until = time.time() + 60  # Auth errors take longer to fix
@@ -2019,15 +2266,104 @@ class RouterCore:
                 for item in msg["content"]:
                     if isinstance(item, dict) and item.get("type") == "text":
                         all_content.append(item.get("text", ""))
-        req.min_context_tokens = int(sum(len(c) for c in all_content) / 4 * 1.2)
+            # #380: assistant tool-call arguments are part of the prompt the
+            # upstream has to fit into its context window.
+            for tool_call in msg.get("tool_calls") or []:
+                if not isinstance(tool_call, dict):
+                    continue
+                arguments = (tool_call.get("function") or {}).get("arguments")
+                if isinstance(arguments, str):
+                    all_content.append(arguments)
+                elif arguments is not None:
+                    try:
+                        all_content.append(json.dumps(arguments, sort_keys=True))
+                    except (TypeError, ValueError):
+                        pass
+        # #380: tool/function schemas are sent on every request and can be tens
+        # of KB; the old estimator ignored them completely.
+        for schema_key in ("tools", "functions"):
+            schema = request.get(schema_key)
+            if schema:
+                try:
+                    all_content.append(json.dumps(schema, sort_keys=True))
+                except (TypeError, ValueError):
+                    pass
+        estimated_input = int(sum(len(c) for c in all_content) / 4 * 1.2)
+        # #380: the upstream must hold the reply as well as the prompt. A caller
+        # max_tokens that pushes input+output past the window is rejected at
+        # admission instead of costing an upstream 400 after dispatch.
+        allowance = request.get("max_tokens") or request.get("max_completion_tokens")
+        if isinstance(allowance, int) and allowance > 0:
+            estimated_input += allowance
+        req.min_context_tokens = estimated_input
 
         return req
+
+    @staticmethod
+    def _fits_context_window(estimated_tokens: int, limit: int) -> bool:
+        """Inclusive fit: a request exactly at the limit is admitted (#380)."""
+        return estimated_tokens <= limit
+
+    def _model_context_limit(
+        self, provider: str, model: str, provider_caps: Dict[str, Any]
+    ) -> int:
+        """Return the smallest defensible context window for provider/model.
+
+        A provider-family cap is an upper bound, not the model's window: Groq's
+        family cap is 131072 while ``llama-3.1-8b-instant`` is 8192, so using
+        the family value admits requests the model must reject upstream (#380).
+
+        Priority: the catalogue's per-model ``context`` (measured), then the
+        provider adapter's model table, then the family cap as a last resort.
+        """
+        cache = getattr(self, "_model_ctx_cache", None)
+        if cache is None:
+            cache = self._model_ctx_cache = {}
+        key = (provider, model)
+        if key in cache:
+            return cache[key]
+
+        limit: Optional[int] = None
+        entry = self._providers_db_entries().get(provider, {})
+        for candidate_model in entry.get("free_models") or []:
+            if not isinstance(candidate_model, dict):
+                continue
+            model_id = str(candidate_model.get("id") or "")
+            if not model_id:
+                continue
+            if model_id != model and model_id.split("/")[-1] != model.split("/")[-1]:
+                continue
+            context = candidate_model.get("context")
+            if isinstance(context, int) and context > 0:
+                limit = context
+                break
+
+        if limit is None:
+            try:
+                from .provider_adapter import ProviderAdapterFactory
+
+                adapter = ProviderAdapterFactory.create_adapter(provider, model_list=[model])
+                caps = adapter.get_model_capabilities(model.split("/")[-1])
+                if caps is not None and caps.max_context_tokens:
+                    limit = int(caps.max_context_tokens)
+            except Exception as exc:
+                logger.debug(f"model context lookup failed for {provider}/{model}: {exc}")
+
+        if limit is None:
+            family_cap = (provider_caps.get(provider, {}) or {}).get("max_context_tokens")
+            limit = int(family_cap) if isinstance(family_cap, int) and family_cap > 0 else 8192
+
+        cache[key] = limit
+        return limit
 
     async def _get_candidates(
         self, model_id: str, requirements: CapabilityRequirements
     ) -> List[ProviderCandidate]:
         """Get candidate providers for the requested model."""
         candidates = []
+        # #381: recorded so the caller can explain a no-fit chain instead of
+        # dispatching a candidate that already failed the context check.
+        self._last_oversized: list = []
 
         if model_id in self.virtual_models:
             # Virtual model - get configured candidates
@@ -2057,10 +2393,13 @@ class RouterCore:
                         ),
                     )
                 except Exception as exc:
-                    logger.debug(
-                        f"Telemetry-aware scoring failed for {model_id}, falling back to static model_ranker: {exc}"
+                    # #1122: keep the static chain. It is generated by
+                    # scripts/reorder_chains.py, which already blends quality
+                    # (W_QUALITY) with telemetry -- strictly better than a
+                    # second, conflicting ordering policy on the error path.
+                    logger.warning(
+                        f"Telemetry-aware scoring failed for {model_id}; keeping static chain order: {exc}"
                     )
-                    chain = self.model_ranker.rank_candidates(model_id, chain)
 
             # ponytail: penalty sort — healthiest first, penalized last. Never removes;
             # just reorders. Disabled if PENALTY_ENABLED=0. Additive on top of auto_order.
@@ -2092,37 +2431,6 @@ class RouterCore:
                 ):
                     continue
 
-                # Tier gate: a tier-4 provider, a tier-3 provider without an
-                # explicit pin, or a model outside the provider's free set never
-                # enters a chain while free-only mode is on.
-                _allowed, _why = self._free_policy_verdict(
-                    candidate_cfg["provider"],
-                    candidate_cfg["model"],
-                    pinned=bool(candidate_cfg.get("pinned") or candidate_cfg.get("pin")),
-                )
-                if not _allowed:
-                    logger.debug(
-                        f"[{model_id}] tier gate skip "
-                        f"{candidate_cfg['provider']}/{candidate_cfg['model']}: {_why}"
-                    )
-                    continue
-
-                # Quota ledger: a long-window exhaustion means fall back now, not
-                # after a failed attempt. Short windows are handled at the 429.
-                try:
-                    _quota = self._ledger().decide(
-                        candidate_cfg["provider"], candidate_cfg["model"]
-                    )
-                    if _quota.should_fallback:
-                        logger.info(
-                            f"[{model_id}] quota skip "
-                            f"{candidate_cfg['provider']}/{candidate_cfg['model']}: "
-                            f"{_quota.reason}"
-                        )
-                        continue
-                except Exception as _ledger_exc:  # never break routing
-                    logger.debug(f"quota ledger skip failed: {_ledger_exc}")
-
                 # Check forbidden providers
                 forbidden = self.config.get("safety", {}).get(
                     "forbidden_providers_under_free_mode", []
@@ -2142,9 +2450,12 @@ class RouterCore:
                 # Replace with tiktoken if tokenizer added later (ceiling:
                 # needs a model file loaded in memory).
                 _caps = _load_provider_caps()
-                _cap = _caps.get(candidate_cfg["provider"], {})
-                _max_ctx = _cap.get("max_context_tokens", 8192)
-                if requirements.min_context_tokens > _max_ctx:
+                _max_ctx = self._model_context_limit(
+                    candidate_cfg["provider"], candidate_cfg["model"], _caps
+                )
+                if not self._fits_context_window(
+                    requirements.min_context_tokens, _max_ctx
+                ):
                     _oversized.append(
                         (candidate_cfg["provider"], candidate_cfg["model"], _max_ctx)
                     )
@@ -2163,31 +2474,26 @@ class RouterCore:
                     fallback_only=candidate_cfg.get("fallback_only", False),
                     role=candidate_cfg.get("role"),
                     search_enabled=candidate_cfg.get("search_enabled", False),
+                    rate_limits=self._compute_rate_limits(
+                        candidate_cfg["provider"],
+                        candidate_cfg["model"],
+                        candidate_cfg,
+                    ),
                 )
 
                 if candidate.matches_requirements(requirements):
                     candidates.append(candidate)
 
-            # Fallback when all chain steps were oversized.
-            # ponytail: char/4 heuristic caps provider picks; largest
-            # cap wins. Replace with proper weighted selection if
-            # tiebreaking by quality matters later.
-            if not candidates and _oversized:
-                _caps = _load_provider_caps()
-                _best = max(
-                    _oversized,
-                    key=lambda x: _caps.get(x[0], {}).get("max_context_tokens", 0),
-                )
-                _best_cap = _caps.get(_best[0], {}).get("max_context_tokens", 0)
-                candidates.append(
-                    ProviderCandidate(
-                        provider=_best[0], model=_best[1], priority=5
-                    )
-                )
+            # #381: never reinstate an oversized candidate. Dispatching a
+            # request the provider cannot hold only burns an upstream call and
+            # returns a provider-side 400. The caller turns an empty result
+            # into a 400 naming the estimate and the largest cap seen.
+            self._last_oversized = list(_oversized)
+            if _oversized:
                 logger.warning(
-                    f"[{model_id}] all {len(_oversized)} chain steps "
-                    f"exceeded context window ({requirements.min_context_tokens} tokens); "
-                    f"fell back to {_best[0]}/{_best[1]} (cap {_best_cap})"
+                    f"[{model_id}] all {len(_oversized)} chain steps exceeded "
+                    f"context window ({requirements.min_context_tokens} tokens); "
+                    f"returning no candidates (#381)"
                 )
         else:
             # Direct model reference - parse provider/model format
@@ -2230,9 +2536,21 @@ class RouterCore:
                             )
                         )
 
+        # Remove repeated upstream pairs before the fallback loop. Virtual-model
+        # aliases and registry fallback paths can contribute the same pair more
+        # than once; first-seen metadata and priority remain authoritative.
+        unique_candidates = []
+        seen_pairs = set()
+        for candidate in candidates:
+            pair = (candidate.provider, candidate.model)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            unique_candidates.append(candidate)
+
         # Sort by priority
-        candidates.sort(key=lambda c: c.priority)
-        return candidates
+        unique_candidates.sort(key=lambda c: c.priority)
+        return unique_candidates
 
     def _should_perform_search(self, requirements: CapabilityRequirements) -> bool:
         """Determine if search should be performed."""
@@ -2330,11 +2648,24 @@ class RouterCore:
         else:
             return "basic"
 
+    async def search(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+        """Run a search through the configured providers (#1123).
+
+        Unlike the chat path this bypasses `_should_perform_search`: the caller
+        asked for a search explicitly, so the per-request opt-in gate does not
+        apply. Providers are still tried in priority order with cooldowns.
+        """
+        results = await self._perform_search(query, force=True)
+        return results[: max(0, max_results)]
+
     async def _perform_search(
-        self, query: str, messages: Optional[List[Dict[str, Any]]] = None
+        self,
+        query: str,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        force: bool = False,
     ) -> List[Dict[str, Any]]:
         """Perform search using available providers with intelligent tier selection."""
-        if not self._should_perform_search(CapabilityRequirements()):
+        if not force and not self._should_perform_search(CapabilityRequirements()):
             return []
 
         # Determine search tier
@@ -2533,31 +2864,28 @@ class RouterCore:
         """Execute a single candidate (streaming)."""
         start_time = time.time()
         metrics = self._get_metrics(candidate.provider, candidate.model)
-
-        # Record attempt
-        await self.rate_limiter.record_request(candidate.provider, candidate.model)
+        provider_cfg = self.config.get("providers", {}).get(candidate.provider, {})
+        limits = candidate.rate_limits or self._compute_rate_limits(
+            candidate.provider, candidate.model, provider_cfg
+        )
+        allowed, api_key, reason = await self._reserve_api_key(
+            candidate.provider, candidate.model, provider_cfg, limits
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"No API key under rate limits for "
+                    f"{candidate.provider}/{candidate.model}: {reason}"
+                ),
+            )
 
         try:
-            # Update model reference
-            request = request.copy()
-            request["model"] = f"{candidate.provider}/{candidate.model}"
-            request_clean = {
-                k: v
-                for k, v in request.items()
-                if not k.startswith("_") and k != "stream"
-            }
-            requested_max_tokens = request_clean.get("max_tokens")
-            if isinstance(requested_max_tokens, int) and requested_max_tokens > 1024:
-                logger.info(
-                    f"[{request_id}] Capping max_tokens {requested_max_tokens} -> 1024 for provider fallback"
-                )
-                request_clean["max_tokens"] = 1024
-            _strip_cache_control(request_clean)
-
-            # ponytail: stash prefix_hash for telemetry upsert (mirror non-stream)
-            ph = self._prefix_hash(request)
-            if ph:
-                request_clean.setdefault("metadata", {})["prefix_hash"] = ph
+            # Per-candidate deep-copied payload: model override + cache strip
+            # must not leak into other candidates (#386).
+            request_clean = self._prepare_candidate_payload(
+                request, candidate, request_id
+            )
 
             logger.info(
                 f"[{request_id}] Streaming {candidate.provider}/{candidate.model}"
@@ -2566,9 +2894,6 @@ class RouterCore:
             # Prefer provider adapters for config-driven OpenAI-compatible routes.
             # Direct LiteLLM streaming needs explicit custom_llm_provider/api_base
             # for many free providers; adapters already normalize that metadata.
-            provider_cfg = self.config.get("providers", {}).get(candidate.provider, {})
-            api_key = self._resolve_llm_api_key(provider_cfg, candidate.provider)
-
             api_base = provider_cfg.get("base_url")
             model_list = provider_cfg.get("free_tier_models", [])
 
@@ -2663,7 +2988,11 @@ class RouterCore:
 
             latency_ms = (time.time() - start_time) * 1000
             await self._update_metrics(
-                candidate.provider, candidate.model, latency_ms, True
+                candidate.provider,
+                candidate.model,
+                latency_ms,
+                True,
+                api_key=api_key,
             )
 
             try:
@@ -2689,13 +3018,23 @@ class RouterCore:
             error_category = error_classification[0]
             retry_after = error_classification[1]
 
-            if retry_after:
-                metrics.set_cooldown(retry_after)
-            elif error_category == ErrorCategory.RATE_LIMIT:
-                metrics.set_cooldown(
-                    self.config.get("routing", {}).get(
-                        "rate_limit_cooldown_seconds", 300
+            # A provider with multiple keys can continue on a sibling key, so a
+            # single key's 429 must not put the whole candidate in cooldown.
+            if not self._has_multiple_api_keys(candidate.provider):
+                if retry_after:
+                    metrics.set_cooldown(retry_after)
+                elif error_category == ErrorCategory.RATE_LIMIT:
+                    metrics.set_cooldown(
+                        self.config.get("routing", {}).get(
+                            "rate_limit_cooldown_seconds", 300
+                        )
                     )
+
+            if error_category == ErrorCategory.RATE_LIMIT:
+                await self.rate_limiter.record_rate_limit_hit(
+                    candidate.provider,
+                    candidate.model,
+                    api_key=api_key,
                 )
 
             await self._update_metrics(
@@ -2704,6 +3043,7 @@ class RouterCore:
                 latency_ms,
                 False,
                 error_category,
+                api_key=api_key,
             )
 
             try:
@@ -2732,15 +3072,11 @@ class RouterCore:
         request: Dict[str, Any],
         request_id: str,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Execute streaming with fallback logic.
-
-        A failure *after* the first chunk has reached the client is not retried on
-        another provider: the client already holds that text, so switching would
-        duplicate or splice it. Pre-content failures still fall back normally.
-        """
+        """Execute streaming with fallback logic."""
         last_error = None
+        # #370: once a chunk reached the client, another upstream's completion
+        # can no longer be appended to it. Failover is safe only pre-output.
         emitted = False
-        _fallback_count = 0
 
         for candidate in candidates:
             try:
@@ -2780,23 +3116,6 @@ class RouterCore:
                 error_category, retry_after = await self._classify_error(e)
                 error_str = str(e).lower()
 
-                # Teach the ledger what just happened so the next request does not
-                # have to relearn it by failing.
-                try:
-                    # Only a real rate limit teaches the quota ledger. A transient
-                    # connection blip is not quota pressure: recording it there
-                    # marked the provider exhausted for a day and emptied every
-                    # chain on the next request. Transients stay with the existing
-                    # cooldown manager.
-                    if error_category == ErrorCategory.RATE_LIMIT:
-                        self._ledger().record_429(
-                            candidate.provider,
-                            candidate.model,
-                            retry_after_s=retry_after,
-                        )
-                except Exception as _ledger_exc:
-                    logger.debug(f"quota ledger record failed: {_ledger_exc}")
-
                 await self._apply_error_cooldown(
                     candidate.provider,
                     candidate.model,
@@ -2806,29 +3125,17 @@ class RouterCore:
                 )
 
                 if emitted:
-                    # Content is already on the wire. Retrying would duplicate it,
-                    # so end the stream cleanly and record why.
-                    logger.warning(
-                        f"[{request_id}] upstream died mid-stream after content was sent "
-                        f"({candidate.provider}/{candidate.model}); ending stream without retry"
+                    logger.error(
+                        f"[{request_id}] Stream candidate "
+                        f"{candidate.provider}/{candidate.model} failed after output "
+                        f"was emitted; not failing over (#370): {e}"
                     )
-                    self.record_decision(
-                        request_id,
-                        alias=request.get("model", "") if request.get("model") in self.virtual_models else "",
-                        provider=candidate.provider,
-                        model=candidate.model,
-                        tier=self._tier_of(candidate.provider),
-                        attempt=0,
-                        fallbacks=_fallback_count,
-                        reason="all_failed",
-                    )
-                    return
+                    raise
 
                 logger.warning(
                     f"[{request_id}] Stream candidate {candidate.provider}/{candidate.model} failed "
                     f"({error_category.value}), trying next..."
                 )
-                _fallback_count += 1
                 continue
 
         # All stream candidates failed. Retry-until-done logic happens in route_request wrapper.
@@ -2836,44 +3143,27 @@ class RouterCore:
             raise last_error
         raise HTTPException(status_code=503, detail="All stream providers failed")
 
-    def _reject_paid_model(self, model_id: str) -> None:
-        """Raise PaidModelError when a named model resolves to a paid provider."""
-        if not self.free_only_mode or "/" not in model_id:
-            return
-        provider, model = model_id.split("/", 1)
-        tiers = self._free_tiers()
-        tier = free_policy.provider_tier(tiers, provider)
-        if tier >= free_policy.PAID_TIER:
-            raise free_policy.PaidModelError(
-                provider,
-                model,
-                tier,
-                f"provider_type={free_policy.provider_type(tiers, provider)}",
-            )
-
     async def route_request(
         self, request: Dict[str, Any], request_id: str
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
         """Main routing entry point.
 
         If GATEWAY_RETRY_UNTIL_DONE=true and all candidates fail, retry the whole
-        chain with exponential backoff (max 3 retries, 2s/4s/8s).
+        chain with exponential backoff (max 3 attempts, 2s then 4s).
         """
-        try:
-            if os.getenv("GATEWAY_RETRY_UNTIL_DONE", "false").lower() == "true":
-                return await self._route_with_retry(request, request_id, max_retries=3)
-            return await self._route_request_inner(request, request_id)
-        except free_policy.PaidModelError as exc:
-            # Typed rejection, never a silent fallback to a cheaper model.
-            logger.warning(f"[{request_id}] {exc}")
-            raise HTTPException(
-                status_code=exc.status_code, detail=exc.to_payload()["error"]
-            ) from exc
+        if os.getenv("GATEWAY_RETRY_UNTIL_DONE", "false").lower() == "true":
+            return await self._route_with_retry(request, request_id, max_retries=3)
+        return await self._route_request_inner(request, request_id)
 
     async def _route_with_retry(
         self, request: Dict[str, Any], request_id: str, max_retries: int = 3
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
-        """Retry whole chain if all candidates fail. Backoff: 2s, 4s, 8s."""
+        """Retry whole chain if all candidates fail. Backoff: 2s, then 4s.
+
+        ``max_retries`` counts attempts; the last attempt does not sleep. Only
+        non-streaming failures reach here because ``_route_request_inner``
+        returns a lazy generator on the stream path (#385).
+        """
         last_err = None
         for attempt in range(1, max_retries + 1):
             try:
@@ -2893,12 +3183,82 @@ class RouterCore:
                 await asyncio.sleep(backoff)
         raise last_err  # unreachable, but satisfies type checker
 
+    async def _alias_stream_with_fallback(
+        self,
+        request: Dict[str, Any],
+        request_id: str,
+        alias_model: str,
+        candidates: List[Dict[str, str]],
+        initial_stream: AsyncGenerator[Dict[str, Any], None],
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Stream an alias request with per-candidate failover.
+
+        For streaming requests, route_request returns an async generator that
+        has not started yet; provider errors surface during iteration, after
+        the alias loop has already returned. This wrapper restores chain
+        failover by moving to the next alias candidate when the current
+        stream errors, mirroring _stream_with_fallback's semantics.
+        """
+        last_error = None
+        stream = initial_stream
+        # #370: alias failover is only safe before the first emitted chunk.
+        emitted = False
+
+        for idx, candidate_cfg in enumerate(candidates):
+            if idx > 0:
+                candidate_request = request.copy()
+                candidate_request["model"] = (
+                    f"{candidate_cfg['provider']}/{candidate_cfg['model']}"
+                )
+                try:
+                    logger.info(
+                        f"[{request_id}] Alias '{alias_model}' -> Trying "
+                        f"{candidate_cfg['provider']}/{candidate_cfg['model']}"
+                    )
+                    stream = await self.route_request(candidate_request, request_id)
+                except Exception as e:
+                    last_error = e
+                    logger.warning(
+                        f"[{request_id}] Alias chain: {candidate_cfg['provider']}/"
+                        f"{candidate_cfg['model']} failed: {e}"
+                    )
+                    continue
+
+            try:
+                async for chunk in stream:
+                    emitted = True
+                    yield chunk
+                return
+            except Exception as e:
+                last_error = e
+                if emitted:
+                    logger.error(
+                        f"[{request_id}] Alias chain stream: "
+                        f"{candidate_cfg['provider']}/{candidate_cfg['model']} "
+                        f"failed after output was emitted; not failing over "
+                        f"(#370): {e}"
+                    )
+                    raise
+                logger.warning(
+                    f"[{request_id}] Alias chain stream: {candidate_cfg['provider']}/"
+                    f"{candidate_cfg['model']} failed: {e}"
+                )
+                continue
+
+        logger.error(
+            f"[{request_id}] All candidates for alias '{alias_model}' failed."
+        )
+        if last_error:
+            raise last_error
+        raise HTTPException(
+            status_code=503, detail=f"All providers for alias '{alias_model}' failed"
+        )
+
     async def _route_request_inner(
         self, request: Dict[str, Any], request_id: str
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
         """Main routing entry point (inner)."""
         model_id = request.get("model", "")
-        self._reject_paid_model(model_id)
 
         # --- NEW: Alias Resolution & Chain Fallback Logic ---
         alias_candidates = self._resolve_alias(model_id)
@@ -2925,7 +3285,16 @@ class RouterCore:
                     # Recursively call route_request (but now with a resolved explicit model)
                     # We avoid infinite recursion because the new model id (e.g. "openai/gpt-4")
                     # won't match an alias key in the next pass.
-                    return await self.route_request(candidate_request, request_id)
+                    result = await self.route_request(candidate_request, request_id)
+
+                    if inspect.isasyncgen(result):
+                        # Streaming: the generator has not started, so provider
+                        # errors would surface after this loop returns. Hand the
+                        # chain to the wrapper so failover still happens.
+                        return self._alias_stream_with_fallback(
+                            request, request_id, model_id, alias_candidates, result
+                        )
+                    return result
 
                 except Exception as e:
                     last_error = e
@@ -2963,6 +3332,18 @@ class RouterCore:
         candidates = await self._get_candidates(model_id, requirements)
 
         if not candidates:
+            oversized = getattr(self, "_last_oversized", None) or []
+            if oversized:
+                provider, model, cap = max(oversized, key=lambda item: item[2])
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Request does not fit any provider context window for "
+                        f"model {model_id}: estimated "
+                        f"{requirements.min_context_tokens} input tokens; largest "
+                        f"cap {cap} ({provider}/{model})"
+                    ),
+                )
             raise HTTPException(
                 status_code=400,
                 detail=f"No suitable providers found for model: {model_id}",
@@ -2972,6 +3353,10 @@ class RouterCore:
         # Set GATEWAY_FORCE_TRY_COOLDOWN=true to ignore cooldown (try all)
         force_try_cooldown = os.getenv("GATEWAY_FORCE_TRY_COOLDOWN", "false").lower() == "true"
         available_candidates = []
+        # #1448: keep the reason for every dropped candidate. When the chain ends
+        # empty the caller otherwise gets a bare string and has to re-run the
+        # gate probes by hand to learn why nothing was usable.
+        rejected: List[Dict[str, str]] = []
         for candidate in candidates:
             metrics = self._get_metrics(candidate.provider, candidate.model)
             if not metrics.is_healthy():
@@ -2983,6 +3368,13 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} in cooldown"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "in cooldown",
+                        }
+                    )
                     continue
 
             # Check FREE_ONLY_MODE
@@ -2991,6 +3383,13 @@ class RouterCore:
                     candidate.provider, {}
                 )
                 if not provider_config.get("enabled", False):
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "provider disabled",
+                        }
+                    )
                     continue
 
                 # Check if provider has any free tier models
@@ -3000,13 +3399,36 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} not in free tier list"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "not in free-tier model list",
+                        }
+                    )
                     continue
 
             available_candidates.append(candidate)
 
         if not available_candidates:
+            # #1448: at WARNING, because this request is failing and the reason
+            # list is the only explanation that survives the request.
+            if rejected:
+                logger.warning(
+                    f"[{request_id}] No usable candidates for {model_id}: "
+                    + ", ".join(
+                        f"{r['provider']}/{r['model']} ({r['reason']})"
+                        for r in rejected[:10]
+                    )
+                    + (f" ... {len(rejected) - 10} more" if len(rejected) > 10 else "")
+                )
             raise HTTPException(
-                status_code=503, detail="No healthy providers available for the request"
+                status_code=503,
+                detail={
+                    "message": "No healthy providers available for the request",
+                    "model": model_id,
+                    "rejected": rejected[:20],
+                },
             )
 
         # Sort by success rate and latency
@@ -3045,6 +3467,11 @@ class RouterCore:
                 f"{type(_bump_exc).__name__}: {_bump_exc!r}"
             )
 
+        # #1413: the policy plan is filled in below, either by the smart-routing
+        # block (which already classified the request) or by its own classify
+        # pass when that stack is inert. None means "nothing to apply".
+        _policy_plan = None
+
         # ponytail: #481 smart-routing hook. Classify request -> pick chain via
         # ChainSelector (capability mask + tier floor + predicted E[time]).
         # ROUTER_ENABLED=1 reorders candidates; dry-run only logs X-Route-Chain.
@@ -3052,9 +3479,47 @@ class RouterCore:
             try:
                 _extract, _classify, _fmt = self._smart_fx
                 _features = _extract(request)
+                # Reuse the classification the smart stack just computed rather
+                # than classifying twice (#1413).
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, _features
+                )
                 _tier = _classify(
                     _features, header_override=request.get("x-route-tier")
                 )
+                # #479: per-task-class max_tokens budget ("speed guarantee").
+                # Computed whenever the smart-router stack is active; the
+                # outgoing request is mutated only in ROUTER_ENABLED mode
+                # (dry-run just logs X-Route-Max-Tokens). Never overrides an
+                # explicit client-supplied max_tokens.
+                try:
+                    from proxy_app.routing.token_budget import (
+                        apply_token_budget,
+                        FALLBACK_CONTEXT_LIMIT,
+                    )
+
+                    _caps = _load_provider_caps()
+                    _ctxs = [
+                        ((_caps.get(c.provider, {}) or {}).get("max_context_tokens", 0))
+                        for c in available_candidates
+                    ]
+                    _ctx_limit = max([x for x in _ctxs if x] or [FALLBACK_CONTEXT_LIMIT])
+                    _budget_hdr = apply_token_budget(
+                        request,
+                        _features,
+                        _ctx_limit,
+                        tier=int(_tier),
+                        budget_config=os.path.join(
+                            os.path.dirname(self.config_path), "token_budget.yaml"
+                        ),
+                        enabled=self._router_enabled,
+                    )
+                    if _budget_hdr:
+                        logger.info("[%s] X-Route-Max-Tokens: %s", request_id, _budget_hdr)
+                except Exception as _budget_exc:
+                    logger.debug(
+                        "[%s] token budget skipped: %s", request_id, _budget_exc
+                    )
                 _selector = self._smart_selectors.get(
                     request.get("model", ""), self._smart_default
                 )
@@ -3079,6 +3544,22 @@ class RouterCore:
                 )
                 _header = _fmt(_result, request.get("model", ""))
                 logger.info("[%s] X-Route-Chain: %s", request_id, _header)
+                if self._smart_log_decision is not None:
+                    try:
+                        self._smart_log_decision(
+                            _result,
+                            request.get("model", ""),
+                            _tier,
+                            request=request,
+                            request_id=request_id,
+                        )
+                    except Exception as _observe_exc:
+                        logger.debug(
+                            "[%s] smart routing observation skipped: %s: %s",
+                            request_id,
+                            type(_observe_exc).__name__,
+                            _observe_exc,
+                        )
                 if self._router_enabled and not _result.static_fallback:
                     _order = {
                         f"{c.provider}|{c.model}": i
@@ -3103,26 +3584,54 @@ class RouterCore:
                     _smart_exc,
                 )
 
-        # Record the decision before dispatch so a streaming response can carry
-        # the header, and so a timeout still leaves a trace of what was chosen.
-        _first = available_candidates[0]
-        self.record_decision(
-            request_id,
-            alias=model_id if model_id in self.virtual_models else "",
-            provider=_first.provider,
-            model=_first.model,
-            tier=self._tier_of(_first.provider),
-            attempt=0,
-            fallbacks=0,
-            reason="selected",
-        )
+        # #1413: apply the policy ordering. A no-op unless L4_POLICY_DISPATCH is
+        # on and the policy names a candidate that already survived health,
+        # quota and cooldown filtering above - the hook never adds a provider.
+        if _policy_plan is None and self._smart_fx is None:
+            try:
+                from proxy_app.routing.request_features import (
+                    extract_request_features,
+                )
+
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, extract_request_features(request)
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
+                )
+        if _policy_plan is not None and _policy_plan.changed:
+            try:
+                from proxy_app.routing.policy_dispatch import apply_plan
+
+                available_candidates = apply_plan(available_candidates, _policy_plan)
+                _policy_md = _policy_plan.metadata()
+                _lp = request.get("litellm_params")
+                if isinstance(_lp, dict) and isinstance(_lp.get("metadata"), dict):
+                    _lp["metadata"].update(_policy_md)
+                logger.info(
+                    "[%s] policy dispatch: category=%s target=%s resolved=%s",
+                    request_id,
+                    _policy_plan.category,
+                    _policy_plan.policy_target,
+                    _policy_plan.resolved_target,
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
+                )
 
         if requirements.streaming:
             return self._stream_with_fallback(available_candidates, request, request_id)
 
         # Try candidates in order
         last_error = None
-        _fallback_count = 0
         for i, candidate in enumerate(available_candidates):
             try:
                 # Check if search augmentation needed
@@ -3155,34 +3664,10 @@ class RouterCore:
                     candidate, request, request_id
                 )
 
-                # Handle truncated responses (finish_reason='length') with continuation
-                if not request.get("stream"):
-                    response = await self._handle_truncated_response(
-                        response, request, request_id
-                    )
-
-                try:
-                    headers = None
-                    if isinstance(response, dict):
-                        headers = response.get("_response_headers")
-                    self._ledger().observe_headers(
-                        candidate.provider, candidate.model, headers
-                    )
-                    self._ledger().record_ok(candidate.provider, candidate.model)
-                except Exception as _ledger_exc:
-                    logger.debug(f"quota ledger success record failed: {_ledger_exc}")
-
-                self.record_decision(
-                    request_id,
-                    alias=model_id if model_id in self.virtual_models else "",
-                    provider=candidate.provider,
-                    model=candidate.model,
-                    tier=self._tier_of(candidate.provider),
-                    attempt=0,
-                    fallbacks=_fallback_count,
-                    reason="ok" if _fallback_count == 0 else "fallback",
-                )
-
+                # #373: return the response as-is. Auto-continuation used to
+                # replace a truncated response (dropping its id, usage and tool
+                # calls) with a second call's output. Clients can handle
+                # finish_reason="length" themselves.
                 return response
 
             except Exception as e:
@@ -3206,7 +3691,6 @@ class RouterCore:
                     logger.warning(
                         f"[{request_id}] Auth error for {candidate.provider}/{candidate.model} - trying next provider"
                     )
-                    _fallback_count += 1
                     continue
 
                 if error_category == ErrorCategory.INVALID_REQUEST:
@@ -3234,63 +3718,6 @@ class RouterCore:
                 status_code=503, detail="All provider candidates failed"
             )
 
-    async def _handle_truncated_response(
-        self,
-        response: Dict[str, Any],
-        original_request: Dict[str, Any],
-        request_id: str,
-        max_depth: int = 1,
-    ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
-        """Detect finish_reason == 'length' and auto-continue up to max_depth."""
-
-        if not isinstance(response, dict):
-            return response
-
-        depth = original_request.get("_continuation_depth", 0)
-        if depth >= max_depth:
-            return response
-
-        choices = response.get("choices", [])
-        if not choices:
-            return response
-
-        finish_reason = choices[0].get("finish_reason")
-        if finish_reason != "length":
-            return response
-
-        message = choices[0].get("message") or {}
-        assistant_content = message.get("content")
-        if not assistant_content:
-            return response
-
-        # Skip auto-continuation for very short max_tokens (likely intentional short response)
-        requested_max_tokens = original_request.get("max_tokens", 0)
-        if requested_max_tokens > 0 and requested_max_tokens <= 50:
-            logger.info(
-                f"[{request_id}] finish_reason=length but max_tokens={requested_max_tokens} too low; skipping auto-continuation"
-            )
-            return response
-
-        # Build continuation request
-        new_messages = list(original_request.get("messages", []))
-        new_messages.append({"role": "assistant", "content": assistant_content})
-        new_messages.append(
-            {
-                "role": "user",
-                "content": "Continue exactly where you left off; do not repeat content.",
-            }
-        )
-
-        continuation_request = dict(original_request)
-        continuation_request["messages"] = new_messages
-        continuation_request["_continuation_depth"] = depth + 1
-
-        logger.info(
-            f"[{request_id}] finish_reason=length detected; issuing continuation #{depth + 1}"
-        )
-
-        return await self.route_request(continuation_request, request_id)
-
     def get_model_list(self) -> List[Dict[str, Any]]:
         """Get list of available models for /v1/models endpoint."""
         models = []
@@ -3317,12 +3744,8 @@ class RouterCore:
 
             free_models = provider_config.get("free_tier_models", [])
             for model in free_models:
-                # The previous guard compared ``model`` against the list it was
-                # iterated from, so it could never fail. Ask the tier policy.
-                if self.free_only_mode:
-                    allowed, _why = self._free_policy_verdict(provider_name, model)
-                    if not allowed:
-                        continue
+                if self.free_only_mode and model not in free_models:
+                    continue
 
                 models.append(
                     {

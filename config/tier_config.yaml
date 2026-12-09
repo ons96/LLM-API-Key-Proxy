@@ -1,3 +1,8 @@
+# DEPRECATED FOR new-api ORDERING (2026-12-01): the U-formula below is
+# latency-dominant (a 7x faster weak model wins) and has no context or
+# rate-limit input. It stays valid for the litellm gateway only.
+# Current ordering rules: ~/CodingProjects/newapi-ranking-rules.md
+# Implementation: ~/CodingProjects/llm-provider-manager/scripts/rank_newapi_channels.py
 # Per-virtual-model U-formula tuning.
 # U = A * (I^w / (C_opp * T)) where A = adequacy binary (I >= I_floor).
 #
