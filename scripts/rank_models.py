@@ -470,7 +470,10 @@ def rank_chain(
         c_opp = compute_opportunity_cost(provider, categories)
 
         # Cost ceiling: reject candidates exceeding max C_opp before scoring.
-        if loop_policy and loop_policy.cost_ceiling_enabled:
+        # Skipped when the provider category set is empty: compute_opportunity_cost
+        # returns C_OPP_CAP for every unknown provider, so a ceiling would exclude
+        # the whole chain and silently empty it (#1441).
+        if loop_policy and loop_policy.cost_ceiling_enabled and categories:
             ceiling = loop_policy.get_cost_ceiling(virtual_model)
             if c_opp > ceiling:
                 logger.debug(

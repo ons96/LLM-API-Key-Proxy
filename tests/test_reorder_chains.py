@@ -376,6 +376,214 @@ class TestReorderConfig(unittest.TestCase):
         self.assertIn("last_reorder_stats", config["metadata"])
         self.assertEqual(config["metadata"]["last_reorder_stats"]["total_models"], 1)
 
+    def test_empty_ranking_preserves_chain(self):
+        """A ranking that drops every entry must not empty the chain (#1441)."""
+        _make_config(
+            self.config_path,
+            {
+                "chat-fast": {
+                    "description": "test",
+                    "fallback_chain": [
+                        {"provider": "a", "model": "1", "priority": 1},
+                        {"provider": "b", "model": "2", "priority": 2},
+                    ],
+                }
+            },
+        )
+        _make_telemetry_db(self.db_path, [])
+        rm = reorder_chains._get_rank_models()
+        original = rm.rank_chain
+        rm.rank_chain = lambda *a, **k: ([], [])
+        try:
+            total, reordered, log = reorder_config(
+                self.config_path,
+                str(self.db_path),
+                window_h=24,
+                min_samples=5,
+                max_tps=3000.0,
+                max_ttft_ms=30000.0,
+                dry_run=False,
+                use_u_formula=True,
+            )
+        finally:
+            rm.rank_chain = original
+        import yaml
+        with self.config_path.open() as f:
+            config = yaml.safe_load(f)
+        chain = config["virtual_models"]["chat-fast"]["fallback_chain"]
+        self.assertEqual(reordered, 0)
+        self.assertEqual(len(chain), 2, f"chain was emptied: {chain}")
+        self.assertTrue(any("REFUSED" in line for line in log))
+
+    def test_foreign_canary_does_not_block(self):
+        """A canary for a different config must not block this config (#1441)."""
+        _make_config(
+            self.config_path,
+            {
+                "chat-fast": {
+                    "description": "test",
+                    "fallback_chain": [
+                        {"provider": "a", "model": "1", "priority": 1},
+                    ],
+                }
+            },
+        )
+        _make_telemetry_db(self.db_path, [])
+        import canary as canary_mod
+        state_path = Path(self.tmpdir) / "canary_state.json"
+        canary_mod.save_canary_state(
+            canary_mod.CanaryState(
+                active=True,
+                config_file="/elsewhere/virtual_models.yaml",
+                backup_file="/elsewhere/virtual_models.yaml.bak-1",
+                deployed_at=time.time(),
+                window_minutes=30,
+                baseline={"total_requests": 10},
+                min_samples=50,
+            ),
+            state_path,
+        )
+        total, reordered, log = reorder_config(
+            self.config_path,
+            str(self.db_path),
+            window_h=24,
+            min_samples=5,
+            max_tps=3000.0,
+            max_ttft_ms=30000.0,
+            dry_run=False,
+            canary_state_path=state_path,
+        )
+        self.assertEqual(total, 1, f"foreign canary blocked reorder: {log}")
+
+    def test_own_canary_blocks_reorder(self):
+        """A canary deployed for this config still blocks reordering it."""
+        _make_config(
+            self.config_path,
+            {
+                "chat-fast": {
+                    "description": "test",
+                    "fallback_chain": [
+                        {"provider": "a", "model": "1", "priority": 1},
+                    ],
+                }
+            },
+        )
+        _make_telemetry_db(self.db_path, [])
+        import canary as canary_mod
+        state_path = Path(self.tmpdir) / "canary_state.json"
+        canary_mod.save_canary_state(
+            canary_mod.CanaryState(
+                active=True,
+                config_file=str(self.config_path),
+                backup_file=str(self.config_path) + ".bak-1",
+                deployed_at=time.time(),
+                window_minutes=30,
+                baseline={"total_requests": 10},
+                min_samples=50,
+            ),
+            state_path,
+        )
+        total, reordered, log = reorder_config(
+            self.config_path,
+            str(self.db_path),
+            window_h=24,
+            min_samples=5,
+            max_tps=3000.0,
+            max_ttft_ms=30000.0,
+            dry_run=False,
+            canary_state_path=state_path,
+        )
+        self.assertEqual(total, 0)
+        self.assertEqual(reordered, 0)
+
+    def test_unknown_categories_do_not_empty_chain(self):
+        """Missing provider DB must not starve the cost ceiling (#1441)."""
+        _make_config(
+            self.config_path,
+            {
+                "chat-fast": {
+                    "description": "test",
+                    "fallback_chain": [
+                        {"provider": "a", "model": "1", "priority": 1},
+                        {"provider": "b", "model": "2", "priority": 2},
+                    ],
+                }
+            },
+        )
+        _make_telemetry_db(self.db_path, [])
+        policy_path = Path(self.tmpdir) / "loop_policy.yaml"
+        policy_path.write_text(
+            "cost_ceiling:\n"
+            "  enabled: true\n"
+            "  max_c_opp: 10.0\n"
+            "canary:\n"
+            "  enabled: false\n"
+        )
+        total, reordered, log = reorder_config(
+            self.config_path,
+            str(self.db_path),
+            window_h=24,
+            min_samples=5,
+            max_tps=3000.0,
+            max_ttft_ms=30000.0,
+            dry_run=False,
+            use_u_formula=True,
+            loop_policy_path=policy_path,
+            canary_state_path=Path(self.tmpdir) / "canary_state.json",
+        )
+        import yaml
+        with self.config_path.open() as f:
+            config = yaml.safe_load(f)
+        chain = config["virtual_models"]["chat-fast"]["fallback_chain"]
+        self.assertEqual(len(chain), 2, f"chain emptied by cost ceiling: {chain}")
+
+
+class TestCanaryScope(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="canary_scope_")
+        self.state_path = Path(self.tmpdir) / "canary_state.json"
+        self.db_path = Path(self.tmpdir) / "telemetry.db"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _active(self, config_file):
+        import canary as canary_mod
+        canary_mod.save_canary_state(
+            canary_mod.CanaryState(
+                active=True,
+                config_file=config_file,
+                backup_file=config_file + ".bak-1",
+                deployed_at=time.time(),
+                window_minutes=30,
+                baseline={"total_requests": 10},
+                min_samples=50,
+            ),
+            self.state_path,
+        )
+        return canary_mod
+
+    def test_foreign_config_ignored(self):
+        canary_mod = self._active("/elsewhere/virtual_models.yaml")
+        state, reason = canary_mod.check_canary(
+            self.db_path, self.state_path, config_file="config/virtual_models.yaml"
+        )
+        self.assertFalse(state.active)
+        self.assertIsNone(reason)
+
+    def test_matching_config_still_blocks(self):
+        canary_mod = self._active("config/virtual_models.yaml")
+        state, reason = canary_mod.check_canary(
+            self.db_path, self.state_path, config_file="config/virtual_models.yaml"
+        )
+        self.assertTrue(state.active)
+        self.assertIsNone(reason)
+
+    def test_no_config_argument_keeps_legacy_behaviour(self):
+        canary_mod = self._active("/elsewhere/virtual_models.yaml")
+        state, _ = canary_mod.check_canary(self.db_path, self.state_path)
+        self.assertTrue(state.active)
+
 
 class TestLoadTelemetry(unittest.TestCase):
     def setUp(self):
