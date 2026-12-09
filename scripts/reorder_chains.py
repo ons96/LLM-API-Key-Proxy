@@ -33,9 +33,10 @@ Usage:
                                       [--dry-run] [--verbose]
 
 Exit codes:
-    0 = success (or dry-run)
-    1 = config/telemetry error
+    0 = success, or dry-run (dry-run never writes)
+    1 = config file not found
     2 = no reorder needed (all chains already optimal)
+    3 = refused to write: too many virtual models produced an empty chain
 
 Refs: task-board #195, #194. Depends on #196 (PenaltyStore), #163 (telemetry).
 """
