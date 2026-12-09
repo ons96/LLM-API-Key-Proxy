@@ -2,8 +2,12 @@
 """Immutable verifier (#1422).
 
 The verifier is the authority for "does this change pass?". It runs three
-pinned stages:
+pinned stages, after checking that the stages still answer the question they
+were pinned to:
 
+0. the golden input pin (``scripts/golden_lock.py``) - a golden input that
+   changed without its SHA-256 pin changing in the same commit fails before any
+   test runs (#1459),
 1. the existing pytest suite (the same modules CI already gates on),
 2. the golden routing replay (``scripts/replay_routing.py``),
 3. the quality-floor check (``scripts/quality_floor.py``).
@@ -105,6 +109,13 @@ def main(argv: List[str]) -> int:
     print(f"verifier: virtual models config {config}", flush=True)
 
     failures = []
+    pin_code = run_stage(
+        "golden pin",
+        [sys.executable, str(REPO_ROOT / "scripts" / "golden_lock.py")],
+    )
+    if pin_code != 0:
+        failures.append(f"golden pin exited {pin_code}")
+
     pytest_code = run_stage(
         "pytest",
         [sys.executable, "-m", "pytest", "-q", *pytest_targets],

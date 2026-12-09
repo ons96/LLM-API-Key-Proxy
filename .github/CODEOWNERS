@@ -48,6 +48,7 @@
 /scripts/replay_routing.py              @ons96 @extrasunafraid184
 /scripts/replay_policy.py               @ons96 @extrasunafraid184
 /scripts/golden/                        @ons96 @extrasunafraid184
+/scripts/golden_lock.py                 @ons96 @extrasunafraid184
 /scripts/quality_floor.py               @ons96 @extrasunafraid184
 /scripts/verify.py                      @ons96 @extrasunafraid184
 /scripts/check_protected_paths.py       @ons96 @extrasunafraid184

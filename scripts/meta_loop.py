@@ -46,6 +46,11 @@ DEFAULT_CONFIG = REPO_ROOT / "config" / "virtual_models.yaml"
 DEFAULT_ROUTER_CONFIG = REPO_ROOT / "config" / "router_config.yaml"
 STATE_DIR = REPO_ROOT / "config" / "meta_loop"
 
+# The scorecard is only comparable with another scorecard produced against the
+# same golden pins, so every card carries the version (#1459).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from golden_lock import evaluator_version  # noqa: E402
+
 MIN_SAMPLES = int(os.getenv("META_LOOP_MIN_SAMPLES", "5"))
 LOOKBACK_HOURS = int(os.getenv("META_LOOP_LOOKBACK_HOURS", "24"))
 # Hard cost ceiling (#1424), USD per blended million tokens. A candidate whose
@@ -517,6 +522,7 @@ def aggregate(
     fallback_requests = sum(1 for count in attempts.values() if count > 1)
     scorecard = {
         "generated_at": _now_iso(),
+        "evaluator_version": evaluator_version(),
         "lookback_hours": LOOKBACK_HOURS,
         "min_samples": MIN_SAMPLES,
         "source": source,
@@ -553,6 +559,7 @@ def render_scorecard_markdown(scorecard: Dict[str, Any]) -> str:
         "# Meta-loop scorecard",
         "",
         f"- generated_at: {scorecard.get('generated_at')}",
+        f"- evaluator_version: {scorecard.get('evaluator_version')}",
         f"- source: {scorecard.get('source')}",
         f"- total_samples: {scorecard.get('total_samples')}",
         f"- min_samples: {scorecard.get('min_samples')}",
