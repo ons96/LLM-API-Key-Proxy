@@ -1312,6 +1312,12 @@ class RouterCore:
             logger.debug(f"Credit check failed (non-fatal, treating as available): {exc}")
             return True
 
+    def _ledger(self):
+        """Process-wide quota ledger (lazy; degrades to a no-op if unusable)."""
+        from proxy_app.routing import quota_ledger
+
+        return quota_ledger.get_ledger()
+
     async def _check_conditions(
         self, candidate_cfg: Dict[str, Any], provider: str, model: str
     ) -> bool:
@@ -1324,6 +1330,14 @@ class RouterCore:
             and not api_keys
         ):
             logger.info("Skipping %s/%s: API key unavailable", provider, model)
+            return False
+
+        # Quota ledger: a provider whose allowance was already reported spent
+        # stays out of the candidate list until its reset, instead of being
+        # rediscovered with another doomed attempt (task-board #1470).
+        decision = self._ledger().decide(provider, model)
+        if decision.should_fallback:
+            logger.info(f"Skipping {provider}/{model}: {decision.reason}")
             return False
 
         limits = self._compute_rate_limits(provider, model, candidate_cfg)
@@ -2189,6 +2203,15 @@ class RouterCore:
             metrics = self._get_metrics(provider, model)
             if not multi_key:
                 metrics.cooldown_until = time.time() + float(retry_after or 0.5)
+            # Only a real usage cap goes in the ledger. A bare 429 is a
+            # throttle: recording it as exhaustion would drop a merely busy
+            # provider for the rest of the day (#378, #1470).
+            if reason == REASON_USAGE_CAP:
+                self._ledger().record_429(
+                    provider,
+                    model,
+                    retry_after_s=float(retry_after) if retry_after else None,
+                )
         elif error_category == ErrorCategory.AUTH_ERROR:
             metrics = self._get_metrics(provider, model)
             metrics.cooldown_until = time.time() + 60  # Auth errors take longer to fix
