@@ -1,0 +1,408 @@
+# Model Identity Mapping for Smart Routing (#1443)
+#
+# Maps gateway (provider, model) pairs to actual upstream (provider, model) pairs.
+# Gateway providers (freetheai, blaze-free, futureppo, etc.) are proxies that
+# forward to real upstreams. The adapter layer sets custom_llm_provider="openai"
+# for all of them, making concrete_provider in telemetry useless.
+#
+# This config defines:
+# - prefix_map: gateway model prefix -> upstream provider (e.g., "bbl/" -> "google")
+# - explicit_map: list of exact gateway (provider, model) -> upstream (provider, model) mappings
+
+prefix_map:
+  # freetheai prefixes
+  "bbl/": "google"           # bbl/gemini-*, bbl/gpt-* -> Google / OpenAI
+  "glm/": "z-ai"             # glm/glm-* -> Z.ai GLM
+  "min/": "minimax"          # min/minimax-* -> MiniMax
+  "olm/": "deepseek"         # olm/deepseek-*, olm/kimi-* -> DeepSeek / Moonshot
+  "opc/": "deepseek"         # opc/deepseek-* -> DeepSeek
+  "z-ai/": "z-ai"            # z-ai/glm-* -> Z.ai
+
+  # Standard upstream prefixes (pass-through)
+  "meta-llama/": "meta"
+  "meta/": "meta"
+  "microsoft/": "microsoft"
+  "google/": "google"
+  "openai/": "openai"
+  "anthropic/": "anthropic"
+  "mistral/": "mistral"
+  "cohere/": "cohere"
+  "together/": "together"
+  "nvidia/": "nvidia"
+  "cerebras/": "cerebras"
+  "groq/": "groq"
+  "x-ai/": "x-ai"
+  "arcee-ai/": "arcee-ai"
+  "stepfun/": "stepfun"
+  "minimax/": "minimax"
+  "deepseek-ai/": "deepseek"
+  "qwen/": "qwen"
+  "alibaba/": "alibaba"
+  "baichuan/": "baichuan"
+  "internlm/": "internlm"
+  "moonshot/": "moonshot"
+  "kimi/": "moonshot"
+  "yi/": "yi"
+  "baidu/": "baidu"
+  "thudm/": "thudm"
+  "zhipu/": "zhipu"
+
+  # Additional gateway-specific prefixes
+  "kilo/": "kilo"
+  "tokenrouter/": "tokenrouter"
+  "pooled/": "pooled"
+  "iamhc/": "iamhc"
+  "koyeb/": "koyeb"
+  "zenllm/": "zenllm"
+  "freemodel/": "freemodel"
+
+# Explicit mappings for models that don't follow prefix convention
+# Each entry: {gateway_provider, gateway_model, upstream_provider, upstream_model}
+explicit_map:
+  # blaze-free models without clear prefix
+  - gateway_provider: "blaze-free"
+    gateway_model: "qwen3.7-plus-official"
+    upstream_provider: "qwen"
+    upstream_model: "qwen3.7-plus"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "MiniMax-M3-official"
+    upstream_provider: "minimax"
+    upstream_model: "MiniMax-M3"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "glm-5.2-china"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-5.2"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "gemini-2.5-flash-lite"
+    upstream_provider: "google"
+    upstream_model: "gemini-2.5-flash-lite"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "gemini-3.5-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.5-flash"
+
+  # futureppo models
+  - gateway_provider: "futureppo"
+    gateway_model: "kimi-k2.6"
+    upstream_provider: "moonshot"
+    upstream_model: "kimi-k2.6"
+
+  - gateway_provider: "futureppo"
+    gateway_model: "gemini-3.5-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.5-flash"
+
+  - gateway_provider: "futureppo"
+    gateway_model: "qwen3.7-max-t"
+    upstream_provider: "qwen"
+    upstream_model: "qwen3.7-max"
+
+  # tokenrouter
+  - gateway_provider: "tokenrouter"
+    gateway_model: "MiniMax-M3"
+    upstream_provider: "minimax"
+    upstream_model: "MiniMax-M3"
+
+  # pooled
+  - gateway_provider: "pooled"
+    gateway_model: "MiniMax-M3-Official"
+    upstream_provider: "minimax"
+    upstream_model: "MiniMax-M3"
+
+  - gateway_provider: "pooled"
+    gateway_model: "z-ai/glm-5.1-slow"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-5.1"
+
+  # kilocode
+  - gateway_provider: "kilocode"
+    gateway_model: "stepfun/step-3.7-flash:free"
+    upstream_provider: "stepfun"
+    upstream_model: "step-3.7-flash"
+
+  - gateway_provider: "kilocode"
+    gateway_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    upstream_provider: "nvidia"
+    upstream_model: "nemotron-3-nano-omni-30b-a3b-reasoning"
+
+  - gateway_provider: "kilocode"
+    gateway_model: "poolside/laguna-m.1:free"
+    upstream_provider: "poolside"
+    upstream_model: "laguna-m.1"
+
+  # iamhc
+  - gateway_provider: "iamhc"
+    gateway_model: "Kimi-K2.6"
+    upstream_provider: "moonshot"
+    upstream_model: "kimi-k2.6"
+
+  # koyeb-new
+  - gateway_provider: "koyeb-new"
+    gateway_model: "kimi-k2.6"
+    upstream_provider: "moonshot"
+    upstream_model: "kimi-k2.6"
+
+  # freemodel
+  - gateway_provider: "freemodel"
+    gateway_model: "gpt-5.5"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.5"
+
+  - gateway_provider: "freemodel"
+    gateway_model: "gpt-5.4"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.4"
+
+  - gateway_provider: "freemodel"
+    gateway_model: "gpt-5.4-mini"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.4-mini"
+
+  - gateway_provider: "freemodel"
+    gateway_model: "gpt-5.3-codex"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.3-codex"
+
+  # freemodel-anthropic
+  - gateway_provider: "freemodel-anthropic"
+    gateway_model: "claude-opus-4-7"
+    upstream_provider: "anthropic"
+    upstream_model: "claude-opus-4-7"
+
+  - gateway_provider: "freemodel-anthropic"
+    gateway_model: "claude-sonnet-4-6"
+    upstream_provider: "anthropic"
+    upstream_model: "claude-sonnet-4-6"
+
+  - gateway_provider: "freemodel-anthropic"
+    gateway_model: "claude-opus-4-6"
+    upstream_provider: "anthropic"
+    upstream_model: "claude-opus-4-6"
+
+  - gateway_provider: "freemodel-anthropic"
+    gateway_model: "claude-haiku-4-5-20251001"
+    upstream_provider: "anthropic"
+    upstream_model: "claude-haiku-4-5-20251001"
+
+  # aihubmix
+  - gateway_provider: "aihubmix"
+    gateway_model: "coding-glm-5-free"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-5"
+
+  - gateway_provider: "aihubmix"
+    gateway_model: "glm-4-flash"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-4-flash"
+
+  - gateway_provider: "aihubmix"
+    gateway_model: "glm-4.7-free"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-4.7"
+
+  # blaze-free additional models
+  - gateway_provider: "blaze-free"
+    gateway_model: "MiniMax-M2.5-official"
+    upstream_provider: "minimax"
+    upstream_model: "MiniMax-M2.5"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "MiniMax-M2.7-official"
+    upstream_provider: "minimax"
+    upstream_model: "MiniMax-M2.7"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "gemini-2.5-flash-lite-rp"
+    upstream_provider: "google"
+    upstream_model: "gemini-2.5-flash-lite"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "glm-4.7-china"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-4.7"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "glm-5.1-china"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-5.1"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "glm-5.1-slow"
+    upstream_provider: "z-ai"
+    upstream_model: "glm-5.1"
+
+  - gateway_provider: "blaze-free"
+    gateway_model: "qwen3.6-plus"
+    upstream_provider: "qwen"
+    upstream_model: "qwen3.6-plus"
+
+  # g4f variants
+  - gateway_provider: "g4f_gemini"
+    gateway_model: "gemini-2.5-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-2.5-flash"
+
+  - gateway_provider: "g4f_gemini"
+    gateway_model: "gemini-2.5-pro"
+    upstream_provider: "google"
+    upstream_model: "gemini-2.5-pro"
+
+  - gateway_provider: "g4f_groq"
+    gateway_model: "llama-3.1-8b-instruct"
+    upstream_provider: "groq"
+    upstream_model: "llama-3.1-8b-instant"
+
+  - gateway_provider: "g4f_groq"
+    gateway_model: "llama-3.3-70b-versatile"
+    upstream_provider: "groq"
+    upstream_model: "llama-3.3-70b-versatile"
+
+  # kilocode additional
+  - gateway_provider: "kilocode"
+    gateway_model: "kilo-auto/free"
+    upstream_provider: "kilo"
+    upstream_model: "auto-free"
+
+  - gateway_provider: "kilocode"
+    gateway_model: "poolside/laguna-xs.2:free"
+    upstream_provider: "poolside"
+    upstream_model: "laguna-xs.2"
+
+  # pooled additional
+  - gateway_provider: "pooled"
+    gateway_model: "qwen3.7-max-official"
+    upstream_provider: "qwen"
+    upstream_model: "qwen3.7-max"
+
+  # supacoder
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5-codex"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5-codex"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.1-codex"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.1-codex"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.1-codex-max"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.1-codex-max"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.1-codex-mini"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.1-codex-mini"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.2"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.2"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.2-codex"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.2-codex"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.3-codex"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.3-codex"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.4"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.4"
+
+  - gateway_provider: "supacoder"
+    gateway_model: "gpt-5.4-mini"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.4-mini"
+
+  # zenllm-free
+  - gateway_provider: "zenllm-free"
+    gateway_model: "free/claude-opus-4.8"
+    upstream_provider: "anthropic"
+    upstream_model: "claude-opus-4.8"
+
+  - gateway_provider: "zenllm-free"
+    gateway_model: "free/gemini-3.1-pro"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.1-pro"
+
+  - gateway_provider: "zenllm-free"
+    gateway_model: "free/gpt-5.5"
+    upstream_provider: "openai"
+    upstream_model: "gpt-5.5"
+
+  # antigravity (gateway -> Google Gemini)
+  - gateway_provider: "antigravity"
+    gateway_model: "gemini-3-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-flash"
+
+  - gateway_provider: "antigravity"
+    gateway_model: "gemini-3-pro"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-pro"
+
+  - gateway_provider: "antigravity"
+    gateway_model: "gemini-3.1-pro"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.1-pro"
+
+  # cliproxyapi (local proxy -> various upstreams)
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "coder-model"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-pro-preview"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-2.5-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-2.5-flash"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3-flash"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-flash"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3-pro-high"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-pro"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3-pro-low"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-pro"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3-pro-preview"
+    upstream_provider: "google"
+    upstream_model: "gemini-3-pro-preview"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3.1-pro-low"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.1-pro"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gemini-3.1-pro-preview"
+    upstream_provider: "google"
+    upstream_model: "gemini-3.1-pro-preview"
+
+  - gateway_provider: "cliproxyapi"
+    gateway_model: "gpt-oss-120b-medium"
+    upstream_provider: "openai"
+    upstream_model: "gpt-oss-120b"
