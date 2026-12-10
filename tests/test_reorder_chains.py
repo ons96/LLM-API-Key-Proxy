@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 from unittest import mock
 
+import pytest
+
 # Make scripts/ importable
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
@@ -54,6 +56,7 @@ from reorder_chains import (  # type: ignore
 
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 import rank_models  # type: ignore  # noqa: E402
+import canary  # noqa: E402
 
 
 def _make_telemetry_db(db_path: Path, rows: List[Dict]) -> None:
@@ -662,3 +665,72 @@ class TestEmptyChainGuards(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------- canary wiring (#1424)
+
+
+def test_canary_policy_is_read_from_loop_policy(tmp_path: Path) -> None:
+    policy_path = tmp_path / "loop_policy.yaml"
+    policy_path.write_text(
+        "canary:\n"
+        "  enabled: true\n"
+        "  window_minutes: 45\n"
+        "  min_samples: 7\n"
+        "  thresholds:\n"
+        "    fallback_rate_increase: 0.2\n"
+        "    error_rate_increase: 0.3\n"
+    )
+
+    policy = reorder_chains.load_canary_policy(policy_path)
+
+    assert policy["enabled"] is True
+    assert policy["window_minutes"] == 45
+    assert policy["min_samples"] == 7
+    assert policy["fallback_rate_threshold"] == pytest.approx(0.2)
+    assert policy["error_rate_threshold"] == pytest.approx(0.3)
+
+
+def test_canary_policy_can_be_disabled(tmp_path: Path) -> None:
+    policy_path = tmp_path / "loop_policy.yaml"
+    policy_path.write_text("canary:\n  enabled: false\n")
+
+    assert reorder_chains.load_canary_policy(policy_path)["enabled"] is False
+
+
+def test_canary_policy_falls_back_when_the_file_is_missing(tmp_path: Path) -> None:
+    policy = reorder_chains.load_canary_policy(tmp_path / "nope.yaml")
+
+    assert policy["enabled"] is True
+    assert policy["window_minutes"] == reorder_chains.CANARY_WINDOW_MINUTES
+
+
+def test_reorder_records_a_canary_window_after_the_write(tmp_path: Path) -> None:
+    config = tmp_path / "virtual_models.yaml"
+    config.write_text(
+        "virtual_models:\n"
+        "  chat-fast:\n"
+        "    fallback_chain:\n"
+        "      - provider: a\n"
+        "        model: one\n"
+        "        priority: 1\n"
+        "      - provider: b\n"
+        "        model: two\n"
+        "        priority: 2\n"
+    )
+    state_path = tmp_path / "canary_state.json"
+
+    reorder_chains.reorder_config(
+        config_path=config,
+        telemetry_db=str(tmp_path / "absent.db"),
+        window_h=24,
+        min_samples=5,
+        max_tps=3000.0,
+        max_ttft_ms=30000.0,
+        canary_state=state_path,
+    )
+
+    loaded = canary.load_canary_state(state_path)
+    assert loaded.active is True
+    assert Path(loaded.config_file) == config
+    assert Path(loaded.backup_file).exists()

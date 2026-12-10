@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timezone
+import time
 
 import pytest
 
-from quota_ledger import QuotaLedger, Route
+from quota_ledger import QuotaLedger, Route, cost_or_none
 
 
 def route(**changes):
@@ -146,3 +148,251 @@ def test_free_classes_and_zero_customer_price_for_credits():
 def test_invalid_route_metadata(changes):
     with pytest.raises(ValueError):
         route(**changes)
+
+
+def test_client_verdict_is_the_only_success_evidence():
+    ledger = QuotaLedger()
+    candidate = route()
+    ledger.configure(candidate)
+    assert ledger.evidence(candidate, "chat")[:2] == (2, 2)
+
+    identity = reserve(ledger, candidate, now=1000)
+    ledger.start(identity, now=1000)
+    ledger.finish(identity, candidate, success=True, latency_ms=5, now=1001)
+    # A clean 200 with no client verdict is neither a success nor a failure.
+    assert ledger.evidence(candidate, "chat")[:2] == (2, 2)
+    assert ledger.decision(identity)["verdict"] is None
+
+    with pytest.raises(ValueError, match="unsupported verdict"):
+        ledger.grade_attempt(identity, True, "looks fine")
+    with pytest.raises(ValueError, match="grade must be false"):
+        ledger.grade_attempt(identity, True, "unknown")
+    with pytest.raises(ValueError, match="requires grade true"):
+        ledger.grade_attempt(identity, False, "pass")
+
+    ledger.grade_attempt(identity, True, "pass")
+    assert ledger.evidence(candidate, "chat")[:2] == (3, 2)
+    assert ledger.decision(identity)["verdict"] == "pass"
+    with pytest.raises(ValueError, match="already graded"):
+        ledger.grade_attempt(identity, False, "fail_test")
+
+    failed = reserve(ledger, candidate, now=2000)
+    ledger.start(failed, now=2000)
+    ledger.finish(failed, candidate, success=False, latency_ms=5,
+                  error_class="timeout", now=2001)
+    assert ledger.evidence(candidate, "chat")[:2] == (3, 3)
+    with pytest.raises(ValueError, match="not complete"):
+        ledger.grade_attempt(failed, False, "timeout")
+
+    pending = reserve(ledger, candidate, now=4000)
+    ledger.start(pending, now=4000)
+    with pytest.raises(ValueError, match="not complete"):
+        ledger.grade_attempt(pending, True, "pass")
+    with pytest.raises(ValueError, match="unknown attempt_id"):
+        ledger.grade_attempt("0" * 32, True, "pass")
+    ledger.close()
+
+
+def test_unknown_verdict_closes_attempt_without_moving_priors():
+    """No oracle is not evidence of failure: `unknown` must not inflate beta."""
+    ledger = QuotaLedger()
+    candidate = route()
+    ledger.configure(candidate)
+    identity = reserve(ledger, candidate, now=1000)
+    ledger.start(identity, now=1000)
+    ledger.finish(identity, candidate, success=True, latency_ms=5, now=1001)
+    assert ledger.evidence(candidate, "chat")[:2] == (2, 2)
+
+    ledger.grade_attempt(identity, False, "unknown")
+
+    # Neither alpha nor beta moves, but the attempt is closed and cannot be
+    # regraded into a pass later.
+    assert ledger.evidence(candidate, "chat")[:2] == (2, 2)
+    decision = ledger.decision(identity)
+    assert decision["verdict"] == "unknown"
+    assert decision["quality"] is None
+    with pytest.raises(ValueError, match="already graded"):
+        ledger.grade_attempt(identity, True, "pass")
+    ledger.close()
+
+
+def test_credit_renewal_is_a_closed_enum():
+    with pytest.raises(ValueError, match="credit_renewal"):
+        route(quota_type="credit_based", credit_balance=1, credit_renewal="weekly")
+
+
+def test_verdict_enum_matches_router_state():
+    from quota_ledger import VERDICTS as LEDGER_VERDICTS
+    from router_state import VERDICTS as STATE_VERDICTS
+
+    assert LEDGER_VERDICTS == STATE_VERDICTS
+
+
+def test_cost_vector_is_stored_per_attempt_and_reported_as_three_numbers():
+    ledger = QuotaLedger()
+    candidate = route()
+    ledger.configure(candidate)
+    current = time.time()
+    identity = ledger.reserve(candidate, 100, 100, profile="auto-chat", step="chat",
+                              cost_money=0.25, cost_opportunity=0.5, now=current)
+    ledger.start(identity, now=current)
+    ledger.finish(identity, candidate, success=True, latency_ms=4200, now=current)
+    decision = ledger.decision(identity)
+    assert decision["cost_money"] == pytest.approx(0.25)
+    assert decision["cost_opportunity"] == pytest.approx(0.5)
+    assert decision["elapsed_s"] == pytest.approx(4.2)
+
+    report = ledger.cost_report(days=7)
+    assert report["attempts"] == 1
+    assert report["pricing"] == "utilisation"
+    assert report["cost_money"] == pytest.approx(0.25)
+    assert report["cost_opportunity"] == pytest.approx(0.5)
+    assert report["elapsed_s"] == pytest.approx(4.2)
+    assert report["by_free_class"]["free_limited"]["attempts"] == 1
+    assert ledger.diagnostics()["cost_7d"]["attempts"] == 1
+    with pytest.raises(ValueError):
+        ledger.cost_report(days=0)
+    ledger.close()
+
+
+def test_unknown_cost_is_null_and_cannot_poison_totals():
+    assert cost_or_none(float("inf"), "cost_money") is None
+    assert cost_or_none(0.5, "cost_opportunity") == 0.5
+    for invalid in (-0.5, float("nan"), "0.5", True):
+        with pytest.raises(ValueError):
+            cost_or_none(invalid, "cost_money")
+    ledger = QuotaLedger()
+    candidate = route()
+    ledger.configure(candidate)
+    current = time.time()
+    identity = ledger.reserve(candidate, 10, 10, profile="auto-chat", step="chat",
+                              cost_money=float("inf"), now=current)
+    ledger.start(identity, now=current)
+    ledger.finish(identity, candidate, success=True, latency_ms=1, now=current)
+    assert ledger.decision(identity)["cost_money"] is None
+    assert ledger.cost_report(days=1)["cost_money"] == 0
+    ledger.close()
+
+
+def utc(year, month, day):
+    return datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+
+
+def spend(ledger, candidate, tokens, now):
+    """Settle one attempt, so its usage stops being charged as pending."""
+    identity = ledger.reserve(candidate, tokens, 0, profile="auto-chat",
+                              step="chat", now=now)
+    if identity is None:
+        return None
+    ledger.start(identity, now=now)
+    ledger.finish(identity, candidate, success=True,
+                  usage={"prompt_tokens": tokens, "completion_tokens": 0},
+                  latency_ms=1, now=now)
+    return identity
+
+
+def test_oracle_time_is_stored_beside_provider_time():
+    ledger = QuotaLedger()
+    candidate = route(limits={"rpm": 10})
+    ledger.configure(candidate)
+    current = time.time()
+    identity = ledger.reserve(candidate, 10, 10, profile="auto-chat", step="chat", now=current)
+    ledger.start(identity, now=current)
+    ledger.finish(identity, candidate, success=True, latency_ms=4000, now=current)
+    # Nothing is invented when the client reports no timing.
+    assert ledger.decision(identity)["oracle_ms"] is None
+
+    ledger.grade_attempt(identity, True, "pass", 31_000)
+    assert ledger.decision(identity)["oracle_ms"] == 31_000
+    report = ledger.cost_report(days=1)
+    # Time-to-correct-result is the sum, but the two stay separately readable.
+    assert report["elapsed_s"] == pytest.approx(4.0)
+    assert report["oracle_s"] == pytest.approx(31.0)
+    with pytest.raises(ValueError):
+        ledger.grade_attempt(identity, True, "pass", 1)
+
+    other = ledger.reserve(candidate, 10, 10, profile="auto-chat", step="chat", now=current)
+    ledger.start(other, now=current)
+    ledger.finish(other, candidate, success=True, latency_ms=1, now=current)
+    with pytest.raises(ValueError, match="oracle_ms"):
+        ledger.grade_attempt(other, True, "pass", -1)
+    ledger.close()
+
+
+def test_daily_renewing_credits_refill_instead_of_draining():
+    ledger = QuotaLedger()
+    base = route(quota_type="credit_based", credit_balance=100,
+                 credit_input_price=1_000_000, credit_output_price=0, limits={})
+    one_time = base
+    daily = replace(base, route_id="daily", provider_id="p2", model_id="m2", key_id="key2",
+                    alias="sc.daily", channel_id=3, credit_renewal="daily")
+    for candidate in (one_time, daily):
+        ledger.configure(candidate)
+    day_one = utc(2023, 11, 14)
+    # 100 tokens at $1M per 1M tokens spends the whole balance.
+    assert spend(ledger, one_time, 100, day_one) is not None
+    assert spend(ledger, daily, 100, day_one) is not None
+    next_day = utc(2023, 11, 15)
+    # A one-time grant is gone; a check-in balance refills overnight.
+    assert ledger.capacity(one_time, 1, 0, now=next_day).reason == "exhausted_credits"
+    assert ledger.capacity(daily, 1, 0, now=next_day).feasible
+    ledger.close()
+
+
+def test_daily_and_monthly_money_caps_are_independent():
+    ledger = QuotaLedger()
+    # No request or token caps here: this test is only about the money windows.
+    candidate = route(quota_type="paid", input_price=1_000_000, output_price=0,
+                      limits={}, daily_budget=5, monthly_budget=6)
+    ledger.configure(candidate)
+    day_one = utc(2023, 11, 14)
+    assert spend(ledger, candidate, 5, day_one) is not None
+    assert ledger.capacity(candidate, 1, 0, now=day_one).reason == "exhausted_money_day"
+    # Tomorrow the daily cap resets, but only $1 of the month is left.
+    day_two = utc(2023, 11, 15)
+    assert spend(ledger, candidate, 1, day_two) is not None
+    assert ledger.capacity(candidate, 1, 0, now=day_two).reason == "exhausted_money_month"
+    # The next calendar month clears it again: the cap is a window, not a total.
+    assert ledger.capacity(candidate, 1, 0, now=utc(2023, 12, 1)).feasible
+    ledger.close()
+
+
+def test_monthly_cap_is_optional_and_daily_alone_still_works():
+    ledger = QuotaLedger()
+    daily = route(quota_type="paid", input_price=1_000_000, output_price=0,
+                  limits={}, daily_budget=5)
+    ledger.configure(daily)
+    for day in (14, 15, 16):
+        assert spend(ledger, daily, 5, utc(2023, 11, day)) is not None
+    assert ledger.db.execute(
+        "SELECT COUNT(*) FROM quota_limits WHERE window_type='money_month'").fetchone()[0] == 0
+    ledger.close()
+
+
+def test_monthly_only_budget_binds_without_a_daily_cap():
+    ledger = QuotaLedger()
+    candidate = route(quota_type="paid", input_price=1_000_000, output_price=0,
+                      limits={}, monthly_budget=2)
+    ledger.configure(candidate)
+    assert spend(ledger, candidate, 1, utc(2023, 11, 2)) is not None
+    assert ledger.reserve(candidate, 2, 0, profile="auto-chat", step="chat",
+                          now=utc(2023, 11, 3)) is None
+    exhausted = ledger.capacity(candidate, 2, 0, now=utc(2023, 11, 3))
+    assert exhausted.reason == "exhausted_money_month"
+    # The retry hint points at the month boundary instead of a flat day.
+    assert exhausted.retry_after == pytest.approx(utc(2023, 12, 1) - utc(2023, 11, 3))
+    ledger.close()
+
+
+def test_ledger_migrates_to_the_cost_vector_columns(tmp_path):
+    database = tmp_path / "old.db"
+    original = QuotaLedger(database)
+    # Simulate a ledger written before S0, keeping every other column and index.
+    for column in ("cost_money", "cost_opportunity", "elapsed_s"):
+        original.db.execute(f"ALTER TABLE routing_decisions DROP COLUMN {column}")
+    original.close()
+
+    reopened = QuotaLedger(database)
+    columns = {row[1] for row in reopened.db.execute("PRAGMA table_info(routing_decisions)")}
+    assert {"verdict", "cost_money", "cost_opportunity", "elapsed_s"} <= columns
+    reopened.close()

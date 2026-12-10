@@ -113,3 +113,35 @@ credentials, host access, or an explicit repository decision.
   accepted free/paid metadata model, confirm that PR's merge priority so the
   dashboard reads `quota_class` instead of duplicating a parallel tagging
   scheme.
+
+## New-API canary follow-up - 2026-11-05
+
+Resolved in `ec88ffd`:
+
+- VPS strict-config provisioning is applied: `RetryTimes=0`, cleared channel
+  3/4 stream overrides, private Agnes aliases on channels 10/11, and four
+  audited sidecar routes. The backup is
+  `/etc/newapi-sidecar/backups/v2-strict-20261105-052743/`.
+- A tool-capable `auto-coding` route is live: authenticated `agnes-kios`
+  tool-call request returned 200 with actual `tool_calls`.
+- Same-model failover is live-verified: CrowLLM 403 -> `agnes-kios` 200 in two
+  attempts. Quota burst/reset is live-verified: four successes, fifth
+  `rate_limit` with `Retry-After=60`, success after 61 seconds.
+- The 503/429 contract is fixed in `cb6824d`: exhausted local capacity returns
+  429, while upstream failure/cooldown keeps its failure class and returns 503
+  after `ec88ffd`; focused and full tests pass (405).
+- The proof command points at the installed `ec88ffd` helper, and a clean
+  startup audit passed. Local OpenCode `vps-gateway` is cut over to `:8124`;
+  `custom` remains on legacy `:8000`.
+
+Still open:
+
+- The admin/proof token is short-lived; the current token expires at 05:40:39
+  UTC and no unattended refresh flow exists. The canary is active but disabled.
+- CrowLLM channel 11 is out of quota; KiosAPI has an observed 2 RPM upstream
+  limit versus the local 4 RPM route setting. Recheck provider limits and the
+  active route pair before production cutover.
+- The real OpenCode process may need a restart to reload the changed provider
+  URL; only direct HTTP through the new tunnel was verified.
+- Do not claim production readiness or merge/deploy to main without a separate
+  approval. Keep the legacy gateway and the timestamped config backup.

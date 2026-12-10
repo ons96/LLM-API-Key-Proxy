@@ -370,3 +370,222 @@ not live-provider, load or canary proof.
 - `newapi-design.md` — strict sidecar accounting and audit contract.
 - `../../docs/new-api-deploy.md` — VPS layout, version and rollback.
 - `../STATE.md` — chronological checkpoints.
+
+## Readiness recheck - 2026-11-17
+
+Read-only except for staging a release artifact. No New-API setting, channel,
+credential or traffic was changed, and LiteLLM stayed on `:8000`.
+
+### What is already deployed
+
+- `newapi-sidecar-canary.service` is installed, **enabled**, bound to loopback
+  `:8124`, `MemoryMax=128M`, `User=newapi`, pointed at
+  `/opt/newapi-sidecar/releases/ec88ffd`.
+- `/etc/newapi-sidecar/sidecar.env` (0600) carries every required variable,
+  including `NEWAPI_CHANNEL_KEY_PROOF_COMMAND` and the TOTP proof wiring.
+- `/opt/newapi-sidecar/bin/channel-proof` and
+  `/etc/newapi-channel-proof/totp.seed` (0600) exist, so the helper documented in
+  `channel-proof-helper.md` is installed.
+- Release `7b9028f` was staged to `/opt/newapi-sidecar/releases/7b9028f` and the
+  provider-free suite was run against the artifact: 457 passed, 3 failed. The
+  three failures are pre-existing in `tests/test_verify_pristine.py`
+  (acceptance 3, 7, 8) and reproduce unchanged on the unmodified HEAD tree.
+
+### Boot gate, in the order `serve()` evaluates it
+
+1. ~~Admin token expired~~ **closed 2026-11-17.** `tools/newapi_token_refresh.py`
+   logs in with the root password read from `/opt/new-api/new-api.env`, completes
+   the two-factor leg at `POST /api/user/login/2fa` (the `/2fa/verify` path does
+   not exist on this build) and installs the token into `sidecar.env` behind a
+   `.bak-token-<timestamp>` backup. `GET /api/option/` now returns 200.
+   The durable path (`POST /api/user/access_tokens` with `expires_at: 0`)
+   **closed 2026-11-18 02:22Z**: the mint needed the rc.48 proof context, not a
+   different endpoint. See "Resume here" at the end of this file.
+2. ~~`RetryTimes`~~ **closed 2026-11-18.** It was 8, not the 3 on file; the
+   operator approved the change, it is now 0 (verified by re-reading the option).
+   A full option snapshot is kept at
+   `/etc/newapi-sidecar/options-before-retrytimes-*.json` for a one-call restore.
+3. ~~Channel overrides~~ **already clear**: channels 3 and 4 carry
+   `param_override=""`, so the forced-streaming blocker is gone.
+4. **Alias collision (open).** `router/tools` is published by five channels
+   (3, 13, 14, 26, 27). The strict audit requires exactly one channel per alias,
+   so the `groq-tools` route can never pass while those channels overlap. The
+   canary ledger now carries the three collision-free routes
+   (`bluesminds-canary`, `agnes-kios`, `agnes-crow`); the DB was copied to
+   `sidecar.db.bak-trim-*` first. Choosing a canonical channel per alias is an
+   operator decision, not a sidecar one.
+5. **Step-up / login limiter (open).** `POST /api/user/login` and
+   `POST /api/verify` begin returning HTTP 429 after repeated attempts. Nothing
+   in `/api/option/` exposes it, there is no Redis (`redis_cli=no`), so the
+   counter lives in the process and a service restart is what would clear it.
+   Measured today: it survived 20+ minutes of quiet, and each further attempt
+   appears to extend it. The admin token is a short-lived login session
+   (written 00:08, rejected 401 by 00:28), so a boot has exactly one clean
+   window in which refresh + proofs must both fit.
+   Consequence: a boot is a two-minute operation that must not share its window
+   with any other step-up traffic, including a failed attempt.
+
+**Live as of 2026-11-18 00:46Z:** the canary is up on `127.0.0.1:8124`
+(`health` 200) with one strict route, `agnes-kios` (channel 10). A real
+completion through it returned HTTP 200: `content:"ok"`,
+`router.deployment="agnes-kios"`, one attempt, `usage.total_tokens=78`.
+The bluesminds route was dropped because its upstream timed out, and
+`router/tools` stays out because of the alias collision above. Both units are
+enabled, so this survives a reboot.
+
+**Boot survival, 2026-11-18 00:53Z.** `newapi-sidecar-canary-token.service`
+runs as root immediately before the canary: it reads the root password from
+`/opt/new-api/new-api.env`, completes the TOTP leg, writes the session token
+into `sidecar.env` behind a `.bak-token-*` copy and exits. It passes
+`--if-live`, so the check is one authenticated `GET /api/option/` and a token
+that still authenticates is left alone instead of burning a login. The canary
+carries a `Wants=`/`After=` drop-in on it, and both units are enabled.
+
+Verified by restarting `new-api`, which invalidates the previous session:
+`login ok user=1 token_source=2fa-login-session`, unit `Result=success`, then
+`health` 200 and a real completion (`content:"ok"`, `agnes-kios`, one attempt,
+78 tokens). LiteLLM stayed 200. A real reboot has not been exercised; the
+restart covers the part that used to fail, the expired session.
+
+**Failure recovery, 2026-11-18 01:45Z.** `newapi-sidecar-canary-recover.timer`
+runs every five minutes and revives the canary only when it is `failed`; a
+deliberate `systemctl stop` leaves it `inactive` and is left alone.
+
+A plain crash loop does not need this. The start counter resets on a successful
+start, so four SIGKILLs in thirty seconds produced four restarts and the unit
+stayed up. The state that needs help is a start that keeps *failing* — a stale
+token or a rate-limited login — because those attempts never reach `active` and
+do hit `StartLimitBurst`, leaving the unit `failed` with nothing to restart it.
+That was reproduced: an exhausted token budget during a restart ended in
+`failed` with `start-limit-hit`, and the timer brought the canary back to
+`state=active`, `health` 200.
+
+The test found two bugs in the first cut, both fixed: the failed canary pulls
+the token refresh in on every attempt, so that unit reaches its own start limit
+and the revive must `reset-failed` it as well, or it restarts a canary the stale
+token immediately kills; and a 300s start limit on the recovery unit locks it
+out when its own ticks are 300s apart, so rate limiting is left to the timer
+(`StartLimitIntervalSec=0`).
+
+The login session lasts about thirty minutes: the `--if-live` check at
+01:54Z rejected the token written at 01:24Z and spent a fresh login. Every
+revive starts the token unit, so a canary that cannot stay up would spend one
+admin login per tick, and each rejected attempt extends the login limiter.
+The script therefore counts consecutive unsuccessful revives in its
+`StateDirectory=` and, after `SIDECAR_CANARY_RECOVER_MAX_FAILS` (default 3),
+stops reviving for `SIDECAR_CANARY_RECOVER_COOLDOWN` seconds (default 1800)
+before trying again. A successful revive clears both.
+
+The durable token is minted and installed, and its contract is now known
+exactly.
+**This box runs `v1.0.0-rc.48`**, not rc.36 as the notes above assumed — that
+single wrong assumption produced every failed attempt. In rc.48
+`POST /api/user/access_tokens` takes `{name, scopes[], expires_at}`, where
+`expires_at: 0` means never, and `access_token.generate` hashes
+`{"scopes": [...], "expires_at": 0}` into the proof. A proof requested with no
+context, or with `scopes: {}`, answers "The action details are invalid." — which
+is exactly what the four earlier attempts did. `tools/newapi_token_refresh.py`
+now builds scopes from `/api/user/access_tokens/catalog`, sends that context to
+`/api/verify`, and creates the token with the same grant.
+
+That limiter is the real hazard found today. Repeated `/api/verify` calls made
+the next boot's channel-key read fail with `POST /api/channel/<id>/key` →
+`catalog HTTP status 429`, which is fatal to startup: the canary went `failed`
+with `start-limit-hit` even though both its token and its routes were fine.
+Recovery is to stop the canary, let the limiter cool, and start it once. Do not
+diagnose the durable token by retrying verify while the canary has to boot, and
+do not let a boot loop keep refreshing the limiter.
+
+With two routes loaded (`agnes-kios` + `agnes-crow`) a profile completion took
+**two attempts**, so live cross-provider failover works end to end. The ledger is
+back to one route while the limiter cools.
+
+Applying routes has its own version rule: a row written by release `7b9028f`'s
+operator carried `credit_renewal`, and the running `ec88ffd` crashed at boot with
+`Route.__init__() got an unexpected keyword argument 'credit_renewal'`, after
+which the unit exhausted its start limit. Always apply with the release the
+canary actually runs — the DB was restored from
+`sidecar.db.bak-2route-20261118T015940Z` both times.
+
+## Live ladder, 2026-11-18 02:30Z
+
+All of this is on the VPS canary; LiteLLM stayed on `:8000` throughout.
+
+- **Second route and live failover.** With `agnes-kios` (KiosAPI, channel 10)
+  and `agnes-crow` (CrowLLM canonical, channel 11) both loaded, a profile
+  completion (`auto-coding`) returned 200 with `attempts: 2` — the first
+  provider failed and the second answered. That is real cross-provider
+  failover, not a single-route smoke test. The second route was then removed
+  again: two routes cost two channel-key proofs per boot, and the critical
+  limiter was already hot (below).
+- **Soak.** 200 authenticated `GET /v1/models` at 8 workers: 200/200 returned
+  200, p50 7.9 ms, p95 211 ms, 1.8 s wall. RSS 18,936 KiB before and 19,084 KiB
+  after, against the 128 MiB `MemoryMax`. This is discovery/leak evidence; it
+  is not sustained provider load.
+- **Rollback drill.** `systemctl stop newapi-sidecar-canary`: `:8124` stops
+  answering (000) while `:8000` and `:8001` stay 200; `systemctl start` brings
+  the canary back to 200. Clients are unaffected by the canary existing or not.
+- **Real reboot.** The VM rebooted (SSH back in ~64 s). `llm-gateway`
+  restarted, and it needs ~2 minutes: it accepts connections and returns 000
+  while it health-checks every provider, then serves `/health` 200. That is
+  startup latency, not a failure. `new-api` came up 200, the token unit spent
+  one login, and the canary came up `active` with `/health` 200 and a real
+  completion (`content:"ok"`, `agnes-kios`, one attempt, 79 tokens). The
+  recovery timer was active with a next elapse.
+
+**The 429 incident, resolved.** Diagnosing the durable token made repeated
+`/api/verify` calls, which tripped New-API's in-process critical limiter; the
+next canary boot then failed `POST /api/channel/<id>/key` with 429 and hit its
+start limit. Cooling down for 8 minutes did not clear it. Restarting `new-api`
+did, immediately — the counter is process state, there is no Redis. The canary
+then booted on one proof.
+
+Operational rule from this: never run an audit or a durable-token experiment
+while an unattended canary has to boot, and if a boot is failing on 429, restart
+`new-api` rather than waiting or retrying.
+
+Database copies (`sidecar.db.bak-*`) preserve the earlier three-route and
+one-route shapes.
+
+## Resume here, 2026-11-18 03:00Z
+
+State when this session ended: gateway `:8000` 200, new-api `:8001` 200, canary
+`:8124` 200 with one strict route (`agnes-kios`), all units `enabled`, recovery
+timer active, and the reboot gate proven. LiteLLM was never touched.
+
+**Durable token: done and proven.** `--durable --apply` minted a scoped token
+(`nap_...`, 47 characters, not a JWT) and installed it; `--if-live` then saw the
+installed token live without spending a login. A canary restart on that token
+came up `active` with `/health` 200 and a real completion (`agnes-kios`, one
+attempt, 79 tokens), so a boot no longer depends on the ~15 minute login
+session. The command, kept for a rebuild:
+
+```bash
+sudo python3 /opt/newapi-sidecar/releases/7b9028f/tools/newapi_token_refresh.py \
+  --base-url http://127.0.0.1:8001 --newapi-env /opt/new-api/new-api.env \
+  --target-env /etc/newapi-sidecar/sidecar.env \
+  --totp-seed /etc/newapi-channel-proof/totp.seed --durable --apply
+```
+
+`sidecar.env.bak-token-*` still holds the previous session tokens if this ever
+needs to be undone. The tool's only remaining weakness is that a *rejected*
+grant is indistinguishable from a rejected proof in the log; both surface as
+`access-token creation rejected: <server message>`.
+
+Rules learned the hard way, do not relearn them:
+
+- If a canary boot fails with `catalog HTTP status 429`, restart `new-api`;
+  the limiter is in process and a restart clears it. Waiting does not.
+- Never run audits or token experiments while a boot is pending.
+- Apply route changes with the release the canary runs (`ec88ffd` today), not a
+  newer staged one: `7b9028f`'s operator writes `credit_renewal`, which
+  `ec88ffd` rejects at boot.
+- A second route (`agnes-crow`) needs a second channel-key proof per boot; it
+  worked and proved failover (`attempts: 2`), then was removed for headroom.
+
+Committed work: `51ae418` recovery timer and backoff, `edce1de` login backoff,
+`63d606e` token-helper contract and error reporting, `0ef2d05` live ladder and
+reboot evidence, plus the commit that follows this note.
+
+Database copies (`sidecar.db.bak-*`) preserve the earlier three-route and
+one-route shapes.

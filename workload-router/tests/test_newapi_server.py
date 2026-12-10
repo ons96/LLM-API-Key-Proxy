@@ -305,6 +305,88 @@ def test_completion_preserves_alias_and_settles(sidecar, model):
     assert runtime.ledger.decision(headers["X-Router-Decision"])["status"] == "success"
 
 
+def test_attempt_id_is_issued_and_client_verdict_grades_it(sidecar):
+    server, runtime, _, _ = sidecar
+    status, body, headers = call(server)
+    assert status == 200
+    attempt_id = headers["X-Router-Attempt-Id"]
+    assert attempt_id == headers["X-Router-Decision"]
+    ledger = runtime.ledger
+    route = next(row for row in ledger.routes() if row.route_id == "local")
+    assert ledger.decision(attempt_id)["status"] == "success"
+    assert ledger.decision(attempt_id)["quality"] is None
+    # Dispatch alone does not update the priors; only a verdict does.
+    assert ledger.evidence(route, "chat")[:2] == (2, 2)
+
+    def post(payload):
+        return call(server, "/v1/router/outcome", raw=json.dumps(payload))
+
+    status, body, _ = post({"attempt_id": attempt_id, "grade": True, "verdict": "pass"})
+    assert status == 200 and json.loads(body)["recorded"] == "graded"
+    assert ledger.evidence(route, "chat")[:2] == (3, 2)
+    assert ledger.decision(attempt_id)["verdict"] == "pass"
+
+    assert post({"attempt_id": attempt_id, "grade": True, "verdict": "pass"})[0] == 400
+    assert post({"attempt_id": "0" * 32, "grade": True, "verdict": "pass"})[0] == 400
+    assert post({"attempt_id": attempt_id, "grade": True, "verdict": "looks fine"})[0] == 400
+    assert post({"attempt_id": attempt_id, "grade": "yes", "verdict": "pass"})[0] == 400
+
+
+def test_outcome_records_verification_time(sidecar):
+    server, runtime, _, _ = sidecar
+    status, _, headers = call(server)
+    assert status == 200
+    attempt_id = headers["X-Router-Attempt-Id"]
+    status, body, _ = call(server, "/v1/router/outcome", raw=json.dumps({
+        "attempt_id": attempt_id, "grade": True, "verdict": "pass",
+        "oracle": "V2", "duration_ms": 4120}))
+    assert status == 200 and json.loads(body)["recorded"] == "graded"
+    assert runtime.ledger.decision(attempt_id)["oracle_ms"] == 4120
+    assert runtime.ledger.cost_report(days=1)["oracle_s"] == pytest.approx(4.12)
+
+    # A malformed or negative duration must not be stored as a real sample.
+    status, _, headers = call(server)
+    fresh = headers["X-Router-Attempt-Id"]
+    for duration in ("4s", True, -5):
+        assert call(server, "/v1/router/outcome", raw=json.dumps({
+            "attempt_id": fresh, "grade": True, "verdict": "pass",
+            "duration_ms": duration}))[0] == 400
+    assert runtime.ledger.decision(fresh)["oracle_ms"] is None
+
+
+def test_unknown_verdict_may_omit_grade(sidecar):
+    """Protocol section 6: a no-oracle client sends `unknown` without a grade."""
+    server, runtime, _, _ = sidecar
+    status, _, headers = call(server)
+    assert status == 200
+    attempt_id = headers["X-Router-Attempt-Id"]
+    ledger = runtime.ledger
+    route = next(row for row in ledger.routes() if row.route_id == "local")
+    assert ledger.evidence(route, "chat")[:2] == (2, 2)
+
+    status, body, _ = call(
+        server, "/v1/router/outcome",
+        raw=json.dumps({"attempt_id": attempt_id, "verdict": "unknown"}))
+
+    assert status == 200 and json.loads(body)["recorded"] == "graded"
+    assert ledger.evidence(route, "chat")[:2] == (2, 2)
+    decision = ledger.decision(attempt_id)
+    assert decision["verdict"] == "unknown" and decision["quality"] is None
+    # Closed: a later pass cannot overwrite the unknown verdict.
+    assert call(server, "/v1/router/outcome",
+                raw=json.dumps({"attempt_id": attempt_id, "grade": True,
+                                "verdict": "pass"}))[0] == 400
+
+
+def test_stream_attempt_id_is_issued(sidecar):
+    server, runtime, _, _ = sidecar
+    status, _, headers = call(server, stream=True)
+    assert status == 200
+    attempt_id = headers["X-Router-Attempt-Id"]
+    assert attempt_id == headers["X-Router-Decision"]
+    assert runtime.ledger.decision(attempt_id)["status"] == "success"
+
+
 def test_native_stream_complete_and_late_failure(sidecar):
     server, runtime, calls, scripts = sidecar
     status, body, headers = call(server, stream=True)
@@ -455,3 +537,18 @@ def test_request_threads_bounded_before_handler_creation():
         release.set()
         state.close()
         ledger.close()
+
+
+def test_rate_limit_provider_error_returns_429(sidecar, monkeypatch):
+    server, runtime, _, _ = sidecar
+
+    def limited(*_args, **_kwargs):
+        raise ProviderError("limited", error_class="rate_limit",
+                            retry_after_seconds=60)
+
+    monkeypatch.setattr(runtime, "complete", limited)
+    status, body, headers = call(server)
+    assert status == 429
+    assert headers["Retry-After"] == "60"
+    payload = json.loads(body)
+    assert payload == {"error": "rate limited", "error_class": "rate_limit"}

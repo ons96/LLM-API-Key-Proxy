@@ -179,9 +179,28 @@ class TestBoundedFailureSurface:
             await router.route_request(create_request(model="coding-smart"), request_id="all-cooldown")
 
         assert exc_info.value.status_code == 503
-        assert exc_info.value.detail == "No healthy providers available for the request"
+        detail = exc_info.value.detail
+        assert detail["message"] == "No healthy providers available for the request"
         # The router's own message, not provider text.
-        assert len(exc_info.value.detail) < 200
+        assert len(detail["message"]) < 200
+
+    @pytest.mark.asyncio
+    async def test_503_names_every_rejected_candidate(self, make_router):
+        """#1448: an all-dead chain must say which candidates were rejected and why."""
+        router = make_router()
+        for provider in ("provider_a", "provider_b", "provider_c"):
+            router._get_metrics(provider, "gpt-4o").set_cooldown(300)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await router.route_request(create_request(model="coding-smart"), request_id="explain-503")
+
+        rejected = exc_info.value.detail["rejected"]
+        assert [(r["provider"], r["reason"]) for r in rejected] == [
+            ("provider_a", "in cooldown"),
+            ("provider_b", "in cooldown"),
+            ("provider_c", "in cooldown"),
+        ]
+        assert all(r["model"] for r in rejected)
 
     @pytest.mark.asyncio
     async def test_unknown_model_is_a_bounded_400(self, make_router):

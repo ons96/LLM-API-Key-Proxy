@@ -91,7 +91,8 @@ FILE_TOKENS = 512
 # ---------------------------------------------------------------------------
 
 _GREETING_RE = re.compile(
-    r"^(hi|hello|hey|yo|sup|good (morning|afternoon|evening)|howdy)[\s,.!?]*$",
+    r"^(hi|hello|hey|yo|sup|howdy|thanks|thank you|ta|cheers|bye|goodbye|"
+    r"good (morning|afternoon|evening|night)|see you|night)[\s,.!?]*$",
     re.IGNORECASE,
 )
 _CODE_FENCE_RE = re.compile(r"```|~~~")
@@ -113,7 +114,45 @@ _GEN_VERB_RE = re.compile(
     r"function|class|module)\b",
     re.IGNORECASE,
 )
-_MATH_RE = re.compile(r"[+\-*/^=<>]|\b(solve|calculate|derive|compute|prove)\b", re.IGNORECASE)
+# Symbols must stand alone (or sit between digits): a bare character class
+# matched the hyphen inside "multi-step" and the "=" in "x=1", which routed
+# ordinary prose into REASONING.
+_MATH_RE = re.compile(
+    r"(?<!\w)[+\-*/^=<>](?!\w)|\d\s*[+\-*/=]\s*\d|"
+    r"\b(solve|calculate|derive|compute|prove)\b",
+    re.IGNORECASE,
+)
+# A question about a choice is reasoning even when it is short: the common
+# phrasing has no "why"/"explain" and used to fall through to SHORT_QA.
+_TRADEOFF_RE = re.compile(
+    r"\b(should (i|we|a|an|the|you)|which is better|pros and cons|"
+    r"trade-?offs?|versus|vs\.?|weigh|weighing|better than|comparison)\b",
+    re.IGNORECASE,
+)
+# Social small talk contains "how", so it must not reach the reasoning gate.
+_SOCIAL_QA_RE = re.compile(
+    r"\b(how are you|how's it going|what's up|how do you feel)\b", re.IGNORECASE
+)
+# "write a SQL query", "create a bash script": generation intent plus a
+# language/artifact noun, without needing a code fence or keyword.
+_GEN_LANG_RE = re.compile(
+    r"\b(write|create|generate|implement|build|make)\b[^.?!]{0,40}?"
+    r"\b(sql|python|javascript|typescript|bash|shell|regex|query|script|"
+    r"program|snippet|function|class|module)\b",
+    re.IGNORECASE,
+)
+# Multi-step intent that does not require the caller to pass tools.
+_AGENTIC_INTENT_RE = re.compile(
+    r"\b(agent|agentic|multi-step|workflow|pipeline|orchestrate|automate|"
+    r"end-to-end)\b",
+    re.IGNORECASE,
+)
+# Two or more distinct action verbs means a sequence of steps, not a question.
+_MULTI_ACTION_RE = re.compile(
+    r"\b(clone|run|open|deploy|commit|push|install|configure|build|review|"
+    r"merge|back ?up|triage|schedule|monitor|execute|fetch)\b",
+    re.IGNORECASE,
+)
 _REASON_RE = re.compile(
     r"\b(why|how|explain|reason|logic|compare|analyze|evaluate|"
     r"step by step|let's think)\b",
@@ -244,6 +283,11 @@ def _classify(features: "RequestFeatures", text: str) -> TaskClass:
         n_chars > 300 or _AGENTIC_RE.search(low)
     ):
         return TaskClass.AGENTIC
+    # 2b. Agentic without tools: explicit multi-step intent, or a sequence of
+    # distinct actions ("clone, run, open a PR"). Two different verbs is the
+    # smallest signal that the user wants steps executed, not answered.
+    if _AGENTIC_INTENT_RE.search(low) or len(set(_MULTI_ACTION_RE.findall(low))) >= 2:
+        return TaskClass.AGENTIC
 
     # 3. Greeting fast path (short, no task verbs)
     if n_chars <= 120 and _GREETING_RE.match(text.strip()):
@@ -258,15 +302,23 @@ def _classify(features: "RequestFeatures", text: str) -> TaskClass:
             return TaskClass.CODE_EDIT
         if _GEN_VERB_RE.search(low) or is_code:
             return TaskClass.CODE_GEN
+    # 4b. Generation intent naming a language or artifact, with no code in the
+    # prompt ("write a SQL query ...").
+    if _GEN_LANG_RE.search(low):
+        return TaskClass.CODE_GEN
 
     # 5. Summarization
     if _SUMMARIZE_RE.search(low):
         return TaskClass.SUMMARIZATION
 
-    # 6. Reasoning: math symbols or reasoning vocabulary, longer prompts
-    if _MATH_RE.search(text) and n_chars > 40 or (
-        _REASON_RE.search(low) and n_chars > 80
-    ):
+    # 6. Reasoning: math symbols, a question about a choice, or reasoning
+    # vocabulary. The length gate only exists to keep one-word replies out; it
+    # used to be 80, which dropped any concise "explain X" / "why Y" prompt.
+    if _MATH_RE.search(text) and n_chars > 40:
+        return TaskClass.REASONING
+    if _TRADEOFF_RE.search(low) and n_chars > 30:
+        return TaskClass.REASONING
+    if _REASON_RE.search(low) and n_chars > 30 and not _SOCIAL_QA_RE.search(low):
         return TaskClass.REASONING
 
     # 7. Defaults

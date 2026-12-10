@@ -1149,18 +1149,62 @@ class RouterCore:
         keys = self._resolve_llm_api_keys(candidate_cfg, provider)
         return keys[0] if keys else None
 
-    def _get_provider_credit_cfg(self, provider: str) -> Dict[str, Any]:
-        """Return providers_database.yaml config for credit taxonomy."""
+    def _ensure_providers_db_loaded(self) -> None:
+        """Load providers_database.yaml once into ``_providers_db_cache``."""
+        if self._providers_db_cache is not None:
+            return
+        repo_root = Path(__file__).resolve().parents[2]
+        db_path = repo_root / "config" / "providers_database.yaml"
+        if not db_path.exists():
+            db_path = Path("/home/ubuntu/LLM-API-Key-Proxy/config/providers_database.yaml")
+        with open(db_path, "r") as fp:
+            self._providers_db_cache = yaml.safe_load(fp) or {}
+
+    def _providers_db_entries(self) -> Dict[str, Dict[str, Any]]:
+        """Return providers_database.yaml entries keyed by provider id.
+
+        The shipped file is ``providers:`` followed by a **list** of provider
+        mappings, while fixtures and older caches hold the same data as an
+        ``{id: cfg}`` mapping. Both shapes are accepted so a test double and
+        the production file take one code path (#376).
+        """
         try:
-            if self._providers_db_cache is None:
-                repo_root = Path(__file__).resolve().parents[2]
-                db_path = repo_root / "config" / "providers_database.yaml"
-                if not db_path.exists():
-                    db_path = Path("/home/ubuntu/LLM-API-Key-Proxy/config/providers_database.yaml")
-                with open(db_path, "r") as fp:
-                    self._providers_db_cache = yaml.safe_load(fp) or {}
-            providers = (self._providers_db_cache or {}).get("providers", {})
-            return providers.get(provider, {}) or {}
+            self._ensure_providers_db_loaded()
+        except Exception as exc:
+            logger.debug(f"providers_database.yaml load failed: {exc}")
+            return {}
+        cache = self._providers_db_cache or {}
+        providers = cache.get("providers", {}) if isinstance(cache, dict) else {}
+        if isinstance(providers, list):
+            return {
+                str(entry["id"]): entry
+                for entry in providers
+                if isinstance(entry, dict) and entry.get("id")
+            }
+        if isinstance(providers, dict):
+            return {k: v for k, v in providers.items() if isinstance(v, dict)}
+        return {}
+
+    def _get_provider_credit_cfg(self, provider: str) -> Dict[str, Any]:
+        """Return providers_database.yaml config for credit taxonomy.
+
+        The catalogue nests the taxonomy under ``free_quota`` (``free_type``,
+        ``initial_allowance``, ``reset_period``). Those three are lifted to the
+        top level so callers keep one lookup path and a nested value is not
+        mistaken for a missing one (#376).
+        """
+        try:
+            self._ensure_providers_db_loaded()
+            entry = self._providers_db_entries().get(provider, {})
+            if not entry:
+                return {}
+            cfg = dict(entry)
+            quota = entry.get("free_quota")
+            if isinstance(quota, dict):
+                for key in ("free_type", "initial_allowance", "reset_period"):
+                    if cfg.get(key) is None and quota.get(key) is not None:
+                        cfg[key] = quota[key]
+            return cfg
         except Exception as exc:
             logger.debug(f"_get_provider_credit_cfg({provider}) failed: {exc}")
             return {}
@@ -1223,12 +1267,25 @@ class RouterCore:
                     or db_cfg.get("reset_period")
                     or ("daily" if free_type == "daily_renewable" else "never")
                 )
+                # A daily-renewable key with no reset_date can never be reset by
+                # the exhaustion check below, so it stays blocked forever. Stamp
+                # the next UTC midnight at registration (#376).
+                reset_date = None
+                if reset_period == "daily":
+                    from datetime import datetime, timedelta
+
+                    now = datetime.utcnow()
+                    reset_date = (
+                        now.replace(hour=0, minute=0, second=0, microsecond=0)
+                        + timedelta(days=1)
+                    ).isoformat()
                 tm.register_llm_provider_credits(
                     provider=provider,
                     api_key=api_key,
                     free_type=free_type,
                     initial_allowance=initial_allowance,
                     reset_period=reset_period,
+                    reset_date=reset_date,
                 )
                 status = tm.get_llm_provider_credit_status(provider, api_key)
 
@@ -1361,36 +1418,30 @@ class RouterCore:
         3) candidate conditions (max_*)
         """
 
+        def _apply(src: Any) -> None:
+            if not isinstance(src, dict):
+                return
+            for key in ("rpm", "tpm", "daily", "daily_requests", "daily_tokens"):
+                if src.get(key) is not None:
+                    limits["daily" if key == "daily_requests" else key] = src[key]
+
         limits: Dict[str, Any] = {}
         provider_cfg = self.provider_configs.get(provider, {})
         rate_limits = provider_cfg.get("rate_limits", {})
+        # providers_database.yaml carries the measured free-tier limits. It is
+        # the base layer, not a replacement: router_config.yaml stays the
+        # deployment-specific override, so a deliberately tightened value there
+        # still wins (#376).
+        db_limits = self._get_provider_credit_cfg(provider).get("rate_limits") or {}
 
-        # Base limits from provider config
-        if "rpm" in rate_limits:
-            limits["rpm"] = rate_limits["rpm"]
-        if "tpm" in rate_limits:
-            limits["tpm"] = rate_limits["tpm"]
-        if "daily" in rate_limits:
-            limits["daily"] = rate_limits["daily"]
-        if "daily_requests" in rate_limits:
-            limits["daily"] = rate_limits["daily_requests"]
-        if "daily_tokens" in rate_limits:
-            limits["daily_tokens"] = rate_limits["daily_tokens"]
+        # 1) catalogue limits, then deployment config base limits
+        _apply(db_limits)
+        _apply(rate_limits)
 
-        # Model-specific overrides
-        model_overrides = rate_limits.get("model_overrides", {})
-        if model in model_overrides:
-            model_limits = model_overrides[model]
-            if "rpm" in model_limits:
-                limits["rpm"] = model_limits["rpm"]
-            if "tpm" in model_limits:
-                limits["tpm"] = model_limits["tpm"]
-            if "daily" in model_limits:
-                limits["daily"] = model_limits["daily"]
-            if "daily_requests" in model_limits:
-                limits["daily"] = model_limits["daily_requests"]
-            if "daily_tokens" in model_limits:
-                limits["daily_tokens"] = model_limits["daily_tokens"]
+        # 2) model-specific overrides: catalogue first, config last
+        if isinstance(db_limits, dict):
+            _apply((db_limits.get("model_overrides") or {}).get(model, {}))
+        _apply((rate_limits.get("model_overrides") or {}).get(model, {}))
 
         # Candidate-level caps
         conditions = candidate_cfg.get("conditions", {})
@@ -1616,6 +1667,40 @@ class RouterCore:
                     "rate_limit_cooldown_seconds": 5,
                 },
             }
+
+    def _plan_policy_dispatch(self, candidates, features):
+        """#1413: plan the routing-policy ordering. Returns None when inert.
+
+        Default-off via ``L4_POLICY_DISPATCH``. Anything unexpected degrades to
+        None, which means the existing candidate order stands.
+        """
+        try:
+            from proxy_app.routing.policy_dispatch import (
+                plan_dispatch,
+                policy_dispatch_enabled,
+            )
+
+            if not policy_dispatch_enabled():
+                return None
+            from proxy_app.routing.routing_policy import load_routing_policy
+
+            policy = load_routing_policy(
+                os.path.join(
+                    os.path.dirname(self.config_path), "routing_policy.yaml"
+                )
+            )
+            category = getattr(getattr(features, "task_class", None), "value", None)
+            return plan_dispatch(
+                [(c.provider, c.model) for c in candidates],
+                category,
+                policy,
+                enabled=True,
+            )
+        except Exception as exc:
+            logger.debug(
+                "policy dispatch skipped: %s: %s", type(exc).__name__, exc
+            )
+            return None
 
     def _initialize_components(self):
         """Initialize all router components."""
@@ -2214,6 +2299,63 @@ class RouterCore:
 
         return req
 
+    @staticmethod
+    def _fits_context_window(estimated_tokens: int, limit: int) -> bool:
+        """Inclusive fit: a request exactly at the limit is admitted (#380)."""
+        return estimated_tokens <= limit
+
+    def _model_context_limit(
+        self, provider: str, model: str, provider_caps: Dict[str, Any]
+    ) -> int:
+        """Return the smallest defensible context window for provider/model.
+
+        A provider-family cap is an upper bound, not the model's window: Groq's
+        family cap is 131072 while ``llama-3.1-8b-instant`` is 8192, so using
+        the family value admits requests the model must reject upstream (#380).
+
+        Priority: the catalogue's per-model ``context`` (measured), then the
+        provider adapter's model table, then the family cap as a last resort.
+        """
+        cache = getattr(self, "_model_ctx_cache", None)
+        if cache is None:
+            cache = self._model_ctx_cache = {}
+        key = (provider, model)
+        if key in cache:
+            return cache[key]
+
+        limit: Optional[int] = None
+        entry = self._providers_db_entries().get(provider, {})
+        for candidate_model in entry.get("free_models") or []:
+            if not isinstance(candidate_model, dict):
+                continue
+            model_id = str(candidate_model.get("id") or "")
+            if not model_id:
+                continue
+            if model_id != model and model_id.split("/")[-1] != model.split("/")[-1]:
+                continue
+            context = candidate_model.get("context")
+            if isinstance(context, int) and context > 0:
+                limit = context
+                break
+
+        if limit is None:
+            try:
+                from .provider_adapter import ProviderAdapterFactory
+
+                adapter = ProviderAdapterFactory.create_adapter(provider, model_list=[model])
+                caps = adapter.get_model_capabilities(model.split("/")[-1])
+                if caps is not None and caps.max_context_tokens:
+                    limit = int(caps.max_context_tokens)
+            except Exception as exc:
+                logger.debug(f"model context lookup failed for {provider}/{model}: {exc}")
+
+        if limit is None:
+            family_cap = (provider_caps.get(provider, {}) or {}).get("max_context_tokens")
+            limit = int(family_cap) if isinstance(family_cap, int) and family_cap > 0 else 8192
+
+        cache[key] = limit
+        return limit
+
     async def _get_candidates(
         self, model_id: str, requirements: CapabilityRequirements
     ) -> List[ProviderCandidate]:
@@ -2308,9 +2450,12 @@ class RouterCore:
                 # Replace with tiktoken if tokenizer added later (ceiling:
                 # needs a model file loaded in memory).
                 _caps = _load_provider_caps()
-                _cap = _caps.get(candidate_cfg["provider"], {})
-                _max_ctx = _cap.get("max_context_tokens", 8192)
-                if requirements.min_context_tokens > _max_ctx:
+                _max_ctx = self._model_context_limit(
+                    candidate_cfg["provider"], candidate_cfg["model"], _caps
+                )
+                if not self._fits_context_window(
+                    requirements.min_context_tokens, _max_ctx
+                ):
                     _oversized.append(
                         (candidate_cfg["provider"], candidate_cfg["model"], _max_ctx)
                     )
@@ -3208,6 +3353,10 @@ class RouterCore:
         # Set GATEWAY_FORCE_TRY_COOLDOWN=true to ignore cooldown (try all)
         force_try_cooldown = os.getenv("GATEWAY_FORCE_TRY_COOLDOWN", "false").lower() == "true"
         available_candidates = []
+        # #1448: keep the reason for every dropped candidate. When the chain ends
+        # empty the caller otherwise gets a bare string and has to re-run the
+        # gate probes by hand to learn why nothing was usable.
+        rejected: List[Dict[str, str]] = []
         for candidate in candidates:
             metrics = self._get_metrics(candidate.provider, candidate.model)
             if not metrics.is_healthy():
@@ -3219,6 +3368,13 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} in cooldown"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "in cooldown",
+                        }
+                    )
                     continue
 
             # Check FREE_ONLY_MODE
@@ -3227,6 +3383,13 @@ class RouterCore:
                     candidate.provider, {}
                 )
                 if not provider_config.get("enabled", False):
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "provider disabled",
+                        }
+                    )
                     continue
 
                 # Check if provider has any free tier models
@@ -3236,13 +3399,36 @@ class RouterCore:
                     logger.debug(
                         f"[{request_id}] Candidate {candidate.provider}/{candidate.model} not in free tier list"
                     )
+                    rejected.append(
+                        {
+                            "provider": candidate.provider,
+                            "model": candidate.model,
+                            "reason": "not in free-tier model list",
+                        }
+                    )
                     continue
 
             available_candidates.append(candidate)
 
         if not available_candidates:
+            # #1448: at WARNING, because this request is failing and the reason
+            # list is the only explanation that survives the request.
+            if rejected:
+                logger.warning(
+                    f"[{request_id}] No usable candidates for {model_id}: "
+                    + ", ".join(
+                        f"{r['provider']}/{r['model']} ({r['reason']})"
+                        for r in rejected[:10]
+                    )
+                    + (f" ... {len(rejected) - 10} more" if len(rejected) > 10 else "")
+                )
             raise HTTPException(
-                status_code=503, detail="No healthy providers available for the request"
+                status_code=503,
+                detail={
+                    "message": "No healthy providers available for the request",
+                    "model": model_id,
+                    "rejected": rejected[:20],
+                },
             )
 
         # Sort by success rate and latency
@@ -3281,6 +3467,11 @@ class RouterCore:
                 f"{type(_bump_exc).__name__}: {_bump_exc!r}"
             )
 
+        # #1413: the policy plan is filled in below, either by the smart-routing
+        # block (which already classified the request) or by its own classify
+        # pass when that stack is inert. None means "nothing to apply".
+        _policy_plan = None
+
         # ponytail: #481 smart-routing hook. Classify request -> pick chain via
         # ChainSelector (capability mask + tier floor + predicted E[time]).
         # ROUTER_ENABLED=1 reorders candidates; dry-run only logs X-Route-Chain.
@@ -3288,6 +3479,11 @@ class RouterCore:
             try:
                 _extract, _classify, _fmt = self._smart_fx
                 _features = _extract(request)
+                # Reuse the classification the smart stack just computed rather
+                # than classifying twice (#1413).
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, _features
+                )
                 _tier = _classify(
                     _features, header_override=request.get("x-route-tier")
                 )
@@ -3386,6 +3582,49 @@ class RouterCore:
                     request_id,
                     type(_smart_exc).__name__,
                     _smart_exc,
+                )
+
+        # #1413: apply the policy ordering. A no-op unless L4_POLICY_DISPATCH is
+        # on and the policy names a candidate that already survived health,
+        # quota and cooldown filtering above - the hook never adds a provider.
+        if _policy_plan is None and self._smart_fx is None:
+            try:
+                from proxy_app.routing.request_features import (
+                    extract_request_features,
+                )
+
+                _policy_plan = self._plan_policy_dispatch(
+                    available_candidates, extract_request_features(request)
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
+                )
+        if _policy_plan is not None and _policy_plan.changed:
+            try:
+                from proxy_app.routing.policy_dispatch import apply_plan
+
+                available_candidates = apply_plan(available_candidates, _policy_plan)
+                _policy_md = _policy_plan.metadata()
+                _lp = request.get("litellm_params")
+                if isinstance(_lp, dict) and isinstance(_lp.get("metadata"), dict):
+                    _lp["metadata"].update(_policy_md)
+                logger.info(
+                    "[%s] policy dispatch: category=%s target=%s resolved=%s",
+                    request_id,
+                    _policy_plan.category,
+                    _policy_plan.policy_target,
+                    _policy_plan.resolved_target,
+                )
+            except Exception as _policy_exc:
+                logger.debug(
+                    "[%s] policy dispatch skipped: %s: %s",
+                    request_id,
+                    type(_policy_exc).__name__,
+                    _policy_exc,
                 )
 
         if requirements.streaming:

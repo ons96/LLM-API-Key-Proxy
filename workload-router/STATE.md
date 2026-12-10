@@ -2,7 +2,7 @@
 
 Current concise cross-harness handoff: `../HANDOFF-CURRENT-newapi-sidecar.md`.
 Standalone prompt: `../RESUME-newapi-sidecar.txt`. Implementation checkpoint
-`1586913` is pushed; 402 tests passed. The entries below are chronological, so
+`ec88ffd` is pushed; 405 tests passed. The entries below are chronological, so
 read the final checkpoints rather than an old repeated "next action" section.
 
 ## Current status
@@ -1860,5 +1860,299 @@ Limits and next:
   exceptions, same-model mapping semantics, post-output stream failures, quotas
   under load, canary entrypoint provisioning and VPS-40 resource/restart/rollback.
 
-Next: review the remaining partial/absent routes with each external consumer and
-prepare the canary gate evidence; do not deploy or cut over traffic.
+## VPS canary live verification and rollback - 2026-11-05
+
+- Deployed merged `bfe91ff` to `/opt/newapi-sidecar/releases/bfe91ff` with the
+  `usable_completion()` empty-`tool_calls` fix (runtime SHA-256
+  `526473430f413684dd1649e5037755d4b5574c1df3ddd797be85e9721a814a91`). The
+  previous unit was backed up as
+  `/etc/systemd/system/newapi-sidecar-canary.service.bak-before-bfe91ff`; the
+  unit also gained `StartLimitIntervalSec=300` and `StartLimitBurst=3` after a
+  failed-start loop. PR #360 merged as `bfe91ff`; full suite 403 passed and
+  focused runtime tests 27 passed (existing asyncio_mode warning only).
+- Strict loopback route `bluesminds-canary`: channel 8, alias/model
+  `nvidia/ising-calibration-1.5-31b`, profile `auto-chat`, single key, default
+  group, `limits={"rpm":4,"tpm":8192}`. `/health`, `/healthz` and `/v1/models`
+  returned 200; the pre-stop memory peak was 42,758,144 bytes (42.7 MB) under
+  the 128 MB cap. This route is chat-only; no `auto-coding` or tool route exists.
+- The upstream was intermittently unavailable: a direct call at 04:46 succeeded,
+  sidecar calls at 04:59-05:06 timed out at 30 s, and New-API logged 504 after
+  60 s. A direct 16-token recovery call at 05:06:08 returned 200 in 1.936 s. The
+  installed runtime hash matched the release containing the fix, so the
+  discrepancy was not a stale-code install.
+- Live evidence after recovery: sidecar non-stream chat returned 200 in 15.745 s
+  (`auto-chat`, 20 input/10 output); SSE returned 200 in 12.658 s with 19
+  `data:` events and `[DONE]`; the ledger recorded both as successes. A
+  bounded 4-RPM burst completed 4/4 non-stream calls in 16.5-17.8 s (20 input
+  tokens each). An immediate fifth call was rejected locally in 4 ms, so only
+  four dispatched, but the observed status was **503**, not 429 (66-byte
+  response; body not retained). Treat the status semantics as an open protocol
+  caveat, not a 429 pass.
+- One older `invalid_response` ledger row (2.5 s) remains unexplained and was
+  not reproduced after recovery. The final ledger showed 10 decisions: 6
+  successes, 3 timeouts and 1 invalid_response. The 30 s failures were
+  upstream timeouts, not a claim that all historical startup races are fixed.
+- Rollback completed: `RetryTimes` was restored from 0 to 3 with
+  `PUT /api/option/` (HTTP 200; a subsequent GET returned `3`); the canary was
+  stopped and disabled (`MainPID=0`); `127.0.0.1:8124/health` became
+  unreachable. Legacy checks returned 200 for `:8000/health`,
+  `:8001/api/status` and `:8123/healthz`. The release and route database remain
+  for a future canary; no production traffic was cut over.
+- Remaining gates: only a chat-only route exists; there is no tool-capable
+  coding route. Same-model failover was not tested because each tested provider
+  has one local key. The load was a bounded 4-request burst, not sustained load
+  or quota-reset evidence. The admin JWT is short-lived and expired at 05:13:40
+  UTC, so an unattended restart needs a fresh token; the proof command still
+  points at the old `0e84d76/tools/newapi_channel_proof.py`. Fifth-request
+  503-vs-429 semantics and VPS strict-config provisioning remain open. Do not
+  cut over.
+
+## Strict provisioning, live gates and local cutover - 2026-11-05
+
+- Applied the strict New-API configuration with a full backup at
+  `/etc/newapi-sidecar/backups/v2-strict-20261105-052743/`: `RetryTimes=0`,
+  empty `param_override` on channels 3 and 4, private `router/agnes-kios` and
+  `router/agnes-crow` aliases on channels 10 and 11, and four strict routes
+  (`bluesminds-canary`, `groq-tools`, `agnes-kios`, `agnes-crow`). Channel-key
+  hashes were unchanged across the metadata updates.
+- Refreshed the admin/proof token, pointed the proof helper at the release, and
+  deployed `ec88ffd` to `/opt/newapi-sidecar/releases/ec88ffd`. The canary is
+  active on loopback `:8124` but remains disabled. Startup audit passed with
+  channels 8, 3, 10 and 11. The admin token is short-lived (expires 05:40:39
+  UTC); unattended restart still needs a refresh flow.
+- Tool gate: authenticated HTTP tool request returned 200 on `agnes-kios` with
+  real `tool_calls`. Same-model failover gate: forced `agnes-crow` first;
+  CrowLLM returned 403 quota, then `agnes-kios` succeeded in two attempts.
+  Local quota gate: four `north-mini-code:free` successes, fifth rejected as
+  `rate_limit`/60 s, sixth succeeded after the minute window.
+- Client cutover: changed only OpenCode `vps-gateway` to the local sidecar
+  tunnel `localhost:8124`; 22 sidecar models cover all 15 provider models.
+  `coding-fast` returned 200 via `agnes-kios`. `custom` remains on legacy
+  `:8000`; legacy `/health` still returns 200. Config backup:
+  `opencode.json.bak-before-sidecar-cutover-20261105-054407`.
+- Code: `cb6824d` maps quota-only dead ends to 429; `ec88ffd` preserves an
+  upstream failure class when routes are merely cooling down. Full suite:
+  405 passed. No credentials were printed or committed.
+- Remaining limitations: CrowLLM channel 11 is out of quota; KiosAPI has an
+  observed 2 RPM upstream limit versus the local 4 RPM setting; a 16-token
+  request hit a transient `invalid_response`; the real OpenCode process may
+  need a config reload; and the short-lived token prevents unattended restart.
+  This is local canary evidence, not production readiness.
+
+## Checkpoint: S1 attempt grading (local only, not pushed)
+
+`router_server.py` no longer records `success` when a provider stream or
+completion ends cleanly. Each chat completion issues a 32-hex
+`X-Router-Attempt-Id`; the attempt stays pending until the client reports a
+verdict through `POST /v1/router/outcome` with
+`{attempt_id, grade, verdict}`. The verdict enum is closed
+(`pass`, `fail_build`, `fail_lint`, `fail_test`, `fail_scope`, `fail_tamper`,
+`timeout`, `unknown`); unknown ids, booleans sent as strings, free-text
+verdicts and regrades are rejected. Legacy `{deployment, outcome}` payloads
+still work so old clients keep functioning, but they are no longer treated as
+ground truth. Only `pass` may carry `grade=true`, so a client without an oracle
+cannot report `unknown` (or any failure verdict) as a success.
+
+Tests: `415 passed` (was 402); new `tests/test_attempts.py` covers id
+uniqueness, the closed enum, regrade rejection, boolean typing, grade/verdict
+agreement and prompt-free persistence, plus an HTTP round-trip in
+`tests/test_provider_faults.py`.
+
+Formerly open gap, closed by the `S1 sidecar attempt protocol` checkpoint
+below: `newapi_server.py` / `quota_ledger` accept client verdicts.
+
+## Checkpoint: S1 sidecar attempt protocol (verified, 2026-11-10)
+
+`newapi_server.py` returns `X-Router-Attempt-Id` (the ledger decision id) on
+chat completions, native streams and both Responses paths. `POST
+/v1/router/outcome` accepts `{attempt_id, grade, verdict}` and stores it through
+`QuotaLedger.grade_attempt`: closed verdict enum shared with
+`router_state.VERDICTS`, one grade per attempt, `grade=true` only for `pass`.
+`evidence()` no longer treats a completed HTTP 200 as a success; ungraded
+attempts leave both Beta priors unchanged while operational failures still
+count as failures. Existing ledger files gain a nullable `verdict` column on
+startup (in-place `ALTER TABLE`, no rebuild).
+
+Verification: `python3 -m pytest tests -o addopts= -q` -> 419 passed (415
+before this milestone). No provider call, no new dependency; fake adapters
+only, and the HTTP tests use a loopback server with no credentials.
+
+## Checkpoint: S2 client oracle (verified, 2026-11-10)
+
+`tools/verify_pristine.py` is the harness-agnostic oracle from
+`docs/verification-protocol.md` section 8. It grades a working-tree diff in a
+detached worktree at the base commit, applies only the non-test source diff,
+restores runner manifests from the base commit (so a patched Makefile or
+`scripts.test` cannot grade itself), and runs V4 (skip/tamper and path scope),
+V0 (`py_compile`) and V2 (the base commit's own runner, restricted to the
+changed test subset when it can be identified). It has a closed eight-value
+verdict enum, per-tier timeout, and an idempotent verdict cache keyed by
+diff + base sha + runner. `post_verdict()` sends only
+`{attempt_id, grade, verdict, oracle, duration_ms}`; it is deliberately not
+wired to the router or an OpenCode plugin yet.
+
+Verification: `python3 -m pytest tests -o addopts= -q` -> 428 passed (419 +
+9). The nine new tests are the eight section 8.7 acceptance tests plus the
+bounded-post test; fixtures use throwaway git repos and no provider or
+network access.
+
+## Checkpoint: prior-neutral unknown verdict (verified, 2026-11-12)
+
+`QuotaLedger.grade_attempt` stored `verdict=unknown, grade=false` as
+`quality=0`, so an honest "no oracle" report raised the route's failure prior
+and `evidence()` counted it as a failure. That contradicts design v2 section
+2.1 invariant 1 ("unknown is not success ... priors stay put"). Unknown now
+closes the attempt (verdict stored, regrade still refused) while leaving
+`quality` NULL, so neither alpha nor beta moves; operational failures and
+`timeout` still count as failures. Regression test added in
+`tests/test_quota_ledger.py`.
+
+Added `workload-router/conftest.py` so the suite also runs from the repo root;
+previously only `cd workload-router && pytest tests` put the modules on
+`sys.path`.
+
+The outcome boundary on both servers now accepts `{"verdict": "unknown"}`
+without a `grade` field, matching verification-protocol section 6; every other
+verdict still requires a boolean grade, and unknown stays prior-neutral.
+
+Verification: focused quota ledger 17 passed; oracle acceptance 9 passed; full
+suite 429 passed from `workload-router/` and from the worktree root
+(`python3 -m pytest workload-router/tests -o addopts= -q`). No provider call,
+no new dependency, no VPS change.
+
+## Cutover readiness check - 2026-11-12
+
+Read-only check of VPS 40 and the local client. `llm-gateway.service` is enabled
+and active on :8000 (218 MB RSS; `/v1/models` returns 1941 entries).
+`newapi-sidecar-canary.service` is active but **disabled** at boot, bound to
+loopback :8124 (3.5 MB RSS); `/etc/newapi-sidecar/routes.json` is root-owned,
+so the route list was not inspectable without privilege. The local :8124 tunnel
+is gone and both OpenCode providers (`vps-gateway`, `custom`) point at
+`http://localhost:8000/v1`. An authenticated sidecar probe returned `401
+invalid sidecar token` because no sidecar client key is present in the current
+client config; `/health` returned 200.
+
+Conclusion: production cutover was **not** performed. The sidecar is a narrow
+canary with known upstream quota limits, is not enabled at boot, and has no
+sustained-load, restart or rollback evidence against the 1941-model legacy
+gateway. Do not retire :8000 until the S2 oracle is wired, the canary survives
+a reboot unaided, and a load/rollback drill passes.
+
+## Four-gate cutover check - 2026-11-12
+
+Ran the agreed gates against the live canary and locally. Result: **not ready**.
+
+1. Reboot survival: **FAIL**. The unit was `disabled`, and a cold start failed
+   with `catalog HTTP status 401` at `admin.audit()`. `NEWAPI_ADMIN_TOKEN` and
+   `NEWAPI_PROOF_ADMIN_TOKEN` both expired at 2026-11-05 05:40 UTC; every
+   preserved copy (`admin.token`, `sidecar.env`, and the pre-refresh backup)
+   carries the same expired `exp`. A reboot would leave the canary down.
+2. Real client: **PASS at code level**. `tools/verify_newapi.py --binary
+   /home/osees/new-api/bin/new-api --opencode $(command -v opencode)` printed
+   `passed: true`: three TOTP-audited channels started, 22 models, chat, coding
+   and 19 legacy aliases answered, and the installed OpenCode 1.19.5 completed
+   the scripted tool loop. This validates the code path, not the deployed
+   canary.
+3. Bounded load: **NOT RUN** against the canary because it was down. Local
+   `tools/resource_smoke.py` returned `{"health": 200, "route": 200,
+   "rss_kb": 26264}`; the verifier measured New-API at 132,768 KiB and the
+   sidecar plus fixture at 44,276 KiB.
+4. Rollback: **PARTIAL**. Stopping the canary left `llm-gateway`, `new-api`,
+   `zeroclaw` and `zeroclaw-search-router` active, and `:8000/health` returned
+   200. The canary could not be restarted because of gate 1.
+
+No VPS reboot was performed. `llm-gateway`, `new-api`, `zeroclaw*` are enabled
+at boot; the canary is not, and it is not wired into zeroclaw. Canary state
+after the check is `inactive`, `disabled`; all other services are `active`,
+`enabled`. `sidecar.env` was not modified by this check.
+
+Durable-token path found for the next attempt: log in at `POST /api/user/login`
+with `ROOT_PASSWORD` from `/opt/new-api/new-api.env`, verify the TOTP from
+`NEWAPI_PROOF_TOTP_SECRET_FILE`, then `POST /api/verify` with
+`{scope: "access_token.generate", context: {scopes, expires_at: 0}}` and
+`POST /api/user/access_tokens` with `X-Security-Proof`. `expires_at: 0` means
+never expires. New-API rate-limits this flow; do not retry a 429, wait for the
+window to clear. A degraded startup-audit mode was considered and rejected
+because it would serve private aliases without the strict-config audit.
+
+## S0 cost vector split - 2026-11-17
+
+- Split the score's blended money term into `cost_money` and `cost_opportunity`,
+  stored both per attempt, and stored `elapsed_s` at settlement. They are summed
+  only inside `Scored.effective_money`, so ranking is numerically identical to
+  revision 2 while `QuotaLedger.cost_report(days)` can return dollars,
+  opportunity and time as three numbers. Diagnostics expose `cost_7d`.
+- `cost_opportunity` is still the revision-2 utilisation term
+  (`quota_lambda * pressure`), not the displacement shadow price of design v2
+  §6, so every report labels itself `pricing: "utilisation"` until S4.
+- Added `Weights.time_value` as the single lambda_T override, plus
+  `SIDECAR_LAMBDA_T` to set it. Unset keeps the profile defaults (0.003 coding,
+  0.001 chat); no value is chosen in code. Units are currency per second.
+- Priced quota through that same exchange rate: `allowance_seconds` is how many
+  seconds of waiting one whole provider allowance is worth, and the quota price
+  per unit of pressure is `lambda_T * allowance_seconds` (defaults reproduce the
+  old 0.01 exactly). `SIDECAR_ALLOWANCE_SECONDS` tunes it. This is the part of
+  "quota value depends on scarcity" that S0 can hold; allowance expiry and
+  substitutable supply stay in S4, and `escalation_cost` remains a separate
+  policy number.
+- `monthly_budget` is now a real cap: `money_month` is a UTC calendar-month
+  axis, checked independently of `money_day`, so entering both enforces whichever
+  is stricter and entering neither leaves the budget unbounded. Window bounds
+  moved to `QuotaLedger._window()`, which also makes the retry hint point at the
+  real reset instead of a flat 60/86400 seconds. Pacing (`remaining / days_left`)
+  is left for S4: it prices a dollar, it does not refuse one.
+- Stores client-reported verification time: `duration_ms` on
+  `/v1/router/outcome` becomes `oracle_ms`, reported as `oracle_s` beside
+  `elapsed_s` instead of being added to it. The ladder cannot choose a direction
+  without measuring `v`, and `v` was the one input nothing recorded.
+- `credit_renewal` separates a one-time grant (`none`, metered on the lifetime
+  `credits` axis) from a daily check-in balance (`daily`, metered on a day
+  window), so a refilling balance stops looking exhausted after one spend.
+  Consumer prices stay 0 for credit-funded routes; the provider tariff lives in
+  `credit_*_price`.
+- `free_only` is audited rather than assumed: priced routes are logged once at
+  startup and listed by `/v1/router/diagnostics`, and remain excluded from
+  scoring. It is deliberately not a startup error; the reason and the
+  contradiction with design §14 Q9 are in `docs/DESIGN-v3-review-notes.md`.
+- Full suite: **443 passed, 3 failed**. The three failures are
+  `test_verify_pristine.py` acceptance 3, 7 and 8, which fail identically at base
+  commit `9b5b5ac` (environment-dependent), so they are not regressions.
+  `test_acceptance_5`, the `make` fixture issue, passes on this machine.
+- No VPS change, deployment, service restart, or credential access.
+
+## Benchmark source decision - 2026-11-17
+
+- Added `docs/benchmark-sources-and-trust.md`: the router consumes a pinned git
+  artifact produced by the existing `coding-agents-leaderboard` GitHub Action
+  (daily change-gated scrape, committed CSV) instead of scraping Artificial
+  Analysis itself, calling the AA API, or running a scheduled job on VPS 40.
+  There is no manual JSON import step anywhere in the path.
+- The document records which benchmarks must not be ranked on and why:
+  SWE-bench Verified (no accepted runs since 2026-02-26), Aider polyglot (stale
+  since 2025), MMLU (saturated and contaminated), LMArena (preference, not
+  coding ability), Terminal-Bench (scaffold-dependent) and Vals AI are excluded
+  or context-only. AA's own primary runs, SWE-rebench and BenchLM (capped
+  weight) are the usable signals; LiveCodeBench is a floor, not a ranking.
+- Reasoning effort is documented as a route dimension rather than a score
+  adjustment, so the ladder can escalate effort before escalating model.
+- Also fixes the naming of the model-identity join: reuse
+  `canonical_names.yaml`/`model_alias_mapping.json` and keep the `~` fuzzy
+  marker, so an unmatched model inherits no prior.
+- Source decision only: no ingest code, no provider call, no network in tests.
+  Nothing was deployed and VPS 40 was not modified.
+
+## Catalog breadth and prior precedence - 2026-11-17
+
+- Catalog size is a feature, not a defect: the owner wants the widest possible
+  route list so the system degrades to slow or weak models instead of failing.
+  This replaces the earlier "shrink the catalog" recommendation, and the
+  "add a provider only if it fixes scarcity" line is withdrawn.
+- Dead routes are archived rather than deleted. A route that fails its probe is
+  marked `dead` and excluded from dispatch, then re-probed weekly, so no request
+  is spent on a route already known to be down. Unverified routes are
+  dispatchable only when nothing verified is available.
+- Prior precedence is recorded in `docs/benchmark-sources-and-trust.md`: the
+  Artificial Analysis intelligence index is the primary broad-coverage prior,
+  with the coding/agentic index as corroboration where a model has one. The
+  coding index alone would leave most of a wide catalog without a prior.
+- No code or test change in this step; VPS 40 was not modified.

@@ -22,13 +22,19 @@ from typing import Iterator
 import uuid
 
 
-AXES = {"rpm", "rpd", "tpm", "tpd", "credits", "money_day"}
+AXES = {"rpm", "rpd", "tpm", "tpd", "credits", "credits_day", "money_day", "money_month"}
 QUOTA_TYPES = {"unlimited", "rate_limited", "credit_based", "paid", "unknown"}
 # The canonical provider vocabulary also uses free_daily/free_one_time/no_key.
 # These are the sidecar's funding classes; quota_type remains the feasibility
 # mechanism and is deliberately not overloaded with price information.
 FREE_CLASSES = {"free_unlimited", "free_limited", "free_credits", "paid", "unknown"}
 STATUSES = {"reserved", "started", "success", "failure", "cancelled"}
+# Closed client-verdict enum, identical to router_state.VERDICTS. Only `pass`
+# may carry grade=true: a clean HTTP 200 without a verdict is not correctness.
+VERDICTS = frozenset({
+    "pass", "fail_build", "fail_lint", "fail_test",
+    "fail_scope", "fail_tamper", "timeout", "unknown",
+})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS providers (
     provider_id TEXT PRIMARY KEY, base_url TEXT, env_var TEXT, quota_type TEXT,
@@ -57,7 +63,8 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
     input_tokens INTEGER, output_tokens INTEGER, usage_estimated INTEGER,
     credit_used REAL, ttft_ms REAL, reasoning_ttft_ms REAL, latency_ms REAL,
     tokens_per_second REAL, error_class TEXT, quality INTEGER,
-    streaming INTEGER NOT NULL DEFAULT 0, benchmark_id TEXT
+    streaming INTEGER NOT NULL DEFAULT 0, benchmark_id TEXT, verdict TEXT,
+    cost_money REAL, cost_opportunity REAL, elapsed_s REAL, oracle_ms REAL
 );
 CREATE INDEX IF NOT EXISTS decision_evidence ON routing_decisions(route_id, step, completed_at);
 CREATE INDEX IF NOT EXISTS decision_pending ON routing_decisions(status, created_at);
@@ -102,6 +109,16 @@ def token_count(value: object, name: str) -> int:
     return int(number)
 
 
+def cost_or_none(value: object, name: str) -> float | None:
+    """Store an unknown (infinite) cost as NULL so it cannot poison SUM()."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    number = float(value)
+    if math.isnan(number) or number < 0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return None if math.isinf(number) else number
+
+
 def _percentile(values: list[float], fraction: float) -> float:
     """Linear-interpolated percentile, matching the gateway's TPS export."""
     if not values:
@@ -138,7 +155,11 @@ class Route:
     credit_input_price: float | None = None
     credit_output_price: float | None = None
     credit_balance: float | None = None
+    # "none" is a one-time grant that never comes back; "daily" is a check-in
+    # balance that refills, so it is metered on a day window instead of drained.
+    credit_renewal: str = "none"
     daily_budget: float | None = None
+    monthly_budget: float | None = None
     shadow_price: float = 1.0
     latency_ms: float = 2000.0
     prior_success: float = 2.0
@@ -160,6 +181,8 @@ class Route:
                 raise ValueError(f"invalid {name}")
         if self.quota_type not in QUOTA_TYPES:
             raise ValueError("unknown quota_type")
+        if self.credit_renewal not in {"none", "daily"}:
+            raise ValueError("unknown credit_renewal")
         if token_count(self.channel_id, "channel_id") < 1:
             raise ValueError("channel_id must be positive")
         for name in ("context_window", "output_limit"):
@@ -170,7 +193,8 @@ class Route:
             if getattr(self, name) is not None and not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean or unknown")
         for name in ("input_price", "output_price", "cached_input_price",
-                     "credit_input_price", "credit_output_price", "credit_balance", "daily_budget"):
+                     "credit_input_price", "credit_output_price", "credit_balance",
+                     "daily_budget", "monthly_budget"):
             if getattr(self, name) is not None:
                 nonnegative(getattr(self, name), name)
         for name in ("shadow_price", "latency_ms", "prior_success", "prior_failure", "cache_ttl_seconds", "prefill_ms_per_token", "handoff_ms"):
@@ -265,6 +289,15 @@ class QuotaLedger:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
+        # Add the client-verdict column to ledgers created before S1 grading.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(routing_decisions)")}
+        if "verdict" not in columns:
+            self.db.execute("ALTER TABLE routing_decisions ADD COLUMN verdict TEXT")
+        # S0 cost vector: money, opportunity and elapsed time stay separate per
+        # attempt and are only blended at decision time (design v2 §2.1).
+        for column in ("cost_money", "cost_opportunity", "elapsed_s", "oracle_ms"):
+            if column not in columns:
+                self.db.execute(f"ALTER TABLE routing_decisions ADD COLUMN {column} REAL")
         self.lock = threading.RLock()
 
     @contextmanager
@@ -284,9 +317,14 @@ class QuotaLedger:
             db.execute("INSERT OR REPLACE INTO routes VALUES (?, ?)", (route.route_id, json.dumps(asdict(route))))
             scopes = [(route.model_id, route.key_id, route.limits), ("*", "*", dict(route.provider_limits))]
             if route.credit_balance is not None:
-                scopes[1][2]["credits"] = route.credit_balance
+                # A refilling balance is a window, not a total: metering it on
+                # `credits` would drain it forever and wrongly avoid the route.
+                renewal_axis = "credits_day" if route.credit_renewal == "daily" else "credits"
+                scopes[1][2][renewal_axis] = route.credit_balance
             if route.daily_budget is not None:
                 scopes[1][2]["money_day"] = route.daily_budget
+            if route.monthly_budget is not None:
+                scopes[1][2]["money_month"] = route.monthly_budget
             for model, key, limits in scopes:
                 for axis, value in limits.items():
                     db.execute(
@@ -323,12 +361,29 @@ class QuotaLedger:
         ).fetchall()
 
     @staticmethod
-    def _start(axis: str, now: float, offset: int) -> float:
+    def _window(axis: str, now: float, offset: int) -> tuple[float, float]:
+        """Start of the window holding `now`, and when its usage stops counting.
+
+        Request and token windows are calendar days by default. A money month is
+        a UTC calendar month because that is how providers bill, and it ignores
+        `day_offset` rather than shifting the month boundary. Rolling minute
+        axes report the next minute as their reset so a retry hint is never
+        zero. Adding a weekly or five-hour money cap is one branch here plus the
+        field that feeds it.
+        """
         if axis in {"rpm", "tpm"}:
-            return now - 60
-        if axis in {"rpd", "tpd", "money_day"}:
-            return math.floor((now - offset) / 86400) * 86400 + offset
-        return 0.0
+            return now - 60, now + 60
+        if axis in {"rpd", "tpd", "money_day", "credits_day"}:
+            start = math.floor((now - offset) / 86400) * 86400 + offset
+            return start, start + 86400
+        if axis == "money_month":
+            moment = datetime.fromtimestamp(now, timezone.utc)
+            start = datetime(moment.year, moment.month, 1, tzinfo=timezone.utc).timestamp()
+            following = (datetime(moment.year + 1, 1, 1, tzinfo=timezone.utc)
+                         if moment.month == 12 else
+                         datetime(moment.year, moment.month + 1, 1, tzinfo=timezone.utc))
+            return start, following.timestamp()
+        return 0.0, now + 86400
 
     def _usage(self, scope: tuple[str, str, str], axis: str, start: float) -> float:
         # Outstanding started attempts remain charged beyond a window boundary.
@@ -376,12 +431,13 @@ class QuotaLedger:
             ceiling = min(values)
             axis = limit["window_type"]
             scope = (limit["provider_id"], limit["model_id"], limit["key_id"])
-            used = self._usage(scope, axis, self._start(axis, now, limit["day_offset"]))
+            window_start, window_reset = self._window(axis, now, limit["day_offset"])
+            used = self._usage(scope, axis, window_start)
             projected = used + amounts[axis]
             pressure = max(pressure, projected / ceiling if ceiling else 1.0)
             if projected > ceiling or ceiling == 0:
-                delay = 60.0 if axis in {"rpm", "tpm"} else 86400.0
-                return Capacity(False, f"exhausted_{axis}", min(1.0, pressure), delay)
+                return Capacity(False, f"exhausted_{axis}", min(1.0, pressure),
+                                max(1.0, window_reset - now))
         return Capacity(True, pressure=min(1.0, pressure))
 
     @staticmethod
@@ -389,7 +445,8 @@ class QuotaLedger:
         cost = route.money(input_tokens, output_tokens)
         credit = route.credit_money(input_tokens, output_tokens)
         return {"rpm": 1.0, "rpd": 1.0, "tpm": input_tokens + output_tokens,
-                "tpd": input_tokens + output_tokens, "credits": credit, "money_day": cost}
+                "tpd": input_tokens + output_tokens, "credits": credit,
+                "credits_day": credit, "money_day": cost, "money_month": cost}
 
     def capacity(self, route: Route, input_tokens: int, output_tokens: int, now: float | None = None) -> Capacity:
         token_count(input_tokens, "input_tokens")
@@ -401,6 +458,7 @@ class QuotaLedger:
                 profile: str, step: str, session_id: str = "", score: float | None = None,
                 baseline_tokens: int = 0, compressed_tokens: int = 0,
                 streaming: bool = False, benchmark_id: str | None = None,
+                cost_money: float = 0.0, cost_opportunity: float = 0.0,
                 now: float | None = None) -> str | None:
         """Check and reserve every per-key/shared-pool axis in one transaction."""
         token_count(input_tokens, "input_tokens")
@@ -415,11 +473,13 @@ class QuotaLedger:
                 """INSERT INTO routing_decisions
                    (id, route_id, provider_id, model_id, key_id, channel_id, session_hash,
                     profile, step, created_at, status, score, baseline_tokens, compressed_tokens,
-                    reserved_input, reserved_output, streaming, benchmark_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?)""",
+                    reserved_input, reserved_output, streaming, benchmark_id,
+                    cost_money, cost_opportunity)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (identity, route.route_id, route.provider_id, route.model_id, route.key_id,
                  route.channel_id, session_hash, profile, step, current, score,
-                 baseline_tokens, compressed_tokens, input_tokens, output_tokens, int(streaming), benchmark_id),
+                 baseline_tokens, compressed_tokens, input_tokens, output_tokens, int(streaming), benchmark_id,
+                 cost_or_none(cost_money, "cost_money"), cost_or_none(cost_opportunity, "cost_opportunity")),
             )
             scopes = {(route.provider_id, route.model_id, route.key_id, axis) for axis in AXES}
             # Keep pool history even when the operator adds a shared ceiling later.
@@ -480,10 +540,10 @@ class QuotaLedger:
             db.execute(
                 """UPDATE routing_decisions SET completed_at=?, status=?, input_tokens=?, output_tokens=?,
                    usage_estimated=?, credit_used=?, ttft_ms=?, reasoning_ttft_ms=?, latency_ms=?,
-                   tokens_per_second=?, error_class=?, quality=? WHERE id=?""",
+                   tokens_per_second=?, error_class=?, quality=?, elapsed_s=? WHERE id=?""",
                 (current, "success" if success else "failure", actual_input, actual_output,
                  int(estimated), amounts["credits"], ttft_ms, reasoning_ttft_ms, latency_ms,
-                 tps, error_class, None if quality is None else int(quality), identity),
+                 tps, error_class, None if quality is None else int(quality), latency_ms / 1000, identity),
             )
 
     def cooldown(self, route: Route, error_class: str, *, retry_after: float | None = None,
@@ -508,7 +568,12 @@ class QuotaLedger:
             )
 
     def evidence(self, route: Route, step: str) -> tuple[float, float, float]:
-        """Graded correctness outranks HTTP success; operational failures still count."""
+        """Only a client verdict grades correctness.
+
+        A settled attempt with no verdict is neither a success nor a failure:
+        the priors stay put until the client reports build/test evidence.
+        Operational failures still count as failures on their own.
+        """
         with self.lock:
             rows = self.db.execute(
                 """SELECT quality, status, latency_ms FROM routing_decisions WHERE route_id=?
@@ -521,7 +586,7 @@ class QuotaLedger:
                        AND status IN ('success', 'failure') ORDER BY completed_at DESC LIMIT 200""",
                     (route.route_id,),
                 ).fetchall()
-        successes = sum(row["quality"] != 0 and row["status"] == "success" for row in rows)
+        successes = sum(row["quality"] == 1 and row["status"] == "success" for row in rows)
         failures = sum(row["quality"] == 0 or row["status"] == "failure" for row in rows)
         latencies = [row["latency_ms"] for row in rows if row["latency_ms"] is not None]
         latency = sum(latencies) / len(latencies) if latencies else route.latency_ms
@@ -534,12 +599,106 @@ class QuotaLedger:
             if db.execute("UPDATE routing_decisions SET quality=? WHERE id=? AND status IN ('success', 'failure')", (int(passed), identity)).rowcount != 1:
                 raise ValueError("attempt is not complete")
 
+    def grade_attempt(self, identity: str, grade: bool, verdict: str,
+                      oracle_ms: float | None = None) -> None:
+        """Store one client verdict for a completed attempt.
+
+        Unknown is not success: only verdict `pass` may carry grade=true, so a
+        harness without an oracle cannot promote `unknown` to a win. Verdicts
+        are a closed enum and an attempt is graded at most once.
+
+        `oracle_ms` is the verification time the client measured. It is stored
+        beside provider time rather than added to it, because the ladder needs
+        the two separately (design v2 §2.1, §4.1).
+        """
+        if not isinstance(grade, bool):
+            raise ValueError("grade must be a boolean")
+        if not isinstance(verdict, str) or verdict not in VERDICTS:
+            raise ValueError(f"unsupported verdict: {verdict}")
+        if oracle_ms is not None:
+            nonnegative(oracle_ms, "oracle_ms")
+        if grade and verdict != "pass":
+            raise ValueError("grade must be false unless verdict is 'pass'")
+        if not grade and verdict == "pass":
+            raise ValueError("verdict 'pass' requires grade true")
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT status, quality, verdict FROM routing_decisions WHERE id=?",
+                (identity,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown attempt_id")
+            if row["verdict"] is not None or row["quality"] is not None:
+                raise ValueError("attempt already graded")
+            if row["status"] != "success":
+                raise ValueError("attempt is not complete")
+            # `unknown` closes the attempt without moving either prior: no
+            # oracle is evidence of neither correctness nor failure. Storing
+            # it as quality=0 would penalise a route for a lack of evidence.
+            quality = None if verdict == "unknown" else int(grade)
+            db.execute(
+                "UPDATE routing_decisions SET quality=?, verdict=?, oracle_ms=? WHERE id=?",
+                (quality, verdict, None if oracle_ms is None else float(oracle_ms), identity),
+            )
+
     def decision(self, identity: str) -> dict:
         with self.lock:
             row = self.db.execute("SELECT * FROM routing_decisions WHERE id=?", (identity,)).fetchone()
             if row is None:
                 raise KeyError(identity)
             return dict(row)
+
+    def cost_report(self, days: float = 7) -> dict:
+        """Dollars, opportunity and wall-clock for one window, as three numbers.
+
+        Costs are the decision-time estimate stored with each attempt, so they
+        describe what the router believed it was spending. `credit_used` and the
+        usage columns hold the provider-reported actuals.
+        """
+        if (isinstance(days, bool) or not isinstance(days, (int, float))
+                or not math.isfinite(days) or not 1 <= days <= 365):
+            raise ValueError("days must be a finite number between 1 and 365")
+        cutoff = time.time() - days * 86400
+        classes = {route.route_id: route.free_class for route in self.routes()}
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT route_id, COUNT(*) AS attempts, SUM(cost_money) AS cost_money,
+                          SUM(cost_opportunity) AS cost_opportunity, SUM(elapsed_s) AS elapsed_s,
+                          SUM(oracle_ms) AS oracle_ms
+                   FROM routing_decisions
+                   WHERE created_at >= ? AND status IN ('success', 'failure')
+                   GROUP BY route_id""",
+                (cutoff,),
+            ).fetchall()
+        totals = {"attempts": 0, "cost_money": 0.0, "cost_opportunity": 0.0,
+                  "elapsed_s": 0.0, "oracle_ms": 0.0}
+        by_class: dict[str, dict[str, float]] = {}
+        for row in rows:
+            bucket = by_class.setdefault(classes.get(row["route_id"], "unknown"),
+                                         {"attempts": 0, "cost_money": 0.0,
+                                          "cost_opportunity": 0.0, "elapsed_s": 0.0,
+                                          "oracle_ms": 0.0})
+            for key in totals:
+                value = row[key] or 0
+                totals[key] += value
+                bucket[key] += value
+        return {"window_days": float(days), "attempts": totals["attempts"],
+                # `O` is the utilisation-priced revision-2 term until S4 replaces
+                # it with a displacement shadow price (§6). Never read it as that.
+                "pricing": "utilisation",
+                "cost_money": round(totals["cost_money"], 9),
+                "cost_opportunity": round(totals["cost_opportunity"], 9),
+                "elapsed_s": round(totals["elapsed_s"], 3),
+                # Verification is reported beside provider time, not folded into
+                # it: time-to-correct-result is the sum, and keeping them apart
+                # is what lets S3 tell a slow model from a slow test suite.
+                "oracle_s": round(totals["oracle_ms"] / 1000, 3),
+                "by_free_class": {name: {"attempts": values["attempts"],
+                                         "cost_money": round(values["cost_money"], 9),
+                                         "cost_opportunity": round(values["cost_opportunity"], 9),
+                                         "elapsed_s": round(values["elapsed_s"], 3),
+                                         "oracle_s": round(values["oracle_ms"] / 1000, 3)}
+                                  for name, values in sorted(by_class.items())}}
 
     def diagnostics(self) -> dict:
         with self.lock:
@@ -549,7 +708,7 @@ class QuotaLedger:
                 classes[route.free_class] = classes.get(route.free_class, 0) + 1
             return {"attempts": counts, "catalog_models": self.db.execute("SELECT COUNT(*) FROM models WHERE active=1").fetchone()[0],
                     "active_cooldowns": self.db.execute("SELECT COUNT(*) FROM cooldowns WHERE until_at>?", (time.time(),)).fetchone()[0],
-                    "free_classes": dict(sorted(classes.items()))}
+                    "free_classes": dict(sorted(classes.items())), "cost_7d": self.cost_report(7)}
 
     def tps_stats(self, days: float = 7, min_samples: int = 5) -> list[dict]:
         """Aggregate successful stream TPS by provider/model from local evidence.

@@ -1,0 +1,106 @@
+# Static model price table (#1416).
+#
+# USD per 1M tokens, keyed by the same target strings the routing policy and
+# telemetry use: "provider/model". Values are reference list prices used for
+# offline projection and scorecards, not a billing record.
+#
+# The gateway runs on free tiers, so most targets here are 0.0. A target that
+# is absent is UNPRICED, not free: the helper returns cost null and the caller
+# counts it, so the cost objective can never be silently blind. Do not add a
+# catch-all default entry -- that is exactly the mistake this file exists to
+# avoid.
+#
+# Editing this file needs no code change. `provider_defaults` covers a whole
+# provider (every model free) so free-tier providers don't need one entry per
+# model.
+version: 1
+
+# Whole-provider rates, used when the exact target is not listed below.
+#
+# The free-tier block below is derived, not guessed: every provider listed there
+# is classified free_unlimited / free_daily / free_one_time / no_key in the
+# provider DB that scripts/rank_models.py already reads. It exists because the
+# cost ceiling in scripts/meta_loop.py was reporting unpriced_rate 1.0 against
+# config/virtual_models.yaml -- a gate that cannot see any target is not a gate.
+#
+# Deliberately NOT listed, so they stay UNPRICED (cannot be proven free):
+#   supacoder, privaite, tokenrouter   -> provider DB says paid
+#   zenllm-free, koyeb-new             -> absent from the provider DB
+# Add a price only when there is a source for it; an unlisted provider is the
+# honest answer, not a gap to paper over.
+provider_defaults:
+  groq:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  cerebras:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  google-ai-studio:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  openrouter:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  # free tier, provider DB: no_key
+  nvidia:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  blaze-free:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  cliproxyapi:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  aihubmix:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  g4f_gemini:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  g4f_groq:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  g4f_nvidia:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  # free tier, provider DB: free_unlimited
+  kilo:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  kilocode:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  gemini:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  antigravity:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  mistral:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  # free tier, provider DB: free_daily
+  freetheai:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  futureppo:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  pooled:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  # free tier, provider DB: free_one_time (finite credits, no per-token bill)
+  iamhc:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+
+prices:
+  groq/llama-3.3-70b:
+    input_per_mtok: 0.59
+    output_per_mtok: 0.79
+  cerebras/llama-3.1-8b:
+    input_per_mtok: 0.0
+    output_per_mtok: 0.0
+  google/gemini-2.5-flash:
+    input_per_mtok: 0.30
+    output_per_mtok: 2.50

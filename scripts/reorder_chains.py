@@ -33,9 +33,10 @@ Usage:
                                       [--dry-run] [--verbose]
 
 Exit codes:
-    0 = success (or dry-run)
-    1 = config/telemetry error
+    0 = success, or dry-run (dry-run never writes)
+    1 = config file not found
     2 = no reorder needed (all chains already optimal)
+    3 = refused to write: too many virtual models produced an empty chain
 
 Refs: task-board #195, #194. Depends on #196 (PenaltyStore), #163 (telemetry).
 """
@@ -89,6 +90,15 @@ DEFAULT_TIER_CONFIG = _REPO_ROOT / "config" / "tier_config.yaml"
 DEFAULT_TELEMETRY_DB = os.environ.get(
     "TELEMETRY_DB_PATH", str(_REPO_ROOT / "data" / "telemetry.db")
 )
+# Canary (#1424): a rewritten config is a candidate, not a proven one. Each
+# rewrite records a window plus the backup it can be restored from, and the next
+# timer tick reverts it if the live fallback/error rate regressed. Off unless
+# --canary-state is passed, so a hand run never overwrites live canary state.
+DEFAULT_CANARY_STATE = _REPO_ROOT / "data" / "canary_state.json"
+CANARY_WINDOW_MINUTES = int(os.environ.get("REORDER_CANARY_WINDOW_MINUTES", "30"))
+CANARY_MIN_SAMPLES = int(os.environ.get("REORDER_CANARY_MIN_SAMPLES", "50"))
+LOOP_POLICY_PATH = _REPO_ROOT / "config" / "loop_policy.yaml"
+
 DEFAULT_WINDOW_H = int(os.environ.get("REORDER_WINDOW_H", "24"))
 DEFAULT_MIN_SAMPLES = int(os.environ.get("REORDER_MIN_SAMPLES", "5"))
 DEFAULT_MAX_TPS = float(os.environ.get("REORDER_MAX_TPS", "3000"))
@@ -136,6 +146,109 @@ def load_static_virtual_models(path: Path) -> Dict[str, object]:
         logger.warning("could not parse %s: %r", path, exc)
         return {}
     return cfg.get("virtual_models", {}) or {}
+
+
+def load_canary_policy(path: Optional[Path] = None) -> Dict[str, object]:
+    """Read the ``canary`` section of ``config/loop_policy.yaml``.
+
+    Falls back to the env-backed constants when the file is missing or
+    malformed, so a timer tick without a policy file behaves as before.
+    """
+    defaults: Dict[str, object] = {
+        "enabled": True,
+        "window_minutes": CANARY_WINDOW_MINUTES,
+        "min_samples": CANARY_MIN_SAMPLES,
+        "fallback_rate_threshold": 0.10,
+        "error_rate_threshold": 0.05,
+    }
+    policy_path = path or LOOP_POLICY_PATH
+    if not policy_path.exists():
+        return defaults
+    try:
+        with policy_path.open("r") as handle:
+            data = yaml.safe_load(handle) or {}
+    except Exception as exc:
+        logger.warning("could not parse %s: %r", policy_path, exc)
+        return defaults
+    section = data.get("canary")
+    if not isinstance(section, dict):
+        return defaults
+    merged = dict(defaults)
+    if isinstance(section.get("enabled"), bool):
+        merged["enabled"] = section["enabled"]
+    for key in ("window_minutes", "min_samples"):
+        value = section.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            merged[key] = value
+    thresholds = section.get("thresholds") or {}
+    if isinstance(thresholds, dict):
+        for key, policy_key in (
+            ("fallback_rate_threshold", "fallback_rate_increase"),
+            ("error_rate_threshold", "error_rate_increase"),
+        ):
+            value = thresholds.get(policy_key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                merged[key] = float(value)
+    return merged
+
+
+def start_canary_for(
+    config_path: Path,
+    backup_path: Path,
+    state_path: Path,
+    telemetry_db: str,
+) -> bool:
+    """Record a canary window for a config we just rewrote. Best-effort.
+
+    A canary failure must never fail the reorder: the config on disk is already
+    the improved one and the .bak is already there, so the operator keeps a
+    working rollback either way. Returns True when the window was recorded.
+    """
+    policy = load_canary_policy()
+    if not policy["enabled"]:
+        logger.info("canary disabled by loop_policy.yaml; no window recorded")
+        return False
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import canary as canary_mod
+
+        canary_mod.start_canary(
+            config_file=str(config_path),
+            backup_file=str(backup_path),
+            window_minutes=int(policy["window_minutes"]),
+            min_samples=int(policy["min_samples"]),
+            fallback_threshold=float(policy["fallback_rate_threshold"]),
+            error_threshold=float(policy["error_rate_threshold"]),
+            telemetry_db=Path(telemetry_db),
+            state_path=state_path,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("could not start canary: %r", exc)
+        return False
+
+
+def check_canary_before_reorder(
+    state_path: Optional[Path],
+    telemetry_db: str,
+) -> Optional[str]:
+    """Revert an active canary that regressed. Returns the reason, or None."""
+    if state_path is None:
+        return None
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import canary as canary_mod
+    except Exception as exc:
+        logger.debug("canary module unavailable: %r", exc)
+        return None
+    state, reason = canary_mod.check_canary(Path(telemetry_db), state_path)
+    if reason is None:
+        return None
+    if not canary_mod.revert_canary(state, state_path):
+        logger.error("canary regression (%s) but the revert failed", reason)
+        return reason
+    logger.warning("canary regression (%s); restored %s", reason, state.config_file)
+    return reason
 
 
 def is_probe_row(completion_tokens, tps) -> bool:
@@ -630,6 +743,7 @@ def reorder_config(
     dry_run: bool = False,
     use_u_formula: bool = False,
     tier_config_path: Optional[Path] = None,
+    canary_state: Optional[Path] = None,
 ) -> Tuple[int, int, List[str]]:
     """Reorder all virtual_models in config. Returns (total_models, reordered_count, log).
 
@@ -834,6 +948,14 @@ def reorder_config(
         with config_path.open("w") as f:
             yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
         log_lines.insert(1, f"REWROTE {config_path} (backup: {backup_path.name})")
+        if canary_state is not None and start_canary_for(
+            config_path, backup_path, canary_state, telemetry_db
+        ):
+            window = int(load_canary_policy()["window_minutes"])
+            log_lines.insert(
+                1,
+                f"CANARY started ({window}m window, revert target {backup_path.name})",
+            )
 
     return len(virtual_models), reordered_count, log_lines
 
@@ -897,6 +1019,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=DEFAULT_TIER_CONFIG,
         help=f"Path to tier_config.yaml (default: {DEFAULT_TIER_CONFIG})",
     )
+    parser.add_argument(
+        "--canary-state",
+        type=Path,
+        default=None,
+        help=(
+            "Record a canary window after each rewrite in this file "
+            f"(suggested: {DEFAULT_CANARY_STATE})"
+        ),
+    )
+    parser.add_argument(
+        "--check-canary",
+        action="store_true",
+        help="revert an active canary that regressed, and skip this reorder tick",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -907,6 +1043,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.config.exists():
         logger.error("config not found: %s", args.config)
         return 1
+
+    if args.check_canary:
+        reason = check_canary_before_reorder(args.canary_state, args.telemetry_db)
+        if reason:
+            print(f"CANARY REVERTED: {reason}")
+            return 0
 
     try:
         total, reordered, log_lines = reorder_config(
@@ -919,6 +1061,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dry_run=args.dry_run,
             use_u_formula=args.use_u_formula,
             tier_config_path=args.tier_config,
+            canary_state=args.canary_state,
         )
     except EmptyChainAbort as exc:
         logger.error("%s", exc)

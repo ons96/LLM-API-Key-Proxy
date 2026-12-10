@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -47,6 +48,11 @@ STATE_DIR = REPO_ROOT / "config" / "meta_loop"
 
 MIN_SAMPLES = int(os.getenv("META_LOOP_MIN_SAMPLES", "5"))
 LOOKBACK_HOURS = int(os.getenv("META_LOOP_LOOKBACK_HOURS", "24"))
+# Hard cost ceiling (#1424), USD per blended million tokens. A candidate whose
+# priciest target projects above this is rejected before verification: passing
+# every schema check says nothing about whether the config is affordable.
+DEFAULT_COST_CEILING_USD = float(os.getenv("META_LOOP_COST_CEILING_USD", "0.50"))
+LOOP_POLICY_PATH = REPO_ROOT / "config" / "loop_policy.yaml"
 
 ENTRY_RE = re.compile(r"^(?P<indent>\s*)- provider:\s*(?P<provider>.*?)\s*$")
 MODEL_RE = re.compile(r"^(?P<indent>\s*)model:\s*(?P<model>.*?)\s*$")
@@ -73,8 +79,38 @@ def _latency_score(avg_latency_ms: float) -> float:
     return 1.0 / (1.0 + (avg_latency_ms / 10000.0))
 
 
-def _composite(success_rate: float, avg_latency_ms: float) -> float:
-    return round(0.8 * success_rate + 0.2 * _latency_score(avg_latency_ms), 6)
+def _percentile(values: List[float], quantile: float) -> Optional[float]:
+    """Nearest-rank percentile. None for an empty sample.
+
+    Nearest-rank rather than interpolated: with a handful of calls per model we
+    want p95 to be an observed latency, not a number no request ever saw.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(quantile * len(ordered)) - 1))
+    return round(ordered[index], 2)
+
+
+def _composite(
+    success_rate: float,
+    avg_latency_ms: float,
+    usd_per_mtok: Optional[float] = None,
+) -> float:
+    """Quality score, with a penalty for models that actually cost money.
+
+    Free and unpriced models score exactly as they did before: this is a
+    free-tier gateway, so reweighting quality against cost for everyone would
+    move every chain for no benefit. A priced model instead pays a factor of
+    ``1 / (1 + usd_per_mtok)`` -- $1 per 1M tokens halves the score -- so it
+    has to be genuinely better to outrank a free peer rather than merely
+    faster. Unpriced is not penalised: we do not know the price, and the
+    scorecard's unpriced_rate already flags the gap.
+    """
+    score = 0.8 * success_rate + 0.2 * _latency_score(avg_latency_ms)
+    if usd_per_mtok and usd_per_mtok > 0:
+        score /= 1.0 + float(usd_per_mtok)
+    return round(score, 6)
 
 
 def _model_entry(
@@ -157,23 +193,64 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
+        # Pick the first table that actually carries provider/model rather than
+        # the first that exists: a database holding both tables would otherwise
+        # read whichever name is listed first and silently aggregate nothing.
         table = None
+        columns: set = set()
         for candidate in ("api_calls", "llm_events"):
-            if candidate in tables:
+            if candidate not in tables:
+                continue
+            candidate_columns = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({candidate})")
+            }
+            if {"provider", "model"}.issubset(candidate_columns):
                 table = candidate
+                columns = candidate_columns
                 break
         if table is None:
             return []
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        provider_col = "provider" if "provider" in columns else None
-        model_col = "model" if "model" in columns else None
-        if not provider_col or not model_col:
-            return []
+        provider_col = "provider"
+        model_col = "model"
         success_col = "success" if "success" in columns else None
         latency_col = "response_time_ms" if "response_time_ms" in columns else None
+        # Token columns feed the cost projection (#1416). The live schema names
+        # them input_tokens/output_tokens; older snapshots and exports use
+        # prompt_tokens/completion_tokens. Absent columns read as zero tokens.
+        prompt_col = next(
+            (name for name in ("prompt_tokens", "input_tokens") if name in columns),
+            None,
+        )
+        completion_col = next(
+            (
+                name
+                for name in ("completion_tokens", "output_tokens")
+                if name in columns
+            ),
+            None,
+        )
+        # api_calls names it cost_estimate_usd, llm_events names it cost_usd;
+        # either is the per-call spend the price table would otherwise recompute.
+        recorded_cost_col = next(
+            (
+                name
+                for name in ("cost_estimate_usd", "cost_usd")
+                if name in columns
+            ),
+            None,
+        )
+        request_col = (
+            "request_id"
+            if "request_id" in columns
+            else ("rid" if "rid" in columns else None)
+        )
         select = [provider_col, model_col]
         select.append(success_col if success_col else "1")
         select.append(latency_col if latency_col else "0")
+        select.append(prompt_col if prompt_col else "0")
+        select.append(completion_col if completion_col else "0")
+        select.append(recorded_cost_col if recorded_cost_col else "NULL")
+        select.append(request_col if request_col else "NULL")
         rows = []
         for row in conn.execute(f"SELECT {', '.join(select)} FROM {table}"):
             rows.append(
@@ -182,6 +259,10 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
                     "model": row[1],
                     "success": bool(row[2]),
                     "response_time_ms": row[3] or 0,
+                    "prompt_tokens": row[4] or 0,
+                    "completion_tokens": row[5] or 0,
+                    "cost_estimate_usd": row[6],
+                    "request_id": row[7],
                 }
             )
         return rows
@@ -189,10 +270,146 @@ def _rows_from_sqlite(path: Path) -> List[Dict[str, Any]]:
         conn.close()
 
 
+def _price_table() -> Any:
+    """Load the static price table (#1416).
+
+    A missing table or a broken import prices nothing: every model then shows
+    ``cost_usd: null`` and the scorecard's unpriced_rate is 1.0, which is the
+    honest answer -- a silent 0.0 would make the loop think free-tier traffic
+    was the whole story.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    try:
+        from proxy_app.telemetry.costs import PriceTable
+    except Exception:  # pragma: no cover - import guard
+        return None
+    return PriceTable.load()
+
+
+def _policy_ceiling(path: Optional[Path] = None) -> Optional[float]:
+    """USD/Mtok cap from ``config/loop_policy.yaml``.
+
+    The policy file is the configured source; the env constant is only a
+    fallback for a missing or unreadable file. ``enabled: false`` means no cap.
+    """
+    policy_path = path or LOOP_POLICY_PATH
+    if not policy_path.exists():
+        return DEFAULT_COST_CEILING_USD
+    try:
+        data = yaml.safe_load(policy_path.read_text()) or {}
+    except Exception:
+        return DEFAULT_COST_CEILING_USD
+    section = data.get("cost_ceiling")
+    if not isinstance(section, dict):
+        return DEFAULT_COST_CEILING_USD
+    if section.get("enabled") is False:
+        return None
+    value = section.get("max_usd_per_mtok")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_COST_CEILING_USD
+    return float(value)
+
+
+def _load_price_table(path: Optional[Path] = None) -> Any:
+    """PriceTable for an explicit path, or the repository default."""
+    table = _price_table()
+    if path is None:
+        return table
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+    from proxy_app.telemetry.costs import PriceTable
+
+    return PriceTable.load(path)
+
+
+def _candidate_targets(config_path: Path) -> List[str]:
+    """Every provider/model a candidate config can serve, sorted."""
+    with config_path.open() as handle:
+        data = yaml.safe_load(handle) or {}
+    targets = set()
+    for spec in (data.get("virtual_models") or {}).values():
+        if not isinstance(spec, dict):
+            continue
+        for entry in spec.get("fallback_chain") or []:
+            if not isinstance(entry, dict):
+                continue
+            provider = entry.get("provider")
+            model = entry.get("model")
+            if provider and model:
+                targets.add(_key(str(provider), str(model)))
+    return sorted(targets)
+
+
+def _blend_weights(scorecard: Dict[str, Any]) -> Tuple[int, int]:
+    """Prompt/completion mix actually observed, so the projection prices real
+    traffic shape instead of an arbitrary 50/50 split."""
+    prompt = completion = 0
+    for entry in (scorecard.get("models") or {}).values():
+        prompt += int(entry.get("prompt_tokens") or 0)
+        completion += int(entry.get("completion_tokens") or 0)
+    if prompt + completion == 0:
+        return 1, 1
+    return prompt, completion
+
+
+def project_cost(
+    config_path: Path,
+    scorecard: Dict[str, Any],
+    table: Optional[Any] = None,
+    ceiling_usd: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Project the unit price of a candidate config and test it against a cap.
+
+    Every price is USD per million tokens, blended with the token mix the
+    scorecard observed. An unpriced target stays unpriced: it is counted and
+    never silently read as 0.0, so a table gap cannot look like a free model.
+    """
+    table = table if table is not None else _price_table()
+    prompt, completion = _blend_weights(scorecard)
+    denom = prompt + completion
+
+    targets: Dict[str, Dict[str, Any]] = {}
+    priced: List[float] = []
+    unpriced: List[str] = []
+    for target in _candidate_targets(config_path):
+        rates = table.rates(target) if table is not None else None
+        if rates is None:
+            targets[target] = {"usd_per_mtok": None, "priced": False}
+            unpriced.append(target)
+            continue
+        input_rate, output_rate = rates
+        unit = (prompt * input_rate + completion * output_rate) / denom
+        targets[target] = {"usd_per_mtok": round(unit, 6), "priced": True}
+        priced.append(unit)
+
+    over = [
+        target
+        for target, info in targets.items()
+        if ceiling_usd is not None
+        and info["priced"]
+        and (info["usd_per_mtok"] or 0.0) > ceiling_usd
+    ]
+    return {
+        "generated_at": _now_iso(),
+        "config": str(config_path),
+        "ceiling_usd_per_mtok": ceiling_usd,
+        "ok": not over,
+        "over_ceiling": over,
+        "max_usd_per_mtok": round(max(priced), 6) if priced else None,
+        "mean_usd_per_mtok": round(sum(priced) / len(priced), 6) if priced else None,
+        "priced_targets": len(priced),
+        "unpriced_targets": len(unpriced),
+        "unpriced_rate": (
+            round(len(unpriced) / len(targets), 6) if targets else 0.0
+        ),
+        "targets": targets,
+    }
+
+
 def aggregate(
     telemetry: Optional[Path],
     out_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
+    prices: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build a scorecard from a telemetry snapshot."""
     rows: List[Dict[str, Any]] = []
@@ -208,6 +425,12 @@ def aggregate(
                 rows, pre_aggregated = _rows_from_json(json.load(handle))
 
     stats: Dict[str, Dict[str, Any]] = dict(pre_aggregated)
+    # Latency samples per model feed p50/p95; they are dropped from the written
+    # scorecard so a large snapshot does not become a large JSON file.
+    latencies: Dict[str, List[float]] = {}
+    # request_id -> attempt count, for the fallback rate. Only populated when
+    # the snapshot records request ids.
+    attempts: Dict[str, int] = {}
     for row in rows:
         provider = str(row.get("provider"))
         model = str(row.get("model"))
@@ -219,25 +442,96 @@ def aggregate(
         entry["samples"] += 1
         if row.get("success"):
             entry["successes"] += 1
+        entry["prompt_tokens"] = entry.get("prompt_tokens", 0) + int(
+            row.get("prompt_tokens") or 0
+        )
+        entry["completion_tokens"] = entry.get("completion_tokens", 0) + int(
+            row.get("completion_tokens") or 0
+        )
+        recorded = row.get("cost_estimate_usd")
+        if recorded is not None:
+            entry["recorded_cost_usd"] = entry.get("recorded_cost_usd", 0.0) + float(
+                recorded
+            )
         latency = row.get("response_time_ms") or 0
+        latencies.setdefault(key, []).append(float(latency))
+        request_id = row.get("request_id")
+        if request_id:
+            attempts[str(request_id)] = attempts.get(str(request_id), 0) + 1
         entry["avg_latency_ms"] = round(
             (entry["avg_latency_ms"] * (entry["samples"] - 1) + float(latency))
             / entry["samples"],
             2,
         )
 
-    for entry in stats.values():
+    table = prices if prices is not None else _price_table()
+    priced_models = 0
+    unpriced_models = 0
+    cost_total = 0.0
+    for key, entry in stats.items():
         entry["success_rate"] = round(
             entry["successes"] / entry["samples"] if entry["samples"] else 0.0, 6
         )
-        entry["score"] = _composite(entry["success_rate"], entry["avg_latency_ms"])
+        samples = latencies.get(key, [])
+        entry["p50_latency_ms"] = _percentile(samples, 0.50)
+        entry["p95_latency_ms"] = _percentile(samples, 0.95)
+        entry.setdefault("prompt_tokens", 0)
+        entry.setdefault("completion_tokens", 0)
+        recorded = entry.pop("recorded_cost_usd", None)
+        tokens = entry["prompt_tokens"] + entry["completion_tokens"]
+        if recorded is not None and tokens == 0:
+            # The live schema stores cost per call. With no token counts to
+            # price, use the recorded spend instead of calling the model free.
+            entry["cost_usd"] = round(recorded, 6)
+            entry["priced"] = True
+            entry["free"] = recorded == 0
+            entry["cost_source"] = "recorded"
+        elif table is not None:
+            cost = table.estimate(
+                entry["prompt_tokens"], entry["completion_tokens"], _key(entry["provider"], entry["model"])
+            )
+            entry["cost_usd"] = cost.usd
+            entry["priced"] = cost.priced
+            entry["free"] = cost.free
+            entry["cost_source"] = "table"
+        else:
+            entry["cost_usd"] = None
+            entry["priced"] = False
+            entry["free"] = False
+            entry["cost_source"] = "none"
+        if entry["priced"]:
+            priced_models += 1
+            cost_total += entry["cost_usd"] or 0.0
+        else:
+            unpriced_models += 1
+        # Blended unit price, not total spend: total spend would penalise a
+        # model for being popular rather than for being expensive.
+        if entry["priced"] and not entry["free"] and tokens > 0:
+            entry["usd_per_mtok"] = round(entry["cost_usd"] * 1_000_000 / tokens, 6)
+        else:
+            entry["usd_per_mtok"] = None
+        entry["score"] = _composite(
+            entry["success_rate"], entry["avg_latency_ms"], entry["usd_per_mtok"]
+        )
 
+    fallback_requests = sum(1 for count in attempts.values() if count > 1)
     scorecard = {
         "generated_at": _now_iso(),
         "lookback_hours": LOOKBACK_HOURS,
         "min_samples": MIN_SAMPLES,
         "source": source,
         "total_samples": sum(entry["samples"] for entry in stats.values()),
+        "requests": len(attempts) or None,
+        "fallback_requests": fallback_requests if attempts else None,
+        "fallback_rate": (
+            round(fallback_requests / len(attempts), 6) if attempts else None
+        ),
+        "cost_usd_total": round(cost_total, 6),
+        "priced_models": priced_models,
+        "unpriced_models": unpriced_models,
+        "unpriced_rate": (
+            round(unpriced_models / len(stats), 6) if stats else 0.0
+        ),
         "models": dict(sorted(stats.items())),
     }
 
@@ -262,17 +556,31 @@ def render_scorecard_markdown(scorecard: Dict[str, Any]) -> str:
         f"- source: {scorecard.get('source')}",
         f"- total_samples: {scorecard.get('total_samples')}",
         f"- min_samples: {scorecard.get('min_samples')}",
+        f"- cost_usd_total: {scorecard.get('cost_usd_total')}",
+        f"- unpriced_rate: {scorecard.get('unpriced_rate')} "
+        f"({scorecard.get('unpriced_models')} of {len(scorecard.get('models') or {})} models unpriced)",
+        f"- fallback_rate: {scorecard.get('fallback_rate')} "
+        f"({scorecard.get('fallback_requests')} of {scorecard.get('requests')} requests)",
         "",
-        "| provider/model | samples | success_rate | avg_latency_ms | score |",
-        "| --- | --- | --- | --- | --- |",
+        "| provider/model | samples | success_rate | avg_latency_ms | p50_latency_ms | p95_latency_ms | score | cost_usd | usd_per_mtok | priced |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, entry in scorecard.get("models", {}).items():
+        cost = entry.get("cost_usd")
+        unit = entry.get("usd_per_mtok")
+        priced = "free" if entry.get("free") else ("yes" if entry.get("priced") else "unpriced")
+        p50 = entry.get("p50_latency_ms")
+        p95 = entry.get("p95_latency_ms")
         lines.append(
             f"| {key} | {entry['samples']} | {entry['success_rate']} | "
-            f"{entry['avg_latency_ms']} | {entry['score']} |"
+            f"{entry['avg_latency_ms']} | "
+            f"{'null' if p50 is None else p50} | {'null' if p95 is None else p95} | "
+            f"{entry['score']} | "
+            f"{'null' if cost is None else cost} | "
+            f"{'null' if unit is None else unit} | {priced} |"
         )
     if not scorecard.get("models"):
-        lines.append("| _no telemetry_ | 0 | - | - | - |")
+        lines.append("| _no telemetry_ | 0 | - | - | - | - | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
@@ -671,6 +979,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     agg.add_argument("--telemetry", type=Path, default=None)
     agg.add_argument("--out", type=Path, default=None)
     agg.add_argument("--report", type=Path, default=None)
+    agg.add_argument(
+        "--prices",
+        type=Path,
+        default=None,
+        help="price table for cost projection (default: config/model_prices.yaml)",
+    )
 
     prop = sub.add_parser("propose", help="propose a config change from a scorecard")
     prop.add_argument("--scorecard", type=Path, required=True)
@@ -687,6 +1001,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     ver.add_argument("--router-config", type=Path, default=DEFAULT_ROUTER_CONFIG)
     ver.add_argument("--report", type=Path, default=None)
 
+    cei = sub.add_parser(
+        "ceiling", help="reject a candidate whose projected cost exceeds the cap"
+    )
+    cei.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    cei.add_argument("--scorecard", type=Path, required=True)
+    cei.add_argument("--prices", type=Path, default=None)
+    cei.add_argument(
+        "--ceiling-usd",
+        type=float,
+        default=None,
+        help=(
+            "max USD per blended million tokens (default: "
+            f"cost_ceiling.max_usd_per_mtok, else {DEFAULT_COST_CEILING_USD})"
+        ),
+    )
+    cei.add_argument(
+        "--no-ceiling", action="store_true", help="report the projection only"
+    )
+    cei.add_argument("--report", type=Path, default=None)
+
     rec = sub.add_parser("record", help="persist run state under config/")
     rec.add_argument("--path", type=Path, default=STATE_DIR / "run_state.json")
     rec.add_argument("--payload", type=str, default="{}")
@@ -698,7 +1032,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "aggregate":
-        scorecard = aggregate(args.telemetry, args.out, args.report)
+        table = _load_price_table(args.prices) if args.prices is not None else None
+        scorecard = aggregate(args.telemetry, args.out, args.report, prices=table)
         print(
             f"scorecard: {scorecard['total_samples']} samples, "
             f"{len(scorecard['models'])} provider/model pairs"
@@ -730,6 +1065,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         for error in report["errors"]:
             print(f"  - {error}")
         return 1
+
+    if args.command == "ceiling":
+        scorecard = _load_json(args.scorecard)
+        ceiling = None
+        if not args.no_ceiling:
+            ceiling = (
+                args.ceiling_usd
+                if args.ceiling_usd is not None
+                else _policy_ceiling()
+            )
+        report = project_cost(
+            args.config,
+            scorecard,
+            table=_load_price_table(args.prices),
+            ceiling_usd=ceiling,
+        )
+        if args.report is not None:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            with args.report.open("w") as handle:
+                json.dump(report, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+        if report["ok"]:
+            print(
+                f"ceiling: OK (max {report['max_usd_per_mtok']} <= "
+                f"{report['ceiling_usd_per_mtok']} USD/Mtok, "
+                f"{report['unpriced_targets']} unpriced)"
+            )
+            return 0
+        print("ceiling: REJECTED")
+        print(
+            f"  projected max {report['max_usd_per_mtok']} USD/Mtok > "
+            f"cap {report['ceiling_usd_per_mtok']}"
+        )
+        for target in report["over_ceiling"]:
+            print(f"  - {target}")
+        return 3
 
     if args.command == "record":
         payload = json.loads(args.payload)
