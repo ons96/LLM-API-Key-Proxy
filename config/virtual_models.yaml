@@ -11,13 +11,13 @@ metadata:
   - build
   - metis
   - momus
-  last_reorder_at: '2026-12-09T06:23:41Z'
+  last_reorder_at: '2026-12-10T07:00:04Z'
   last_reorder_stats:
     total_models: 19
-    reordered: 1
+    reordered: 0
     window_h: 24
     min_samples: 5
-    mode: composite
+    mode: u_formula
 virtual_models:
   coding-free:
     description: Pure free-tier agentic coding models (no paid fallback). Daily checkin
