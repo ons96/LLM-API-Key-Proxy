@@ -774,6 +774,36 @@ def _normalize_responses_content(content: Any) -> str:
     return ""
 
 
+_TRACEBACK_MARKERS = (
+    "Traceback (most recent call last)",
+    'File "',
+    "stack_trace",
+    "stacktrace",
+)
+_DETAIL_CHAR_LIMIT = 300
+
+
+def _client_safe_detail(exc: BaseException) -> str:
+    """Return a detail line that is safe to hand to an external client.
+
+    ``str(exc)`` is not safe to forward: a provider or adapter exception can
+    carry a traceback, an internal file path, or an upstream URL with a key in
+    it (CodeQL ``py/stack-trace-exposure``). A caller only needs to know why
+    the request failed, so keep a short single-line reason and replace
+    anything that looks like a stack trace with a generic message. The raw
+    exception stays in the process for logs.
+    """
+    raw = str(exc).strip()
+    if not raw:
+        return "upstream provider error"
+    if any(marker in raw for marker in _TRACEBACK_MARKERS):
+        return "upstream provider error"
+    single_line = " ".join(raw.split())
+    if len(single_line) > _DETAIL_CHAR_LIMIT:
+        single_line = single_line[:_DETAIL_CHAR_LIMIT].rstrip() + "..."
+    return single_line
+
+
 def _upstream_error_status(exc: BaseException) -> tuple[int | None, str]:
     """Map a provider exception onto the HTTP status the client should see.
 
@@ -796,9 +826,10 @@ def _upstream_error_status(exc: BaseException) -> tuple[int | None, str]:
     except (TypeError, ValueError):
         status = None
 
+    detail = _client_safe_detail(exc)
     if status in (400, 401, 402, 403, 404, 429):
-        return status, str(exc)
-    return None, str(exc)
+        return status, detail
+    return None, detail
 
 
 def _responses_tools_to_chat(tools: Any) -> list:

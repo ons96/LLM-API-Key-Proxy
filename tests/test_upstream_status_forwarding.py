@@ -123,6 +123,41 @@ def test_statusless_error_has_no_status():
     assert detail == "no status here"
 
 
+def test_a_stack_trace_is_never_forwarded():
+    """CodeQL py/stack-trace-exposure: a client must not see internal frames."""
+
+    main = _load_main()
+
+    err = type("ProviderError", (Exception,), {"status_code": 404})(
+        'Traceback (most recent call last):\n  File "/srv/gateway/main.py", line 9\n'
+        "KeyError: model"
+    )
+    status, detail = main._upstream_error_status(err)
+    assert status == 404
+    assert "Traceback" not in detail
+    assert "/srv/gateway" not in detail
+
+
+def test_a_very_long_detail_is_truncated():
+    main = _load_main()
+
+    err = type("ProviderError", (Exception,), {"status_code": 400})("x" * 2000)
+    status, detail = main._upstream_error_status(err)
+    assert status == 400
+    assert len(detail) <= 303
+
+
+def test_detail_is_one_line():
+    main = _load_main()
+
+    err = type("ProviderError", (Exception,), {"status_code": 429})(
+        "rate limited\nretry after 30s"
+    )
+    status, detail = main._upstream_error_status(err)
+    assert status == 429
+    assert "\n" not in detail
+
+
 def test_non_client_error_status_is_not_forwarded():
     """5xx is a gateway-side fault; the caller keeps its own default."""
 
