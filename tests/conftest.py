@@ -49,7 +49,19 @@ def _isolated_telemetry(tmp_path, request):
     telemetry_mod._telemetry_manager = telemetry_mod.TelemetryManager(
         str(tmp_path / "telemetry.db")
     )
+
+    # Same hazard for the quota ledger: it is a process-global singleton on a
+    # shared SQLite file, so a usage-cap 429 recorded by one test would hide
+    # that provider from every router built by a later test. Fresh DB per test.
+    from proxy_app.routing import quota_ledger as _quota_ledger_mod
+
+    if _quota_ledger_mod._DEFAULT_LEDGER is not None:
+        _quota_ledger_mod._DEFAULT_LEDGER.close()
+    _quota_ledger_mod._DEFAULT_LEDGER = _quota_ledger_mod.QuotaLedger(
+        tmp_path / "quota_ledger.db"
+    )
     yield
+    _quota_ledger_mod._DEFAULT_LEDGER.close()
 
 
 @pytest.fixture
