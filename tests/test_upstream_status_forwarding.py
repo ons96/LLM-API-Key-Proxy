@@ -90,7 +90,7 @@ def test_404_from_provider_is_forwarded():
 
     status, detail = main._upstream_error_status(ProviderError("404 page not found"))
     assert status == 404
-    assert "404 page not found" in detail
+    assert "does not carry this model" in detail
 
 
 def test_404_from_nested_response_is_forwarded():
@@ -120,7 +120,7 @@ def test_statusless_error_has_no_status():
 
     status, detail = main._upstream_error_status(ValueError("no status here"))
     assert status is None
-    assert detail == "no status here"
+    assert detail == ""
 
 
 def test_a_stack_trace_is_never_forwarded():
@@ -138,13 +138,15 @@ def test_a_stack_trace_is_never_forwarded():
     assert "/srv/gateway" not in detail
 
 
-def test_a_very_long_detail_is_truncated():
+def test_provider_text_is_never_echoed():
+    """The detail is a fixed phrase, not the provider's own words."""
+
     main = _load_main()
 
     err = type("ProviderError", (Exception,), {"status_code": 400})("x" * 2000)
     status, detail = main._upstream_error_status(err)
     assert status == 400
-    assert len(detail) <= 303
+    assert "x" not in detail
 
 
 def test_detail_is_one_line():
@@ -228,7 +230,7 @@ def test_error_status_helper_keeps_402_from_text_wrapped_error():
         HTTPException(status_code=402, detail="Payment required")
     )
     assert status == 402
-    assert "Payment required" in detail
+    assert "requires payment" in detail
 
 
 def test_every_adapter_forwards_a_404():
