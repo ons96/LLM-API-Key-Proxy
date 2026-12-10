@@ -52,7 +52,13 @@
 /scripts/quality_floor.py               @ons96 @extrasunafraid184
 /scripts/verify.py                      @ons96 @extrasunafraid184
 /scripts/check_protected_paths.py       @ons96 @extrasunafraid184
-/src/proxy_app/telemetry/               @ons96 @extrasunafraid184
 /.github/workflows/                     @ons96 @extrasunafraid184
 /.github/actions/                       @ons96 @extrasunafraid184
 /.github/CODEOWNERS                     @ons96 @extrasunafraid184
+
+# Deliberately NOT protected (task-board #1491): src/proxy_app/telemetry/ is
+# product code, not the grader. The only telemetry-adjacent test the verifier
+# runs, tests/test_telemetry_cost_null.py, is protected above. Everything else
+# not named here merges on green checks alone; a change to a protected path
+# above still needs a non-author approving review, which a harness-authored
+# PR (extrasunafraid184) gets truthfully from the maintainer (ons96).

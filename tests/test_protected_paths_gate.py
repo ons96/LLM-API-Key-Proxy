@@ -90,3 +90,40 @@ def test_protected_path_matching() -> None:
     assert gate.is_protected(".github/workflows/verifier.yml", patterns)
     assert not gate.is_protected("config/virtual_models.yaml", patterns)
     assert not gate.is_protected("docs/VERIFIER-POLICY.md", patterns)
+
+
+def test_codeowners_protects_only_the_verifier_surface() -> None:
+    """Only verifier-executed tests and grader files are protected (#1491).
+
+    Routine tests, fixtures and product code merge on green checks alone:
+    a solo maintainer cannot supply the non-author approval, so every
+    over-broad pattern is a PR that can never go green.
+    """
+    patterns = gate.protected_patterns()
+    for path in (
+        "scripts/verify.py",
+        "scripts/quality_floor.py",
+        "scripts/check_protected_paths.py",
+        "scripts/golden/golden.lock.json",
+        "tests/test_fallback_logic.py",
+        "tests/test_configuration.py",
+        "tests/test_verifier_contract.py",
+        "tests/test_protected_paths_gate.py",
+        "tests/test_router_core.py",
+        "tests/test_telemetry_cost_null.py",
+        "tests/conftest.py",
+        "tests/requirements-test.txt",
+        "pytest.ini",
+        ".github/workflows/verifier.yml",
+        ".github/CODEOWNERS",
+    ):
+        assert gate.is_protected(path, patterns), f"expected protected: {path}"
+    for path in (
+        "tests/test_keys.py",
+        "tests/test_chat_completions_serialize.py",
+        "tests/fixtures/x.json",
+        "src/proxy_app/telemetry/logger.py",
+        "src/proxy_app/telemetry/other.py",
+        "src/proxy_app/main.py",
+    ):
+        assert not gate.is_protected(path, patterns), f"expected unprotected: {path}"
