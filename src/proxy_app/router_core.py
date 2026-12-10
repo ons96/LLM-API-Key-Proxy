@@ -972,6 +972,7 @@ class RouterCore:
                     to_debug_header,
                 )
                 from proxy_app.routing.latency_predictor import LatencyPredictor
+                from proxy_app.routing.model_identity import ModelIdentityResolver
                 from proxy_app.routing.output_estimator import OutputEstimator
                 from proxy_app.routing.decision_observer import log_decision
 
@@ -983,7 +984,12 @@ class RouterCore:
                     os.path.join(_base_dir, "providers_database.yaml"),
                     os.path.join(_base_dir, "model_capabilities.yaml"),
                 )
-                _predictor = LatencyPredictor()
+                # Latency lookups are keyed by the upstream a gateway forwards
+                # to, not by the gateway provider itself (#1443).
+                _identity_resolver = ModelIdentityResolver.from_config(_base_dir)
+                _predictor = LatencyPredictor(
+                    identity_resolver=_identity_resolver, config_dir=_base_dir
+                )
                 _pins: Dict[str, Any] = {}
                 try:
                     import yaml

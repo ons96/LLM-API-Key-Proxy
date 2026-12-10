@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TTFT_MS = 800.0
 DEFAULT_TPS = 50.0
@@ -67,6 +70,8 @@ class Prediction:
     p_fail: float
     confidence: float
     source: str  # telemetry | leaderboard | speeds | default
+    upstream_provider: str = ""
+    upstream_model: str = ""
 
     def to_debug_header(self) -> str:
         """Single-line value for the X-Route-Prediction debug header.
@@ -74,7 +79,7 @@ class Prediction:
         Header injection into the request pipeline lands with #480/#481;
         this helper only formats the payload.
         """
-        return (
+        base = (
             f"{self.provider}/{self.model} "
             f"E={self.e_time_ms:.0f}ms "
             f"ttft={self.ttft_ms:.0f}ms "
@@ -83,6 +88,12 @@ class Prediction:
             f"conf={self.confidence:.1f} "
             f"src={self.source}"
         )
+        if self.upstream_provider and (
+            self.upstream_provider != self.provider
+            or self.upstream_model != self.model
+        ):
+            base += f" upstream={self.upstream_provider}/{self.upstream_model}"
+        return base
 
 
 class LatencyPredictor:
@@ -97,6 +108,8 @@ class LatencyPredictor:
         window_h: int = DEFAULT_WINDOW_H,
         cache_ttl: float = DEFAULT_CACHE_TTL,
         min_completion_tokens: int = DEFAULT_MIN_COMPLETION_TOKENS,
+        identity_resolver: Optional[object] = None,
+        config_dir: Optional[str] = None,
     ) -> None:
         self.telemetry_db = telemetry_db if telemetry_db is not None else DEFAULT_TELEMETRY_DB
         self.leaderboard_csv = (
@@ -108,6 +121,44 @@ class LatencyPredictor:
         self.cache_ttl = cache_ttl
         self.min_completion_tokens = min_completion_tokens
         self._cache: Dict[str, Tuple[float, object]] = {}
+        self._identity_resolver = identity_resolver
+        self._config_dir = config_dir
+        self._resolver_loaded = identity_resolver is not None
+
+    # -- identity resolution (#1443) -------------------------------------
+
+    def _get_resolver(self):
+        """Return the identity resolver, or None when it cannot be built.
+
+        Lazy so that constructing a predictor never touches the filesystem and
+        so tests can inject a resolver.
+        """
+        if not self._resolver_loaded:
+            self._resolver_loaded = True
+            try:
+                from .model_identity import get_resolver
+
+                self._identity_resolver = get_resolver(self._config_dir)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("model identity resolver unavailable: %s", exc)
+                self._identity_resolver = None
+        return self._identity_resolver
+
+    def _resolve_upstream(self, provider: str, model: str) -> Tuple[str, str]:
+        """Map a gateway (provider, model) to the upstream it forwards to.
+
+        A broken mapping must never take the request path down with it, so a
+        failure here degrades to the gateway's own identity.
+        """
+        resolver = self._get_resolver()
+        if resolver is None:
+            return provider, model
+        try:
+            identity = resolver.resolve(provider, model)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("model identity lookup failed for %s/%s: %s", provider, model, exc)
+            return provider, model
+        return identity.provider, identity.model
 
     # -- aggregate loaders (cached) -------------------------------------
 
@@ -263,36 +314,46 @@ class LatencyPredictor:
         return base / (1.0 - min(max(p_fail, 0.0), 0.95))
 
     def predict(self, provider: str, model: str, output_tokens: int = 200) -> Prediction:
-        """Best-source prediction for one candidate."""
+        """Best-source prediction for one candidate.
+
+        Telemetry, leaderboard and speed rows are keyed by the upstream that
+        actually serves the request, so gateway candidates are resolved first.
+        """
+        upstream_provider, upstream_model = self._resolve_upstream(provider, model)
+        key = (upstream_provider, upstream_model)
         telemetry = self._load_telemetry()
-        hit = telemetry.get((provider, model))
+        hit = telemetry.get(key)
         if hit is not None and hit[3] >= self.min_samples and hit[0] > 0:
             tps, ttft_ms, p_fail, _ = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, p_fail, output_tokens),
                 ttft_ms, tps, p_fail, _CONFIDENCE["telemetry"], "telemetry",
+                upstream_provider, upstream_model,
             )
         leaderboard = self._load_leaderboard()
-        hit = leaderboard.get((provider, model))
+        hit = leaderboard.get(key)
         if hit is not None:
             ttft_ms, tps = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, DEFAULT_P_FAIL, output_tokens),
                 ttft_ms, tps, DEFAULT_P_FAIL, _CONFIDENCE["leaderboard"], "leaderboard",
+                upstream_provider, upstream_model,
             )
         speeds = self._load_speeds()
-        hit = speeds.get(provider)
+        hit = speeds.get(upstream_provider)
         if hit is not None:
             ttft_ms, tps = hit
             return Prediction(
                 provider, model, self._e_time(ttft_ms, tps, DEFAULT_P_FAIL, output_tokens),
                 ttft_ms, tps, DEFAULT_P_FAIL, _CONFIDENCE["speeds"], "speeds",
+                upstream_provider, upstream_model,
             )
         return Prediction(
             provider, model,
             self._e_time(DEFAULT_TTFT_MS, DEFAULT_TPS, DEFAULT_P_FAIL, output_tokens),
             DEFAULT_TTFT_MS, DEFAULT_TPS, DEFAULT_P_FAIL,
             DEFAULT_CONFIDENCE, "default",
+            upstream_provider, upstream_model,
         )
 
     def predict_many(
