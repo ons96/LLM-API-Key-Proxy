@@ -67,3 +67,35 @@ def test_real_code_generation_still_wins():
     assert _classify(
         "write a python function to parse a csv file"
     ) == TaskClass.CODE_GEN
+
+
+def _classify_with_image(text):
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.com/shot.png"},
+                    },
+                ],
+            }
+        ]
+    }
+    return extract_request_features(body).task_class
+
+
+# The old pattern only accepted "read this|the <image word>", so a read verb
+# separated from the image word by anything was classified as file analysis.
+def test_read_verb_with_distance_is_still_a_vision_caption():
+    assert _classify_with_image(
+        "read the text in the attached screenshot"
+    ) == TaskClass.VISION_CAPTION
+
+
+def test_read_without_an_image_word_is_not_a_vision_caption():
+    assert _classify_with_image(
+        "read the changelog and summarize what changed"
+    ) != TaskClass.VISION_CAPTION

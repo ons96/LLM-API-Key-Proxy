@@ -128,8 +128,14 @@ _AGENTIC_RE = re.compile(
     r"\b(then|first|next|finally|gather|cross-check|execute|multiple)\b",
     re.IGNORECASE,
 )
+# "read this image" was the only accepted wording, so "read the error
+# message in this screenshot" (anchor-vision-02) fell through to file
+# analysis. The trailing window keeps the qualification attached to a read
+# verb without letting the alternative span an unrelated sentence.
 _VISION_ASK_RE = re.compile(
-    r"\b(describe|caption|what('s| is) in|what do you see|ocr|read (this|the) (image|picture|photo|screenshot))\b",
+    r"\b(describe|caption|what('s| is) in|what do you see|ocr"
+    r"|read (this|the) (image|picture|photo|screenshot)"
+    r"|read\b(?:\s+\w+){0,5}\s+(image|picture|photo|screenshot))\b",
     re.IGNORECASE,
 )
 _FILE_ASK_RE = re.compile(
