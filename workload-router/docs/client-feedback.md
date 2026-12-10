@@ -92,9 +92,15 @@ feedback and separate rollout gates.
 ## Provider-free acceptance check
 
 ```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest \
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --offline python -m pytest \
   tests/test_client_feedback.py tests/test_verify_pristine.py -o addopts= -q
 ```
+
+Run this from `workload-router/` in an environment where `tools` resolves to
+`workload-router/tools`. A `tools` package installed in the interpreter's own
+site-packages shadows it, and the oracle runs the grading interpreter with a
+sanitized `HOME`, so a pytest that lives only in the user site (for example
+`~/.local`) is invisible to it and every grade degrades to `fail_test`.
 
 The tests use a real loopback sidecar with scripted provider completions and
 fresh Git repositories. They cover successful/failed grades, test tampering,
