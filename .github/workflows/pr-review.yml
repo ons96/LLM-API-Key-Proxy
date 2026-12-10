@@ -39,6 +39,19 @@ jobs:
     outputs:
       configured: ${{ steps.check.outputs.configured }}
     steps:
+      - name: Require main as the pull request base
+        # The Verifier only runs for pull requests targeting main. A PR aimed
+        # at another branch reports no required checks at all, and GitHub then
+        # shows it as mergeable with no evidence behind it (seen on #456).
+        if: github.event_name == 'pull_request_target'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE_REF" != "main" ]; then
+            echo "::error title=Retarget this pull request::its base is '$BASE_REF'. The Verifier only runs for pull requests targeting main, so a PR aimed at another branch reports no required checks and looks mergeable with no evidence."
+            exit 1
+          fi
+
       - name: Check bot credentials
         id: check
         run: |
