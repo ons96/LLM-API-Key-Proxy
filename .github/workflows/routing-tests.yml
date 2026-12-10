@@ -53,4 +53,13 @@ jobs:
             tests/test_chain_policy.py \
             tests/test_free_only_mode.py \
             tests/test_configuration.py \
-            tests/test_cooldown_policy.py
+            tests/test_cooldown_policy.py \
+            tests/test_model_identity.py
+
+      - name: Model identity resolves every chain model
+        # Every (provider, model) pair in config/virtual_models.yaml has to map
+        # to a real upstream. A gateway model that only resolves at low
+        # confidence silently breaks telemetry and leaderboard lookups, so this
+        # step fails the job instead. CI has no telemetry DB; the configured
+        # chain pairs are the part that can regress in a config change.
+        run: python scripts/check_model_identity.py
