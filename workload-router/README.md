@@ -23,8 +23,19 @@ the live request path:
 
 Design: `docs/workload-router-architecture.md`. Session checkpoints: `STATE.md`.
 
+## Opt-in client verification feedback
+
+`python -m tools.client_feedback` binds a real sidecar response attempt ID to a
+clean pre-edit base, runs the existing pristine oracle for explicitly trusted
+patches in an offline namespace, and optionally posts a bounded grade. Nothing
+is installed or enabled automatically. See [client feedback](docs/client-feedback.md)
+for the CLI, receipt/ambiguity behavior, trust boundary and OpenCode/Pi/OMP adapter
+contract. Automatic client header capture and semantic escalation remain separate
+work; this is not a live routing or cutover change.
+
+
 **Current design delta (read before changing routing behaviour):
-`docs/DESIGN-v2-verified-routing.md`** — verified-correct objective, cascade,
+`docs/DESIGN-v2-verified-routing.md`** - verified-correct objective, cascade,
 shadow-priced quota, credit hazard model, placement. Reviewer instructions are
 in its section 0.
 
