@@ -1,4 +1,8 @@
-name: Deploy to Oracle Cloud
+# What a green badge means here (#1480): the image was built and pushed to
+# GHCR. It does NOT mean anything was deployed. The deploy job only reaches the
+# host when ORACLE_HOST/ORACLE_USERNAME/ORACLE_SSH_KEY are configured;
+# otherwise the deploy step warns and writes "not deployed" to the run summary.
+name: Build image (Oracle deploy requires ORACLE_* secrets)
 
 on:
   push:
@@ -58,11 +62,21 @@ jobs:
       ORACLE_USERNAME: ${{ secrets.ORACLE_USERNAME }}
       ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
     steps:
-      - name: Deploy skipped (no credentials configured)
+      - name: "deploy: skipped (no credentials configured)"
         if: env.ORACLE_HOST == ''
         run: |
-          echo "::notice title=Deploy skipped::ORACLE_HOST/ORACLE_USERNAME/ORACLE_SSH_KEY are not set."
+          # A warning, not a notice: a skipped deploy has to be visible on the
+          # run page, otherwise the green badge reads as deployment evidence
+          # (#1480).
+          echo "::warning title=Deploy skipped::ORACLE_HOST/ORACLE_USERNAME/ORACLE_SSH_KEY are not set."
           echo "The image was built and pushed to ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}; nothing was deployed."
+          {
+            echo "### Not deployed"
+            echo ""
+            echo "This run built and pushed the image only. ORACLE_HOST,"
+            echo "ORACLE_USERNAME and ORACLE_SSH_KEY are not set, so the deploy"
+            echo "step was skipped. A green run is not deployment evidence."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deploy to Oracle Cloud VPS
         if: env.ORACLE_HOST != ''
