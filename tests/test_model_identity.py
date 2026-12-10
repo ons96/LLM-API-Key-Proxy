@@ -12,11 +12,12 @@ from proxy_app.routing.latency_predictor import LatencyPredictor
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def resolver_with(prefix_map=None, explicit_map=None, gateway_providers=None):
+def resolver_with(prefix_map=None, explicit_map=None, gateway_providers=None, family_map=None):
     return model_identity.ModelIdentityResolver(
         prefix_map=prefix_map,
         explicit_map=explicit_map,
         gateway_providers=gateway_providers,
+        family_map=family_map,
     )
 
 
@@ -77,6 +78,63 @@ def test_unparseable_model_stays_on_the_gateway() -> None:
     assert identity.confidence == 0.3
 
 
+# -- model-name family inference ---------------------------------------------
+
+
+def test_model_name_overrides_a_mixed_gateway_prefix() -> None:
+    """`bbl/` carries both Gemini and GPT models, so the prefix alone is wrong."""
+    resolver = resolver_with(
+        prefix_map={"bbl/": "google"},
+        gateway_providers=frozenset({"gw"}),
+    )
+
+    identity = resolver.resolve("gw", "bbl/gpt-5.5-mini")
+
+    assert (identity.provider, identity.model) == ("openai", "gpt-5.5-mini")
+    assert identity.confidence == 0.75
+
+
+def test_model_name_separates_vendors_sharing_one_prefix() -> None:
+    resolver = resolver_with(gateway_providers=frozenset({"freetheai"}))
+
+    kimi = resolver.resolve("freetheai", "olm/kimi-k2.7-code")
+    deepseek = resolver.resolve("freetheai", "olm/deepseek-v4-pro")
+
+    assert (kimi.provider, kimi.model) == ("moonshot", "kimi-k2.7-code")
+    assert (deepseek.provider, deepseek.model) == ("deepseek", "deepseek-v4-pro")
+
+
+def test_model_name_infers_without_a_prefix() -> None:
+    resolver = resolver_with(prefix_map={}, gateway_providers=frozenset({"gw"}))
+
+    identity = resolver.resolve("gw", "Claude-Sonnet-4.5")
+
+    assert (identity.provider, identity.model) == ("anthropic", "Claude-Sonnet-4.5")
+    assert identity.confidence == 0.7
+
+
+def test_agreeing_model_name_keeps_prefix_confidence() -> None:
+    resolver = resolver_with(
+        prefix_map={"bbl/": "google"},
+        gateway_providers=frozenset({"gw"}),
+    )
+
+    identity = resolver.resolve("gw", "bbl/gemini-3.5-flash")
+
+    assert (identity.provider, identity.model) == ("google", "gemini-3.5-flash")
+    assert identity.confidence == 0.8
+
+
+def test_unresolved_model_logs_a_warning(caplog) -> None:
+    resolver = resolver_with(prefix_map={}, gateway_providers=frozenset({"gw"}))
+
+    with caplog.at_level("WARNING", logger="proxy_app.routing.model_identity"):
+        identity = resolver.resolve("gw", "house-special")
+
+    assert identity.confidence == 0.3
+    assert any("model identity unresolved" in r.message for r in caplog.records)
+
+
 def test_get_unresolved_reports_low_confidence_pairs() -> None:
     resolver = resolver_with(
         prefix_map={"bbl/": "google"},
@@ -117,6 +175,19 @@ def test_from_config_without_a_file_keeps_defaults(tmp_path: Path) -> None:
 
     assert resolver.resolve("freetheai", "glm/glm-5.2").provider == "z-ai"
     assert resolver.resolve("freetheai", "glm/glm-5.2").confidence == 0.8
+
+
+def test_family_map_can_be_turned_off() -> None:
+    resolver = resolver_with(
+        prefix_map={"bbl/": "google"},
+        gateway_providers=frozenset({"gw"}),
+        family_map={},
+    )
+
+    identity = resolver.resolve("gw", "bbl/gpt-5.5-mini")
+
+    assert (identity.provider, identity.model) == ("google", "gpt-5.5-mini")
+    assert identity.confidence == 0.8
 
 
 def test_from_config_ignores_malformed_entries(tmp_path: Path) -> None:

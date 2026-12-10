@@ -67,6 +67,34 @@ DEFAULT_PREFIX_MAP: Dict[str, str] = {
     "zhipu/": "zhipu",
 }
 
+# Upstream inferred from the model name itself. A gateway prefix often names a
+# reseller bucket rather than a vendor - freetheai serves both `bbl/gemini-*` and
+# `bbl/gpt-*`, and `olm/kimi-*` sits next to `olm/deepseek-*` - so the model name
+# is the stronger evidence and wins when the two disagree (#1443 follow-up).
+DEFAULT_FAMILY_MAP: Dict[str, str] = {
+    "gpt-": "openai",
+    "chatgpt-": "openai",
+    "o1-": "openai",
+    "o3-": "openai",
+    "o4-": "openai",
+    "claude-": "anthropic",
+    "gemini-": "google",
+    "gemma-": "google",
+    "glm-": "z-ai",
+    "qwen": "qwen",
+    "deepseek-": "deepseek",
+    "kimi-": "moonshot",
+    "moonshot-": "moonshot",
+    "minimax-": "minimax",
+    "llama-": "meta",
+    "mistral-": "mistral",
+    "mixtral-": "mistral",
+    "grok-": "x-ai",
+    "nemotron-": "nvidia",
+    "step-": "stepfun",
+    "laguna-": "poolside",
+}
+
 # Gateway providers that are known proxies (need identity mapping).
 # These use OpenAICompatibleAdapter with custom_llm_provider="openai".
 GATEWAY_PROVIDERS = frozenset({
@@ -119,6 +147,7 @@ class ModelIdentityResolver:
         prefix_map: Optional[Dict[str, str]] = None,
         explicit_map: Optional[Dict[Tuple[str, str], Tuple[str, str]]] = None,
         gateway_providers: Optional[frozenset[str]] = None,
+        family_map: Optional[Dict[str, str]] = None,
     ) -> None:
         # `or` would discard an intentionally empty map, which makes the
         # resolver untestable and hides a caller's mistake.
@@ -126,6 +155,9 @@ class ModelIdentityResolver:
             DEFAULT_PREFIX_MAP.copy() if prefix_map is None else dict(prefix_map)
         )
         self._explicit_map = dict(explicit_map) if explicit_map else {}
+        self._family_map = (
+            DEFAULT_FAMILY_MAP.copy() if family_map is None else dict(family_map)
+        )
         self._gateway_providers = (
             GATEWAY_PROVIDERS if gateway_providers is None else gateway_providers
         )
@@ -162,6 +194,17 @@ class ModelIdentityResolver:
 
         return cls(prefix_map=prefix_map, explicit_map=explicit_map)
 
+    def _family_provider(self, model: str) -> Optional[str]:
+        """Return the vendor implied by the model name, if any."""
+        lowered = model.lower()
+        # Longest first so a longer family name always wins over its prefix.
+        for family, provider in sorted(
+            self._family_map.items(), key=lambda item: len(item[0]), reverse=True
+        ):
+            if lowered.startswith(family):
+                return provider
+        return None
+
     def resolve(self, gateway_provider: str, gateway_model: str) -> UpstreamIdentity:
         """Resolve a gateway (provider, model) to upstream identity."""
         # 1. Check explicit map first (highest confidence)
@@ -189,6 +232,19 @@ class ModelIdentityResolver:
         for prefix, upstream_prov in self._prefix_map.items():
             if gateway_model.startswith(prefix):
                 upstream_model = gateway_model[len(prefix):]
+                family_prov = self._family_provider(upstream_model)
+                if family_prov and family_prov != upstream_prov:
+                    logger.debug(
+                        "model identity: prefix %r says %s, model name says %s; using %s",
+                        prefix, upstream_prov, family_prov, family_prov,
+                    )
+                    return UpstreamIdentity(
+                        provider=family_prov,
+                        model=upstream_model,
+                        gateway_provider=gateway_provider,
+                        gateway_model=gateway_model,
+                        confidence=0.75,
+                    )
                 return UpstreamIdentity(
                     provider=upstream_prov,
                     model=upstream_model,
@@ -196,6 +252,17 @@ class ModelIdentityResolver:
                     gateway_model=gateway_model,
                     confidence=0.8,
                 )
+
+        # 3b. No prefix: infer the vendor from the model name itself.
+        family_prov = self._family_provider(gateway_model)
+        if family_prov:
+            return UpstreamIdentity(
+                provider=family_prov,
+                model=gateway_model,
+                gateway_provider=gateway_provider,
+                gateway_model=gateway_model,
+                confidence=0.7,
+            )
 
         # 4. Fallback: try to parse "provider/model" from gateway_model
         if "/" in gateway_model:
@@ -213,7 +280,14 @@ class ModelIdentityResolver:
                     confidence=0.6,
                 )
 
-        # 5. Last resort: use gateway provider as upstream (low confidence)
+        # 5. Last resort: use gateway provider as upstream (low confidence).
+        # Warn so an unmapped model shows up in the log instead of quietly
+        # poisoning telemetry and leaderboard lookups with a gateway key.
+        logger.warning(
+            "model identity unresolved: %s/%s has no prefix or family match; "
+            "falling back to the gateway identity",
+            gateway_provider, gateway_model,
+        )
         return UpstreamIdentity(
             provider=gateway_provider,
             model=gateway_model,
@@ -280,7 +354,8 @@ def _demo() -> None:
         ("freetheai", "min/minimax-m3", "minimax", "minimax-m3"),
         ("freetheai", "olm/deepseek-v4-pro", "deepseek", "deepseek-v4-pro"),
         ("freetheai", "opc/deepseek-v4-flash-free", "deepseek", "deepseek-v4-flash-free"),
-        ("blaze-free", "qwen3.7-plus-official", "blaze-free", "qwen3.7-plus-official"),  # no prefix
+        ("blaze-free", "qwen3.7-plus-official", "qwen", "qwen3.7-plus-official"),  # family name
+        ("blaze-free", "bbl/gpt-5.5-mini", "openai", "gpt-5.5-mini"),  # family beats bucket
         ("groq", "llama-3.3-70b-versatile", "groq", "llama-3.3-70b-versatile"),  # not gateway
         ("google", "gemini-3-flash", "google", "gemini-3-flash"),  # not gateway
     ]
@@ -294,9 +369,9 @@ def _demo() -> None:
     # Test unresolved detection
     unresolved = resolver.get_unresolved([
         ("freetheai", "unknown/model"),
-        ("blaze-free", "qwen3.7-plus-official"),
+        ("blaze-free", "house-special"),
     ], min_confidence=0.5)
-    assert ("blaze-free", "qwen3.7-plus-official") in unresolved
+    assert ("blaze-free", "house-special") in unresolved
     print(f"  Unresolved (conf<0.5): {unresolved}")
 
     print("model_identity self-test: OK")
