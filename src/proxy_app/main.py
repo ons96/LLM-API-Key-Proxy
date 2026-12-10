@@ -784,6 +784,11 @@ _FORWARDED_STATUS_DETAILS = {
 }
 
 
+# A 500 raised by this process (not by the provider) has no upstream status to
+# forward, and str(exc) there is a bug's traceback: never useful to a caller.
+_GATEWAY_ERROR_DETAIL = "an unexpected error occurred inside the gateway"
+
+
 def _forwarded_detail(status: int) -> str:
     """Return the fixed detail that accompanies a forwarded status.
 
@@ -1932,7 +1937,7 @@ async def embeddings(
         raise HTTPException(status_code=502, detail=f"Bad Gateway: {str(e)}")
     except Exception as e:
         logging.error(f"Embedding request failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_GATEWAY_ERROR_DETAIL)
 
 
 @app.get("/")
@@ -2114,7 +2119,7 @@ async def tps_stats(
         return {"object": "list", "data": stats, "count": len(stats)}
     except Exception as e:
         logging.error(f"TPS stats request failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_GATEWAY_ERROR_DETAIL)
 
 
 @app.post("/v1/token-count")
@@ -2141,7 +2146,7 @@ async def token_count(
 
     except Exception as e:
         logging.error(f"Token count failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_GATEWAY_ERROR_DETAIL)
 
 
 @app.post("/v1/cost-estimate")
@@ -2236,7 +2241,7 @@ async def cost_estimate(request: Request, _=Depends(verify_api_key)):
         raise
     except Exception as e:
         logging.error(f"Cost estimate failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_GATEWAY_ERROR_DETAIL)
 
 
 if __name__ == "__main__":
