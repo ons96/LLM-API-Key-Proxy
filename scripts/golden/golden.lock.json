@@ -1,0 +1,14 @@
+{
+  "description": "SHA-256 pins for every evaluator golden input (#1459). Changing a pin is a human-reviewed change labelled `eval-change`.",
+  "format_version": 1,
+  "pins": {
+    "scripts/golden/routing_replay.json": {
+      "bytes": 5559,
+      "sha256": "c527a3931d8bd4420b9d9ed3e63a9d9677fa99f0e79920819ac90d20bb94857d"
+    },
+    "tests/fixtures/golden_routing.jsonl": {
+      "bytes": 2374,
+      "sha256": "988e903890c9947f2e207c8391ebc18bc8cdd8cc71198c57e805033200a56fe6"
+    }
+  }
+}
