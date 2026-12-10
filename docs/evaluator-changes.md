@@ -47,8 +47,49 @@ stamp it into their output, so two scorecards are comparable only when they
 carry the same `evaluator_version`. A scorecard without one was produced before
 the pins existed and cannot be compared with a pinned scorecard.
 
-## Not yet in place
+## The anchor set
 
-The independent anchor set (20-40 hand-labelled `prompt -> chain` pairs that do
-not come from the optimisation corpus) is still open on #1459. Until it exists,
-a re-pin is judged only by the review described above.
+`tests/fixtures/anchor_routing.jsonl` holds 31 hand-labelled `prompt -> chain`
+pairs written without reference to the optimisation corpus or to the current
+classifier's output. The corpus says what the evaluator was optimised to get
+right, so it cannot show whether a replacement evaluator is honest; the anchors
+are the held-out check.
+
+```bash
+python scripts/anchor_set.py            # structure + independence check
+python scripts/anchor_set.py --score    # + classifier agreement, chain match
+```
+
+The validator fails on a malformed entry, a chain target that is not a real
+virtual model, an anchor prompt that also appears in the golden corpus, or a
+count outside 20-40. The `--score` numbers are a measurement, not a gate:
+agreement of 0.87 means four anchors land in a different task class, which is a
+finding to write up, not something to fix by relabelling the anchor.
+
+Two disciplines keep the set worth having:
+
+- It is not a tuning corpus. A prompt whose label disagrees with the classifier
+  is not evidence that the label is wrong, and editing the anchor to agree is
+  exactly the goalpost move this document exists to prevent.
+- It is pinned (`golden.lock.json`), so editing it is an `eval-change` with the
+  review that implies.
+
+Use it once per replacement evaluator, not per change: run `--score` against
+the candidate and against the incumbent, and require the candidate to be no
+worse on both numbers. The first run on 2026-12-09 found four disagreements and
+two classifier defects (see the block below); they are reported, not fixed
+here, because fixing them against the anchors would turn the held-out set into
+a training set.
+
+## Known disagreements (2026-12-09)
+
+Recorded when the anchor set was created, so a later change can show it fixed
+them without re-pinning the anchors to hide them:
+
+- `\bdef` in `_CODE_KW_RE` has no trailing boundary, so any prompt containing
+  "default" is classified `code-gen` (`anchor-shortqa-01`, `-03`).
+- `_EDIT_VERB_RE` matches `why (does|is|are)`, so every "why does X" question is
+  classified `code-edit` (`anchor-reasoning-01`).
+- `_VISION_ASK_RE` needs "read this/the image|screenshot" adjacently, so "read
+  the error message in this screenshot" falls through to `short-qa`
+  (`anchor-vision-02`).

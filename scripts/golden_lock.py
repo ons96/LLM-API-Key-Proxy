@@ -43,6 +43,10 @@ VERSION_PREFIX = "ev1"
 # truth belongs here: changing it changes the question, not the answer.
 EXTRA_INPUTS = (
     Path("tests") / "fixtures" / "golden_routing.jsonl",
+    # Held out from the optimisation corpus on purpose. Pinned like any other
+    # golden input so it cannot be edited to agree with a new evaluator; a
+    # re-pin is a reviewed `eval-change`, not a quiet fix.
+    Path("tests") / "fixtures" / "anchor_routing.jsonl",
 )
 REPIN_HINT = (
     "a golden input changed without a reviewed pin; re-pin it in a PR labelled "
