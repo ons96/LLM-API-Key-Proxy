@@ -144,7 +144,9 @@ async def test_mid_stream_failure_emits_an_error_event():
 
     errors = [d for name, d in events if name == "error"]
     assert len(errors) == 1
-    assert "upstream died" in errors[0]["message"]
+    assert "unexpected error" in errors[0]["message"].lower()
+    # The exception text is logged, never sent: py/stack-trace-exposure.
+    assert "upstream died" not in errors[0]["message"]
 
 
 def test_normalize_accepts_input_text():

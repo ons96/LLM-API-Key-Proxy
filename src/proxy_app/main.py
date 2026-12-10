@@ -1162,12 +1162,16 @@ async def _responses_sse(chunks, model: str):
                 usage = chunk_usage
     except Exception as exc:  # upstream failed mid-stream
         _status, _detail = _upstream_error_status(exc)
+        # A 5xx carries no forwardable status and the raw exception text is
+        # never sent (py/stack-trace-exposure). Fall back to a fixed phrase so
+        # the caller still learns that the stream failed.
+        detail = _detail or "An unexpected error occurred during the stream"
         yield _event(
             "error",
             {
                 "type": "error",
                 "code": "upstream_error",
-                "message": _detail,
+                "message": detail,
                 "param": None,
             },
         )
@@ -1176,7 +1180,7 @@ async def _responses_sse(chunks, model: str):
         # instead of raising: an exception here aborts the connection and the
         # client never sees the reason.
         failed = _shell("failed")
-        failed["error"] = {"code": "upstream_error", "message": _detail}
+        failed["error"] = {"code": "upstream_error", "message": detail}
         yield _event(
             "response.failed",
             _base("response.failed", {"response": failed}),
@@ -1354,7 +1358,11 @@ async def streaming_response_wrapper(
         # Yield a final error message to the client to ensure they are not left hanging.
         error_payload = {
             "error": {
-                "message": f"An unexpected error occurred during the stream: {str(e)}",
+                # Not str(e): a stream failure can carry a traceback, a local
+                # path or an upstream URL with a key in it, and this frame goes
+                # straight to the caller (py/stack-trace-exposure). The detail
+                # is logged below instead.
+                "message": "An unexpected error occurred during the stream",
                 "type": "proxy_internal_error",
                 "code": 500,
             }
