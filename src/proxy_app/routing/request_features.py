@@ -98,13 +98,17 @@ _GREETING_RE = re.compile(
 _CODE_FENCE_RE = re.compile(r"```|~~~")
 _CODE_KW_RE = re.compile(
     r"\b(function|def|class|import|const|let|var|"
-    r"public|private|static|void|lambda|async|await|if\s*\()"
+    r"public|private|static|void|lambda|async|await)\b"
+    r"|\bif\s*\("
 )
 _EDIT_VERB_RE = re.compile(
     r"\b(fix|debug|refactor|change|update|modify|correct|improve|migrate|"
-    r"rewrite|review|explain this code|why (does|is|are))\b",
+    r"rewrite|review|explain this code)\b",
     re.IGNORECASE,
 )
+# "why does X" is a causal question, not an edit instruction. It only counts as
+# a code edit when the prompt also carries a code signal (see _classify step 4).
+_WHY_RE = re.compile(r"\bwhy (does|is|are|do|did|would)\b", re.IGNORECASE)
 _GEN_VERB_RE = re.compile(
     r"\b(write|create|generate|implement|build|code|script|program|"
     r"function|class|module)\b",
@@ -163,8 +167,14 @@ _AGENTIC_RE = re.compile(
     r"\b(then|first|next|finally|gather|cross-check|execute|multiple)\b",
     re.IGNORECASE,
 )
+# "read this image" was the only accepted wording, so "read the error
+# message in this screenshot" (anchor-vision-02) fell through to file
+# analysis. The trailing window keeps the qualification attached to a read
+# verb without letting the alternative span an unrelated sentence.
 _VISION_ASK_RE = re.compile(
-    r"\b(describe|caption|what('s| is) in|what do you see|ocr|read (this|the) (image|picture|photo|screenshot))\b",
+    r"\b(describe|caption|what('s| is) in|what do you see|ocr"
+    r"|read (this|the) (image|picture|photo|screenshot)"
+    r"|read\b(?:\s+\w+){0,5}\s+(image|picture|photo|screenshot))\b",
     re.IGNORECASE,
 )
 _FILE_ASK_RE = re.compile(
@@ -285,8 +295,10 @@ def _classify(features: "RequestFeatures", text: str) -> TaskClass:
 
     # 4. Code edit / code gen (code presence decides)
     is_code = bool(_CODE_FENCE_RE.search(text) or _CODE_KW_RE.search(text))
-    if is_code or _EDIT_VERB_RE.search(low):
-        if _EDIT_VERB_RE.search(low):
+    edit_verb = bool(_EDIT_VERB_RE.search(low)) or (is_code and bool(
+        _WHY_RE.search(low)))
+    if is_code or edit_verb:
+        if edit_verb:
             return TaskClass.CODE_EDIT
         if _GEN_VERB_RE.search(low) or is_code:
             return TaskClass.CODE_GEN
