@@ -27,12 +27,19 @@ from proxy_app.routing.yaml_cache import load_yaml_cached
 
 
 def load_served_models(
-    telemetry_db: str, window_h: int = 24
+    telemetry_db: str, window_h: int = 24, min_completion_tokens: int = 0
 ) -> Dict[Tuple[str, str], int]:
     """Load (provider, model) pairs that served requests in the window.
 
-    Returns dict of (provider, model) -> request_count for successful requests
-    with completion_tokens > 50 (non-probe).
+    Returns dict of (provider, model) -> request_count for successful requests.
+
+    The live writer stores success as ``status = 'ok'``; ``'success'`` is
+    accepted too because older rows and the tests use it. The filter used to
+    read ``status = 'success'`` and require ``completion_tokens > 50``, which
+    matched nothing on the real gateway database (every row was 'ok', and all
+    but 5 successful rows in a week had a shorter completion), so the served
+    count was always zero and the check only ever compared config against
+    itself without saying so.
     """
     if not os.path.exists(telemetry_db):
         print(f"Telemetry DB not found: {telemetry_db}", file=sys.stderr)
@@ -50,33 +57,41 @@ def load_served_models(
         has_concrete = {"concrete_provider", "concrete_model"}.issubset(cols)
         cutoff = time.time() - (window_h * 3600)
 
+        token_filter = (
+            "AND COALESCE(completion_tokens, 0) >= ?"
+            if min_completion_tokens > 0
+            else ""
+        )
         if has_concrete:
-            query = """
+            query = f"""
             SELECT
                 COALESCE(NULLIF(concrete_provider, ''), provider) AS provider,
                 COALESCE(NULLIF(concrete_model, ''), model) AS model,
                 COUNT(*) as cnt
             FROM llm_events
             WHERE ts_start >= ?
-              AND status = 'success'
-              AND completion_tokens > 50
+              AND status IN ('ok', 'success')
+              {token_filter}
               AND provider IS NOT NULL
               AND model IS NOT NULL
             GROUP BY provider, model
             """
         else:
-            query = """
+            query = f"""
             SELECT provider, model, COUNT(*) as cnt
             FROM llm_events
             WHERE ts_start >= ?
-              AND status = 'success'
-              AND completion_tokens > 50
+              AND status IN ('ok', 'success')
+              {token_filter}
               AND provider IS NOT NULL
               AND model IS NOT NULL
             GROUP BY provider, model
             """
 
-        rows = conn.execute(query, (cutoff,)).fetchall()
+        params: Tuple = (cutoff,)
+        if min_completion_tokens > 0:
+            params = (cutoff, min_completion_tokens)
+        rows = conn.execute(query, params).fetchall()
         return {(row["provider"], row["model"]): row["cnt"] for row in rows}
     finally:
         conn.close()
@@ -132,6 +147,15 @@ def main() -> int:
         help="Minimum confidence threshold (default: 0.5)",
     )
     parser.add_argument(
+        "--min-completion-tokens",
+        type=int,
+        default=0,
+        help=(
+            "Ignore rows whose completion is shorter than this (default: 0). "
+            "Raise it to skip probe traffic."
+        ),
+    )
+    parser.add_argument(
         "--verbose", "-v", action="store_true", help="Verbose output"
     )
     args = parser.parse_args()
@@ -148,7 +172,7 @@ def main() -> int:
         all_chain_pairs.update(pairs)
 
     # Load served models from telemetry
-    served = load_served_models(args.db, args.window_h)
+    served = load_served_models(args.db, args.window_h, args.min_completion_tokens)
 
     # Combine: we care about models that are either in chains OR served traffic
     all_pairs = all_chain_pairs | set(served.keys())
@@ -164,9 +188,20 @@ def main() -> int:
     print(f"  Min confidence: {args.min_confidence}")
     print(f"  Virtual models: {len(vm_chains)}")
     print(f"  Chain pairs: {len(all_chain_pairs)}")
-    print(f"  Served pairs (success, >50 tok): {len(served)}")
+    token_note = (
+        f", >= {args.min_completion_tokens} tok"
+        if args.min_completion_tokens
+        else ""
+    )
+    print(f"  Served pairs (ok{token_note}): {len(served)}")
     print(f"  Total unique pairs: {len(all_pairs)}")
     print(f"  Unresolved (conf < {args.min_confidence}): {len(unresolved)}")
+
+    if not served:
+        print(
+            "  NOTE: no telemetry rows in the window, so this run compared the "
+            "configured chains only and says nothing about live traffic"
+        )
 
     if args.verbose or unresolved:
         print()
