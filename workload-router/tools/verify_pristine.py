@@ -3,27 +3,31 @@
 Implements the client side of ``docs/verification-protocol.md`` section 8:
 V4 (diff invariants), V0 (compile) and V2 (the base commit's own test command)
 run against a detached worktree where only the non-test source diff was
-applied. There is no network access, no LLM call and no third-party dependency.
+applied. Direct invocation does not sandbox the test runner.
 
 The runner command is read from the *base* commit and the runner manifest is
 restored from the base commit after applying the patch, so a patch that
 rewrites ``scripts.test`` or a Makefile target cannot grade itself green.
+There is no LLM/provider call or third-party dependency in this tool. Test
+runners execute code: use ``client_feedback`` for offline namespace execution
+of explicitly trusted patches, not as a malicious-code filesystem sandbox.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
-from urllib import request
+from urllib import parse, request
 
 VERDICTS = frozenset({
     "pass", "fail_build", "fail_lint", "fail_test",
@@ -56,12 +60,14 @@ TAMPER = re.compile(
 )
 
 
-def _git(repo: Path, *args: str, check: bool = True, input_bytes: bytes | None = None):
+def _git(repo: Path, *args: str, check: bool = True,
+         input_bytes: bytes | None = None, env: dict[str, str] | None = None):
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         check=check,
         input=input_bytes,
         capture_output=True,
+        env=env,
     )
 
 
@@ -73,7 +79,7 @@ def _is_test_path(path: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
-        or name.endswith("_test.py")
+        or name.endswith(("_test.py", "_test.go"))
         or ".test." in name
         or ".spec." in name
     )
@@ -91,22 +97,23 @@ def _is_denied(path: str) -> bool:
     return name.startswith(("jest.config.", "vitest.config."))
 
 
-def _changed_paths(repo: Path) -> list[str]:
-    output = _git(repo, "diff", "--name-only", "HEAD").stdout
-    return [line for line in output.decode("utf-8", "replace").splitlines() if line]
-
-
-def _collect_diff(repo: Path) -> bytes:
-    # New files must be visible to `git diff`; intent-to-add does not stage content.
-    _git(repo, "add", "-N", ".")
-    return _git(repo, "diff", "--binary", "HEAD", "--", ".").stdout
+def _collect_diff(repo: Path, base: str = "HEAD") -> bytes:
+    # A fresh private index avoids touching staging AND avoids trusting stale
+    # file stats copied from the client's index after a same-size rapid edit.
+    # The diff compares the entire working tree to the captured base, so staged
+    # and untracked changes are included without depending on current HEAD.
+    with tempfile.TemporaryDirectory(prefix="oracle-index-") as directory:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+        _git(repo, "read-tree", base, env=env)
+        _git(repo, "add", "-N", ".", env=env)
+        return _git(repo, "diff", "--binary", base, "--", ".", env=env).stdout
 
 
 def _tamper(diff: bytes) -> bool:
     for line in diff.splitlines():
-        if line.startswith(b"+") and not line.startswith(b"+++"):
-            if TAMPER.search(line.decode("utf-8", "replace")):
-                return True
+        if (line.startswith(b"+") and not line.startswith(b"+++")
+                and TAMPER.search(line.decode("utf-8", "replace"))):
+            return True
     return False
 
 
@@ -168,7 +175,8 @@ def _apply(worktree: Path, diff: bytes) -> bool:
     command = ["git", "-C", str(worktree), "apply", "--binary"]
     for pattern in DIFF_EXCLUDES:
         command.extend(["--exclude", pattern])
-    return subprocess.run(command, input=diff, capture_output=True).returncode == 0
+    return subprocess.run(command, input=diff, capture_output=True,
+                          check=False).returncode == 0
 
 
 def _v0(worktree: Path, changed: list[str]) -> str | None:
@@ -181,7 +189,7 @@ def _v0(worktree: Path, changed: list[str]) -> str | None:
         return None
     result = subprocess.run(
         [sys.executable, "-m", "py_compile", *files],
-        cwd=worktree, capture_output=True, timeout=30,
+        cwd=worktree, capture_output=True, timeout=30, check=False,
     )
     return None if result.returncode == 0 else "fail_build"
 
@@ -192,6 +200,7 @@ def _v2(worktree: Path, runner: list[str], timeout: float) -> bool | None:
     try:
         result = subprocess.run(
             runner, cwd=worktree, env=env, capture_output=True, timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return None
@@ -234,15 +243,24 @@ def verify(repo: str | Path, base: str = "HEAD", *, flake_runs: int = 1,
     repo = Path(repo).resolve()
     if not (repo / ".git").exists():
         return _result("unknown", "none", started, reason="not_a_repo")
-    base_sha = _git(repo, "rev-parse", base).stdout.decode().strip()
-    diff = _collect_diff(repo)
-    changed = _changed_paths(repo)
+    base_sha = _git(repo, "rev-parse", "--verify", "--end-of-options",
+                    f"{base}^{{commit}}").stdout.decode().strip()
+    diff = _collect_diff(repo, base_sha)
+    if not diff:
+        return _result("unknown", "none", started, reason="empty_diff")
+    # Inspect the same private-index snapshot as the patch, including untracked
+    # additions. Reading the real index here would miss new test/config files.
+    changed = _git(repo, "apply", "--numstat", "-z", input_bytes=diff).stdout
+    changed = [entry.split(b"\t", 2)[-1].decode("utf-8")
+               for entry in changed.split(b"\0") if entry]
     if not diff or not changed:
         return _result("unknown", "none", started, reason="empty_diff")
 
     # V4 before any worktree work: tamper wins over scope, both are cheap.
     if _tamper(diff):
         return _result("fail_tamper", "V4", started, reason="skip_inserted")
+    if any((repo / path).is_symlink() for path in changed):
+        return _result("fail_scope", "V4", started, reason="symlink_path")
     if any(_is_test_path(path) for path in changed):
         return _result("fail_scope", "V4", started, reason="test_path")
     if any(_is_denied(path) for path in changed):
@@ -253,8 +271,8 @@ def verify(repo: str | Path, base: str = "HEAD", *, flake_runs: int = 1,
     if runner is None:
         return _result("unknown", "none", started, reason="no_runner")
 
-    cache = Path(cache_dir or os.environ.get(
-        "ORACLE_CACHE_DIR", Path.home() / ".cache" / "oracle"))
+    cache_value = cache_dir or os.environ.get("ORACLE_CACHE_DIR")
+    cache = Path(cache_value) if cache_value else Path.home() / ".cache" / "oracle"
     key = _cache_key(diff, base_sha, runner, flake_runs)
     if use_cache:
         cached = _cache_path(cache, key)
@@ -308,10 +326,32 @@ def verify(repo: str | Path, base: str = "HEAD", *, flake_runs: int = 1,
         if added:
             subprocess.run(
                 ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree)],
-                capture_output=True,
+                capture_output=True, check=False,
             )
         elif worktree.exists():
-            subprocess.run(["rm", "-rf", str(worktree)], capture_output=True)
+            subprocess.run(["rm", "-rf", str(worktree)], capture_output=True,
+                           check=False)
+
+
+def _validate_outcome_url(url: str) -> None:
+    """Allow TLS or an explicit loopback transport, never credentials in URLs."""
+    parsed = parse.urlsplit(url)
+    if (parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or not parsed.hostname
+            or parsed.path != "/v1/router/outcome"):
+        raise ValueError("invalid outcome endpoint")
+    try:
+        loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        loopback = parsed.hostname == "localhost"
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ValueError("outcome endpoint requires TLS or loopback")
+    _ = parsed.port
+
+
+class _NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def post_verdict(url: str, attempt_id: str, verdict: str, oracle: str,
@@ -322,6 +362,11 @@ def post_verdict(url: str, attempt_id: str, verdict: str, oracle: str,
         raise ValueError("unsupported verdict")
     if not isinstance(attempt_id, str) or not attempt_id or len(attempt_id) > 256:
         raise ValueError("invalid attempt_id")
+    _validate_outcome_url(url)
+    if type(duration_ms) is not int or not 0 <= duration_ms <= 1_000_000:
+        raise ValueError("invalid duration_ms")
+    if oracle not in {"none", "V0", "V1", "V2", "V4", "V5"}:
+        raise ValueError("invalid oracle")
     body = {
         "attempt_id": attempt_id,
         "grade": verdict == "pass",
@@ -335,7 +380,9 @@ def post_verdict(url: str, attempt_id: str, verdict: str, oracle: str,
     req = request.Request(
         url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST",
     )
-    with request.urlopen(req, timeout=timeout) as response:
+    # Do not leak authentication through environment proxies or redirects.
+    opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=timeout) as response:
         return response.status
 
 

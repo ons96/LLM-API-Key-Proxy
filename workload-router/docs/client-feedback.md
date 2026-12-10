@@ -1,0 +1,109 @@
+# Opt-in client verification feedback
+
+`tools/client_feedback.py` connects the existing pristine oracle to the sidecar's
+attempt-ID and graded-outcome API. It is a client utility, not another router,
+a daemon, a provider adapter, or a production cutover.
+
+## Status and trust boundary
+
+- Off unless invoked. Nothing is installed into OpenCode, Pi or OMP.
+- Capture the sidecar response's `X-Router-Attempt-Id` while the target repository
+  is clean, before the model's tool edits. Finish once that work attempt ends.
+- Verification reuses `tools/verify_pristine.py`, including original tests and
+  manifests from the captured base commit. The client's index is not modified.
+- Execution requires `--trusted-repo`: this means the owner trusts the repository
+  AND the patch being executed. A pristine worktree protects test inputs; it is
+  **not** a malicious-code filesystem sandbox. Do not automatically run unreviewed
+  generated code, or use this flag merely because a repo has a trusted name.
+- Linux `unshare` user/network/PID namespaces block network access during the
+  oracle. Credential environment variables and the ordinary HOME are not
+  inherited. If isolation cannot start, report `unknown`; never run unsandboxed.
+  Files elsewhere on the host are not hidden by this mechanism.
+- Tests are repeated three times. Mixed outcomes produce `unknown`; a timeout
+  is a failure. No packages are installed. Missing dependencies cannot pass.
+- No POST unless `--post` is supplied. Only the bounded verdict, oracle tier,
+  elapsed time and attempt ID leave the client. Paths, diffs, headers, provider
+  keys, test output and prompts stay local.
+
+## Example adapter/CLI flow
+
+Run from `workload-router/` with the existing Python environment. A client adapter
+must supply a JSON mapping of actual response headers; do not fabricate an
+attempt ID, use a model's self-report, or scrape it from prompt text.
+
+```sh
+# 1. Immediately after receiving the sidecar response, BEFORE tool edits.
+python -m tools.client_feedback capture \
+  --headers /path/to/local-response-headers.json \
+  --repo /path/to/trusted-repo --base HEAD
+
+# 2. After the reviewed work attempt, verify locally. No network POST.
+python -m tools.client_feedback finish \
+  --attempt-id "$ROUTER_ATTEMPT_ID" --trusted-repo
+
+# 3. Explicitly send that same cached result to the approved sidecar.
+# ROUTER_OUTCOME_URL is the complete /v1/router/outcome URL, supplied by the
+# operator. ROUTER_OUTCOME_API_KEY comes from the secure launching environment.
+python -m tools.client_feedback finish \
+  --attempt-id "$ROUTER_ATTEMPT_ID" --trusted-repo --post
+```
+
+The capture output contains the attempt ID. An adapter retains it in local task
+state, not in an LLM-generated completion. `--state-dir` (a global option, before
+`capture`/`finish`) selects a separate owner-only receipt directory; default is
+`~/.cache/router-feedback`. `--timeout` caps each test run at 1-180 seconds.
+
+Delivery permits HTTPS or explicit loopback HTTP only, requires exactly the
+outcome path, rejects URL credentials/query strings, and ignores environment
+proxies. Redirects are not followed with the authorization header.
+
+Receipts are private files serialized per attempt. They bind the attempt to a
+base commit and patch hash. Changed HEAD or a changed patch refuses grading.
+Repeated finish calls reuse the verified result and do not POST again after
+acknowledged delivery. A failed/rejected/timed-out POST is `ambiguous`: it is
+**not automatically retried**, even with a different key. Reconcile it with the
+sidecar ledger before deciding on any manual recovery. This is at-most-once
+attempted delivery, not a claim of exactly-once network delivery.
+
+CLI exits: 0 pass/capture; 2 unknown; 3 scope failure; 4 tampering; 5 test failure;
+6 build failure; 7 oracle timeout; 1 refusal or ambiguous delivery. JSON output
+contains no raw exception or upstream body. Unknown grades preserve the prior.
+
+## OpenCode, Pi and OMP integration boundary
+
+This is the common adapter contract:
+
+1. Observe the real provider-response headers and bind the attempt to the clean
+   repository base before allowing tool edits.
+2. Invoke finish after a completed, owner-trusted work attempt, not after every
+   intermediate edit/bash call or merely on session idle.
+3. Keep local receipts and decide explicitly whether to POST.
+
+Stock OpenCode tool-result events were **not** assumed to expose provider
+response headers. No automatic plugin or installed-client configuration was
+changed. Automatic header capture and task-boundary hooks are the next adapter
+slice, after checking the installed client's API. Clients that cannot correlate
+an actual attempt must stay ungraded, rather than guessing.
+
+This utility does not trigger semantic escalation, reconfigure models, change
+routing policy, or enable live learning. Those depend on trustworthy client
+feedback and separate rollout gates.
+
+## Provider-free acceptance check
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --offline python -m pytest \
+  tests/test_client_feedback.py tests/test_verify_pristine.py -o addopts= -q
+```
+
+Run this from `workload-router/` in an environment where `tools` resolves to
+`workload-router/tools`. A `tools` package installed in the interpreter's own
+site-packages shadows it, and the oracle runs the grading interpreter with a
+sanitized `HOME`, so a pytest that lives only in the user site (for example
+`~/.local`) is invisible to it and every grade degrades to `fail_test`.
+
+The tests use a real loopback sidecar with scripted provider completions and
+fresh Git repositories. They cover successful/failed grades, test tampering,
+unknown/no-runner, header/base correlation, staging preservation, private diff
+snapshots, namespace isolation, no duplicate POSTs, ambiguous auth rejection,
+and redirect refusal. No external provider request or real key is needed.
