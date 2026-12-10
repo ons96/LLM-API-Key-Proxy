@@ -20,16 +20,19 @@ PROTECTED_PATHS = (
     "scripts/golden/golden.lock.json",
     "scripts/quality_floor.py",
     "scripts/verify.py",
-    "src/proxy_app/telemetry/logger.py",
+    "scripts/check_protected_paths.py",
     ".github/workflows/verifier.yml",
     ".github/CODEOWNERS",
 )
 
 UNPROTECTED_PATHS = (
     "src/proxy_app/main.py",
+    "src/proxy_app/telemetry/logger.py",
     "src/rotator_library/client.py",
     "config/router_config.yaml",
     "README.md",
+    "tests/test_keys.py",
+    "tests/test_chat_completions_serialize.py",
 )
 
 
