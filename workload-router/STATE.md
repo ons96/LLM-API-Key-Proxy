@@ -1,5 +1,34 @@
 # Router Session State
 
+## 2026-12-09: opt-in client verification feedback
+
+Branch `feat/client-verification-feedback`, based on main `3e55c49`, in a
+separate worktree. Added `tools/client_feedback.py` and
+`docs/client-feedback.md`, with CLI capture/finish and scripted-sidecar tests.
+The bridge captures a real response attempt header against a clean pre-edit
+base, verifies owner-trusted patches in an offline user/network/PID namespace,
+and optionally posts bounded grades. Private receipts cache the verified result
+and prevent automatic repeat delivery, including after ambiguous POST failures.
+Unknown preserves quality priors; no source/model self-report becomes a grade.
+
+The existing pristine oracle now collects staged/untracked changes through a
+fresh temporary index against the captured base. It does not alter staging or
+trust stale copied index stats. Symlink/test paths cannot bypass scope checks;
+POSTs require TLS or loopback and do not follow redirects or environment proxies.
+Direct oracle invocation is not sandboxed; the bridge is not a filesystem sandbox
+and must not automatically run unreviewed generated code.
+
+Verification: 524 provider-free tests passed in 38.91s (one existing
+asyncio_mode configuration warning); ruff check passed; both new Python files
+formatted; mypy passed on the two source tools with follow-imports=skip.
+No dependency downloads (cached offline tooling), VPS changes, credentials,
+provider generation, installed-client changes or routing/cutover flags.
+
+Remaining S2 work: verify an actual OpenCode provider-response header hook and
+completed-work-attempt boundary, then implement/test that adapter. Do not invoke
+verification on every edit or session idle, guess an attempt ID, or enable live
+learning from this checkpoint. Semantic escalation and live rollout stay gated.
+
 Current concise cross-harness handoff: `../HANDOFF-CURRENT-newapi-sidecar.md`.
 Standalone prompt: `../RESUME-newapi-sidecar.txt`. Implementation checkpoint
 `ec88ffd` is pushed; 405 tests passed. The entries below are chronological, so
@@ -2084,7 +2113,7 @@ because it would serve private aliases without the strict-config audit.
   opportunity and time as three numbers. Diagnostics expose `cost_7d`.
 - `cost_opportunity` is still the revision-2 utilisation term
   (`quota_lambda * pressure`), not the displacement shadow price of design v2
-  §6, so every report labels itself `pricing: "utilisation"` until S4.
+  section 6, so every report labels itself `pricing: "utilisation"` until S4.
 - Added `Weights.time_value` as the single lambda_T override, plus
   `SIDECAR_LAMBDA_T` to set it. Unset keeps the profile defaults (0.003 coding,
   0.001 chat); no value is chosen in code. Units are currency per second.
@@ -2113,7 +2142,7 @@ because it would serve private aliases without the strict-config audit.
 - `free_only` is audited rather than assumed: priced routes are logged once at
   startup and listed by `/v1/router/diagnostics`, and remain excluded from
   scoring. It is deliberately not a startup error; the reason and the
-  contradiction with design §14 Q9 are in `docs/DESIGN-v3-review-notes.md`.
+  contradiction with design section 14 Q9 are in `docs/DESIGN-v3-review-notes.md`.
 - Full suite: **443 passed, 3 failed**. The three failures are
   `test_verify_pristine.py` acceptance 3, 7 and 8, which fail identically at base
   commit `9b5b5ac` (environment-dependent), so they are not regressions.
