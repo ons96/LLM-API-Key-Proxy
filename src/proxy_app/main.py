@@ -736,6 +736,538 @@ async def lifespan(app: FastAPI):
 # --- FastAPI App Setup ---
 app = FastAPI(lifespan=lifespan)
 
+
+def _normalize_responses_content(content: Any) -> str:
+    """Flatten Responses-API content into plain text.
+
+    The Responses API uses "input_text" for user/developer turns and
+    "output_text" for assistant turns; the plain "text" type is the
+    chat-completions spelling. Accept all three, otherwise a Codex turn
+    arrives as an empty message and the provider rejects it.
+    """
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        text_parts = []
+        for part in content:
+            if isinstance(part, dict):
+                part_type = part.get("type")
+                if part_type in ("text", "input_text", "output_text"):
+                    if isinstance(part.get("text"), str):
+                        text_parts.append(part["text"])
+                elif isinstance(part.get("content"), str):
+                    text_parts.append(part["content"])
+            elif isinstance(part, str):
+                text_parts.append(part)
+
+        if text_parts:
+            return "\n".join(text_parts)
+        return ""
+
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if isinstance(content.get("content"), str):
+            return content["content"]
+
+    return ""
+
+
+_FORWARDED_STATUS_DETAILS = {
+    400: "the provider rejected the request",
+    401: "the provider rejected the credentials",
+    402: "the provider requires payment for this request",
+    403: "the provider refused access to this model",
+    404: "the provider does not carry this model",
+    429: "the provider rate limited this request",
+}
+
+
+def _forwarded_detail(status: int) -> str:
+    """Return the fixed detail that accompanies a forwarded status.
+
+    The provider's own message is deliberately NOT forwarded. It can carry a
+    traceback, an internal file path, or an upstream URL holding a key, and
+    copying it into an HTTP response exposes it to whoever called the gateway
+    (CodeQL ``py/stack-trace-exposure``). A constant phrase per status tells
+    the caller what happened without echoing provider internals; the raw
+    exception stays in this process for logs.
+    """
+    return _FORWARDED_STATUS_DETAILS.get(status, "the provider rejected the request")
+
+
+def _upstream_error_status(exc: BaseException) -> tuple[int | None, str]:
+    """Map a provider exception onto the HTTP status the client should see.
+
+    Returns ``(status, detail)``; ``status`` is None when the exception does
+    not carry a usable upstream status, and the caller then keeps its own
+    default handling.
+
+    A provider that simply does not carry the requested model answers 404.
+    That status must survive the hop through the gateway: as a 500 it reads
+    as a transient fault, so clients retry a permanent error and finally
+    report it as something unrelated ("high demand", "connection reset").
+    Forwarding 404 lets the client show the real cause, and stops the retries.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+
+    if status in (400, 401, 402, 403, 404, 429):
+        return status, _forwarded_detail(status)
+    return None, ""
+
+
+def _responses_tools_to_chat(tools: Any) -> list:
+    """Translate Responses-API tool definitions into chat-completions tools.
+
+    The Responses API flattens a function tool::
+
+        {"type": "function", "name": "f", "description": ..., "parameters": ...}
+
+    while chat completions nests it under a ``function`` key. Sending the
+    Responses shape upstream means the provider sees no usable tools at all,
+    which is why a model asked to call a tool answered "tool choice is none".
+    """
+    if not isinstance(tools, list):
+        return []
+    out: list = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and "function" in tool:
+            # Already in chat-completions shape.
+            out.append(tool)
+            continue
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            # Built-in Responses tools (web_search, file_search, ...) have no
+            # chat-completions equivalent; dropping them is better than
+            # sending a tool the provider will reject.
+            continue
+        function: Dict[str, Any] = {"name": name}
+        if isinstance(tool.get("description"), str):
+            function["description"] = tool["description"]
+        params = tool.get("parameters")
+        function["parameters"] = params if isinstance(params, dict) else {"type": "object", "properties": {}}
+        out.append({"type": "function", "function": function})
+    return out
+
+
+def _responses_tool_choice_to_chat(choice: Any) -> Any:
+    """Translate Responses ``tool_choice`` into the chat-completions form."""
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        return choice
+    if isinstance(choice, dict):
+        name = choice.get("name")
+        if isinstance(name, str) and name:
+            return {"type": "function", "function": {"name": name}}
+    return None
+
+
+def _responses_input_to_messages(body: Dict[str, Any]) -> list:
+    """Translate a Responses-API ``input`` payload into chat messages.
+
+    Besides plain turns, Codex replays the tool loop as ``function_call`` and
+    ``function_call_output`` items. Those must become an assistant message with
+    ``tool_calls`` and a ``tool`` role message; passing the raw items through as
+    chat messages produces a transcript the provider rejects.
+    """
+    messages: list = []
+    pending_calls: list = []
+
+    def _flush_calls() -> None:
+        if pending_calls:
+            messages.append({"role": "assistant", "content": None, "tool_calls": list(pending_calls)})
+            pending_calls.clear()
+
+    raw_input = body.get("input")
+    if isinstance(raw_input, str):
+        return [{"role": "user", "content": raw_input}]
+    if not isinstance(raw_input, list):
+        return messages
+
+    for item in raw_input:
+        if not isinstance(item, dict):
+            _flush_calls()
+            messages.append({"role": "user", "content": str(item)})
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call":
+            call_id = item.get("call_id") or item.get("id") or f"call_{len(pending_calls)}"
+            arguments = item.get("arguments")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments or {})
+            pending_calls.append(
+                {
+                    "id": str(call_id),
+                    "type": "function",
+                    "function": {"name": item.get("name") or "", "arguments": arguments},
+                }
+            )
+            continue
+        if item_type == "function_call_output":
+            _flush_calls()
+            output = item.get("output")
+            if not isinstance(output, str):
+                output = json.dumps(output) if output is not None else ""
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(item.get("call_id") or ""),
+                    "content": output,
+                }
+            )
+            continue
+        if item_type == "reasoning":
+            # Encrypted reasoning items carry no chat-completions equivalent.
+            continue
+        _flush_calls()
+        if item_type == "message" or "role" in item:
+            messages.append(
+                {
+                    "role": item.get("role", "user"),
+                    "content": _normalize_responses_content(item.get("content", "")),
+                }
+            )
+        else:
+            messages.append(item)
+    _flush_calls()
+    return messages
+
+
+def _to_responses_usage(usage: Any) -> Dict[str, Any] | None:
+    """Normalize provider usage into the Responses API's token field names.
+
+    Chat completions report ``prompt_tokens``/``completion_tokens``; the
+    Responses API reads ``input_tokens``/``output_tokens``. Passing the chat
+    shape through makes clients report zero tokens used.
+    """
+    if not isinstance(usage, dict):
+        return None
+    if "input_tokens" in usage or "output_tokens" in usage:
+        return usage
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    total = usage.get("total_tokens")
+    if total is None:
+        total = (prompt or 0) + (completion or 0)
+    normalized: Dict[str, Any] = {
+        "input_tokens": prompt or 0,
+        "output_tokens": completion or 0,
+        "total_tokens": total,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
+    cached = usage.get("prompt_tokens_details")
+    if isinstance(cached, dict) and isinstance(cached.get("cached_tokens"), int):
+        normalized["input_tokens_details"]["cached_tokens"] = cached["cached_tokens"]
+    return normalized
+
+
+async def _responses_sse(chunks, model: str):
+    """Translate a chat-completions stream into Responses-API SSE events.
+
+    The Responses API does not speak chat-completions SSE. A client such as
+    Codex expects the event sequence ``response.created`` -> ``*.delta`` ->
+    ``response.completed`` and ignores anything else, so a chat-shaped stream
+    leaves it waiting for a completion event that never arrives.
+
+    The upstream stream is consumed here, so the text is accumulated and the
+    final event carries the whole message plus the usage the provider
+    reported.
+    """
+    import time as _time
+
+    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+    item_id = f"msg_{uuid.uuid4().hex[:24]}"
+    created = int(_time.time())
+    sequence = 0
+    text_parts: list[str] = []
+    usage = None
+    finish_reason = None
+    tool_calls: dict[int, dict] = {}
+    next_output_index = 1  # 0 is the assistant message item
+
+    def _event(name: str, payload: dict) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+    def _shell(status: str) -> dict:
+        return {
+            "id": response_id,
+            "object": "response",
+            "created": created,
+            "model": model,
+            "status": status,
+            "output": [],
+            "usage": usage,
+        }
+
+    def _message(status: str) -> dict:
+        return {
+            "id": item_id,
+            "type": "message",
+            "status": status,
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "".join(text_parts), "annotations": []}],
+        }
+
+    def _base(event_type: str, extra: dict | None = None) -> dict:
+        nonlocal sequence
+        payload = {"type": event_type, "sequence_number": sequence}
+        sequence += 1
+        if extra:
+            payload.update(extra)
+        return payload
+
+    yield _event(
+        "response.created",
+        _base("response.created", {"response": _shell("in_progress")}),
+    )
+    yield _event(
+        "response.output_item.added",
+        _base(
+            "response.output_item.added",
+            {
+                "output_index": 0,
+                "item": {
+                    "id": item_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                },
+            },
+        ),
+    )
+    yield _event(
+        "response.content_part.added",
+        _base(
+            "response.content_part.added",
+            {
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            },
+        ),
+    )
+
+    try:
+        async for chunk in chunks:
+            if not isinstance(chunk, dict):
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                # Providers report usage on a final chunk with no choices.
+                chunk_usage = chunk.get("usage")
+                if chunk_usage:
+                    usage = chunk_usage
+                continue
+            choice = choices[0] or {}
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                text_parts.append(piece)
+                yield _event(
+                    "response.output_text.delta",
+                    _base(
+                        "response.output_text.delta",
+                        {
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": piece,
+                        },
+                    ),
+                )
+
+            # Streamed tool calls arrive as delta.tool_calls fragments that must
+            # be reassembled per index and re-emitted as Responses-API
+            # function_call items, which is what a harness actually executes.
+            for fragment in delta.get("tool_calls") or []:
+                if not isinstance(fragment, dict):
+                    continue
+                try:
+                    index = int(fragment.get("index", 0))
+                except (TypeError, ValueError):
+                    index = 0
+                slot = tool_calls.get(index)
+                if slot is None:
+                    slot = {
+                        "item_id": f"fc_{uuid.uuid4().hex[:24]}",
+                        "call_id": "",
+                        "name": "",
+                        "arguments": "",
+                        "output_index": None,
+                    }
+                    tool_calls[index] = slot
+                function = fragment.get("function") or {}
+                if fragment.get("id") and not slot["call_id"]:
+                    slot["call_id"] = str(fragment["id"])
+                if isinstance(function.get("name"), str) and function["name"]:
+                    slot["name"] = function["name"]
+                args_piece = function.get("arguments")
+                if not isinstance(args_piece, str):
+                    args_piece = ""
+                if slot["output_index"] is None:
+                    # First sighting of this call: open the output item. Index 0
+                    # belongs to the assistant message, so calls start at 1.
+                    slot["output_index"] = next_output_index
+                    next_output_index += 1
+                    yield _event(
+                        "response.output_item.added",
+                        _base(
+                            "response.output_item.added",
+                            {
+                                "output_index": slot["output_index"],
+                                "item": {
+                                    "id": slot["item_id"],
+                                    "type": "function_call",
+                                    "status": "in_progress",
+                                    "call_id": slot["call_id"] or f"call_{uuid.uuid4().hex[:16]}",
+                                    "name": slot["name"],
+                                    "arguments": "",
+                                },
+                            },
+                        ),
+                    )
+                if args_piece:
+                    slot["arguments"] += args_piece
+                    yield _event(
+                        "response.function_call_arguments.delta",
+                        _base(
+                            "response.function_call_arguments.delta",
+                            {
+                                "item_id": slot["item_id"],
+                                "output_index": slot["output_index"],
+                                "delta": args_piece,
+                            },
+                        ),
+                    )
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+            chunk_usage = chunk.get("usage")
+            if chunk_usage:
+                usage = chunk_usage
+    except Exception as exc:  # upstream failed mid-stream
+        _status, _detail = _upstream_error_status(exc)
+        # A 5xx carries no forwardable status and the raw exception text is
+        # never sent (py/stack-trace-exposure). Fall back to a fixed phrase so
+        # the caller still learns that the stream failed.
+        detail = _detail or "An unexpected error occurred during the stream"
+        yield _event(
+            "error",
+            {
+                "type": "error",
+                "code": "upstream_error",
+                "message": detail,
+                "param": None,
+            },
+        )
+        # The SSE headers are already out, so the HTTP status cannot change
+        # any more. End the stream with the Responses API's own failure event
+        # instead of raising: an exception here aborts the connection and the
+        # client never sees the reason.
+        failed = _shell("failed")
+        failed["error"] = {"code": "upstream_error", "message": detail}
+        yield _event(
+            "response.failed",
+            _base("response.failed", {"response": failed}),
+        )
+        return
+
+    full_text = "".join(text_parts)
+    yield _event(
+        "response.output_text.done",
+        _base(
+            "response.output_text.done",
+            {
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": full_text,
+            },
+        ),
+    )
+    yield _event(
+        "response.content_part.done",
+        _base(
+            "response.content_part.done",
+            {
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": full_text, "annotations": []},
+            },
+        ),
+    )
+    yield _event(
+        "response.output_item.done",
+        _base("response.output_item.done", {"output_index": 0, "item": _message("completed")}),
+    )
+
+    # Close out every function_call item, then list them in the final response.
+    tool_items: list[dict] = []
+    for index in sorted(tool_calls):
+        slot = tool_calls[index]
+        item = {
+            "id": slot["item_id"],
+            "type": "function_call",
+            "status": "completed",
+            "call_id": slot["call_id"] or f"call_{uuid.uuid4().hex[:16]}",
+            "name": slot["name"],
+            "arguments": slot["arguments"] or "{}",
+        }
+        yield _event(
+            "response.function_call_arguments.done",
+            _base(
+                "response.function_call_arguments.done",
+                {
+                    "item_id": slot["item_id"],
+                    "output_index": slot["output_index"],
+                    "arguments": item["arguments"],
+                },
+            ),
+        )
+        yield _event(
+            "response.output_item.done",
+            _base(
+                "response.output_item.done",
+                {"output_index": slot["output_index"], "item": item},
+            ),
+        )
+        tool_items.append(item)
+
+    final = _shell("completed")
+    final_output = []
+    if full_text or not tool_items:
+        final_output.append(_message("completed"))
+    final_output.extend(tool_items)
+    final["output"] = final_output
+    if usage is None:
+        usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
+    final["usage"] = _to_responses_usage(usage) or usage
+    yield _event(
+        "response.completed",
+        _base("response.completed", {"response": final}),
+    )
+
+
 # Configure CORS - open for wide compatibility
 allow_origins = ["*"]
 allow_credentials = True
@@ -826,7 +1358,11 @@ async def streaming_response_wrapper(
         # Yield a final error message to the client to ensure they are not left hanging.
         error_payload = {
             "error": {
-                "message": f"An unexpected error occurred during the stream: {str(e)}",
+                # Not str(e): a stream failure can carry a traceback, a local
+                # path or an upstream URL with a key in it, and this frame goes
+                # straight to the caller (py/stack-trace-exposure). The detail
+                # is logged below instead.
+                "message": "An unexpected error occurred during the stream",
                 "type": "proxy_internal_error",
                 "code": 500,
             }
@@ -975,33 +1511,6 @@ async def responses_endpoint(
     Translates Requests API format to Chat Completions format.
     """
 
-    def _normalize_responses_content(content: Any) -> str:
-        if isinstance(content, str):
-            return content
-
-        if isinstance(content, list):
-            text_parts = []
-            for part in content:
-                if isinstance(part, dict):
-                    if part.get("type") == "text" and isinstance(part.get("text"), str):
-                        text_parts.append(part["text"])
-                    elif isinstance(part.get("content"), str):
-                        text_parts.append(part["content"])
-                elif isinstance(part, str):
-                    text_parts.append(part)
-
-            if text_parts:
-                return "\n".join(text_parts)
-            return ""
-
-        if isinstance(content, dict):
-            if isinstance(content.get("text"), str):
-                return content["text"]
-            if isinstance(content.get("content"), str):
-                return content["content"]
-
-        return ""
-
     def _to_plain_dict(response_obj: Any) -> Dict[str, Any]:
         if isinstance(response_obj, dict):
             return response_obj
@@ -1044,31 +1553,84 @@ async def responses_endpoint(
     if "instructions" in body:
         messages.append({"role": "system", "content": body["instructions"]})
 
-    if "input" in body and isinstance(body["input"], list):
-        for item in body["input"]:
-            if item.get("type") == "message":
-                content = _normalize_responses_content(item.get("content", ""))
-                messages.append({"role": item.get("role", "user"), "content": content})
-            else:
-                messages.append(item)
+    messages.extend(_responses_input_to_messages(body))
 
     chat_body = {
         "model": body.get("model"),
         "messages": messages,
         "stream": body.get("stream", False),
         "temperature": body.get("temperature"),
-        "max_tokens": body.get("max_tokens", 4096),
+        "top_p": body.get("top_p"),
+        "max_tokens": body.get("max_tokens") or body.get("max_output_tokens") or 4096,
     }
+
+    # Tools are what make a harness useful: without them the provider sees no
+    # tool definitions at all and a client that replays a tool loop breaks.
+    tools = _responses_tools_to_chat(body.get("tools"))
+    if tools:
+        chat_body["tools"] = tools
+        tool_choice = _responses_tool_choice_to_chat(body.get("tool_choice"))
+        if tool_choice is not None:
+            chat_body["tool_choice"] = tool_choice
+        if isinstance(body.get("parallel_tool_calls"), bool):
+            chat_body["parallel_tool_calls"] = body["parallel_tool_calls"]
+
+    # Codex sends the reasoning ladder as {"effort": ...}.
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+        chat_body["reasoning_effort"] = reasoning["effort"]
+
+    # Ask for usage on the final stream chunk so response.completed reports real
+    # token counts. litellm.drop_params is True, so providers that reject the
+    # field have it stripped rather than failing the request.
+    if chat_body.get("stream"):
+        chat_body["stream_options"] = {"include_usage": True}
+
     # Filter None values
     chat_body = {k: v for k, v in chat_body.items() if v is not None}
 
     # 2. Call Router
     router = get_router()
-    response = await router.handle_chat_completions(chat_body, request)
+    try:
+        response = await router.handle_chat_completions(chat_body, request)
+    except Exception as e:
+        # A provider that does not carry the requested model answers 404.
+        # Forward that status instead of letting it become a 500: a 500 looks
+        # transient, so clients (Codex, OpenCode) retry a permanent error and
+        # finally report it as something unrelated ("high demand").
+        _status, _detail = _upstream_error_status(e)
+        if _status is not None:
+            raise HTTPException(status_code=_status, detail=_detail)
+        raise
 
     # 3. Translate Response
     if chat_body.get("stream"):
-        return response
+        # Pull the first chunk before the response starts. A provider that
+        # does not carry the model fails on that first read, so the error can
+        # still be reported as a real HTTP status. Once the SSE headers are
+        # out, the status is fixed and only a 200 with an error event is
+        # possible, which the client then reports as a generic failure.
+        stream_iter = response.__aiter__()
+        try:
+            first_chunk = await stream_iter.__anext__()
+        except StopAsyncIteration:
+            first_chunk = None
+        except Exception as e:
+            _status, _detail = _upstream_error_status(e)
+            if _status is not None:
+                raise HTTPException(status_code=_status, detail=_detail)
+            raise
+
+        async def _with_first():
+            if first_chunk is not None:
+                yield first_chunk
+            async for chunk in stream_iter:
+                yield chunk
+
+        return StreamingResponse(
+            _responses_sse(_with_first(), chat_body.get("model") or "unknown"),
+            media_type="text/event-stream",
+        )
 
     content_body = _to_plain_dict(response)
 
@@ -1081,21 +1643,45 @@ async def responses_endpoint(
             if not isinstance(text_content, str):
                 text_content = _normalize_responses_content(text_content)
 
-            output.append(
-                {
-                    "type": "message",
-                    "role": role,
-                    "content": [{"type": "text", "text": text_content}],
-                }
-            )
+            if text_content:
+                output.append(
+                    {
+                        "id": f"msg_{uuid.uuid4().hex[:24]}",
+                        "type": "message",
+                        "status": "completed",
+                        "role": role,
+                        "content": [{"type": "output_text", "text": text_content, "annotations": []}],
+                    }
+                )
+
+            # Chat completions returns tool calls on the message; the Responses
+            # API expects them as separate function_call output items.
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function") or {}
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments or {})
+                output.append(
+                    {
+                        "id": f"fc_{uuid.uuid4().hex[:24]}",
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": call.get("id") or f"call_{uuid.uuid4().hex[:16]}",
+                        "name": function.get("name") or "",
+                        "arguments": arguments,
+                    }
+                )
 
         new_response = {
             "id": content_body.get("id"),
             "object": "response",
             "created": content_body.get("created"),
             "model": content_body.get("model"),
+            "status": "completed",
             "output": output,
-            "usage": content_body.get("usage"),
+            "usage": _to_responses_usage(content_body.get("usage")),
         }
         return JSONResponse(content=new_response)
 
@@ -1250,6 +1836,11 @@ async def chat_completions(
             pass
         if isinstance(e, HTTPException):
             raise e
+        # Keep a provider's own status when it is meaningful (404 model not
+        # found, 401/403 auth, 429 rate limit). Detail stays sanitised (#446).
+        _status, _detail = _upstream_error_status(e)
+        if _status is not None:
+            raise HTTPException(status_code=_status, detail=_detail)
         raise HTTPException(status_code=500, detail=safe_error_detail(e))
 
 
