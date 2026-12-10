@@ -1,0 +1,44 @@
+{
+  "generated": "2026-12-10",
+  "source": "vps-40 live :3000 install (/home/ubuntu/new-api/one-api.db), channels 63-65",
+  "status": "candidate-dry-run-only",
+  "note": "key_fingerprint omitted on purpose: hashes of live channel keys stay out of git. Recompute on vps-40 (sha256 of the channel key in /home/ubuntu/new-api/one-api.db) before any --apply.",
+  "routes": [
+    {
+      "route_id": "router-auto",
+      "provider_id": "coarena",
+      "model_id": "gpt-6-luna",
+      "key_id": "coarena-channel-63",
+      "alias": "router/auto",
+      "channel_id": 63,
+      "quota_type": "rate_limited",
+      "input_price": 0,
+      "output_price": 0,
+      "channel_base_url": "https://coarena.ai/api"
+    },
+    {
+      "route_id": "router-code",
+      "provider_id": "coarena",
+      "model_id": "deepseek-v4-1-flash-1017",
+      "key_id": "coarena-channel-64",
+      "alias": "router/code",
+      "channel_id": 64,
+      "quota_type": "rate_limited",
+      "input_price": 0,
+      "output_price": 0,
+      "channel_base_url": "https://coarena.ai/api"
+    },
+    {
+      "route_id": "router-balanced",
+      "provider_id": "numes",
+      "model_id": "deepseek/deepseek-v4.1-flash:free",
+      "key_id": "numes-channel-65",
+      "alias": "router/balanced",
+      "channel_id": 65,
+      "quota_type": "unlimited",
+      "input_price": 0,
+      "output_price": 0,
+      "channel_base_url": "https://api.numes.ai/api"
+    }
+  ]
+}
