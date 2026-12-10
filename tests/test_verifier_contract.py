@@ -16,6 +16,8 @@ CHECKER = REPO_ROOT / "scripts" / "check_protected_paths.py"
 PROTECTED_PATHS = (
     "tests/test_router_core.py",
     "scripts/replay_routing.py",
+    "scripts/golden_lock.py",
+    "scripts/golden/golden.lock.json",
     "scripts/quality_floor.py",
     "scripts/verify.py",
     "src/proxy_app/telemetry/logger.py",
@@ -57,7 +59,9 @@ def test_verifier_authority_files_exist():
         "scripts/replay_routing.py",
         "scripts/quality_floor.py",
         "scripts/check_protected_paths.py",
+        "scripts/golden_lock.py",
         "scripts/golden/routing_replay.json",
+        "scripts/golden/golden.lock.json",
         ".github/CODEOWNERS",
         ".github/workflows/verifier.yml",
     ):

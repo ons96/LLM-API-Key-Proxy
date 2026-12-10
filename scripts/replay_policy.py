@@ -50,6 +50,11 @@ DEFAULT_VIRTUAL_MODELS = REPO_ROOT / "config" / "virtual_models.yaml"
 # exists to prevent).
 DEFAULT_MIN_AGREEMENT = 1.0
 
+# The replay is the evaluator, so its scorecard records which pinned question it
+# answered (#1459).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from golden_lock import evaluator_version  # noqa: E402
+
 CAPABILITY_BITS = {
     "text": Capabilities.TEXT,
     "vision": Capabilities.VISION,
@@ -162,6 +167,7 @@ def evaluate(
     total = len(entries)
     agreement = round(agree / total, 4) if total else 0.0
     scorecard = {
+        "evaluator_version": evaluator_version(),
         "entries": total,
         "classifier_agreement": agreement,
         "min_agreement": min_agreement,
@@ -177,6 +183,7 @@ def render(scorecard: Dict[str, Any]) -> str:
     lines = [
         "# Golden routing replay",
         "",
+        f"- evaluator_version: {scorecard.get('evaluator_version')}",
         f"- entries: {scorecard['entries']}",
         f"- classifier_agreement: {scorecard['classifier_agreement']} "
         f"(floor {scorecard['min_agreement']})",
