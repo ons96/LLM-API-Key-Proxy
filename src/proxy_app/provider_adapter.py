@@ -43,6 +43,19 @@ def forwardable_upstream_status(error: Exception) -> Optional[int]:
     return None
 
 
+def _is_stream_shaped_empty_error(error: Exception) -> bool:
+    """True when LiteLLM rejected a streamed reply sent as a plain reply.
+
+    The observed shape is "Empty or invalid response" quoting received
+    ``chat.completion.chunk`` payloads: the upstream streamed despite a
+    non-stream request, so asking for a stream and collecting it works.
+    HTML error pages produce the same opening words but no chunks, and
+    must not trigger the retry.
+    """
+    text = str(error).lower()
+    return "empty or invalid" in text and "chat.completion.chunk" in text
+
+
 @dataclass
 class ModelCapabilities:
     """Model capability flags and metadata."""
@@ -210,8 +223,83 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             response = await litellm.acompletion(**request)
             return self._convert_response(response)
         except Exception as e:
-            logger.error(f"{self.provider_name} completion failed: {e}")
-            raise self._convert_error(e)
+            # Some upstreams (larprouter's qwen3.7/3.8) answer a non-stream
+            # request with an SSE stream anyway; LiteLLM rejects it with
+            # "Empty or invalid response" quoting the chunks it received.
+            # Retry once asking for a stream and collect it - the content
+            # is a complete answer.
+            if not _is_stream_shaped_empty_error(e):
+                logger.error(f"{self.provider_name} completion failed: {e}")
+                raise self._convert_error(e)
+            collected = await self._collect_streamed_reply(request)
+            if collected is None:
+                logger.error(f"{self.provider_name} completion failed: {e}")
+                raise self._convert_error(e)
+            return collected
+
+    async def _collect_streamed_reply(
+        self, request: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Retry once with stream=True and assemble the chunks into one reply.
+
+        Returns None when the retry fails or yields no text content
+        (tool-call-only streams included: accepted limitation, the caller
+        then surfaces the original converted error).
+        """
+        try:
+            stream_resp: Any = await litellm.acompletion(**request, stream=True)
+            parts: List[str] = []
+            model_name = str(request.get("model", ""))
+            chunk_id = ""
+            created = int(time.time())
+            finish_reason = None
+            async for chunk in stream_resp:
+                data = self._convert_chunk(chunk)
+                if not isinstance(data, dict):
+                    data = getattr(data, "__dict__", {}) or {}
+                if not chunk_id:
+                    chunk_id = str(data.get("id") or "")
+                if data.get("created"):
+                    created = int(data["created"])
+                if data.get("model"):
+                    model_name = str(data["model"])
+                for choice in data.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        choice = getattr(choice, "__dict__", {}) or {}
+                    delta = choice.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        delta = getattr(delta, "__dict__", {}) or {}
+                    content = delta.get("content")
+                    if isinstance(content, str):
+                        parts.append(content)
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+            text = "".join(parts)
+            if not text:
+                return None
+            return {
+                "id": chunk_id or f"collected-{created}",
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": text},
+                        "finish_reason": finish_reason or "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            }
+        except Exception as retry_error:
+            logger.warning(
+                f"{self.provider_name} streamed-reply retry failed: {retry_error}"
+            )
+            return None
 
     async def _stream_completion(
         self, request: Dict[str, Any]

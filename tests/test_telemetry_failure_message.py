@@ -159,6 +159,43 @@ class TestFailureRowWritten(unittest.TestCase):
             self.assertEqual(ev.status, "error")
             self.assertEqual(ev.provider, "groq")
 
+    def test_health_check_failures_skip_penalty(self):
+        import proxy_app.penalty_store as penalty_store
+
+        class _Fake:
+            def __init__(self):
+                self.calls = []
+
+            async def arecord_failure(self, provider, model, failure_type):
+                self.calls.append((provider, model, failure_type))
+
+        fake = _Fake()
+        original = penalty_store.PenaltyStore.__dict__["get"]
+        penalty_store.PenaltyStore.get = classmethod(lambda cls: fake)
+        ev = None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                logger = TelemetryLogger(db_path=str(Path(tmp) / "telemetry.db"))
+                logger._ensure_writer = lambda: None
+                kwargs = _litellm_failure_kwargs(
+                    exception=_AuthError("401 Unauthorized: invalid api key"),
+                    litellm_params={
+                        "custom_llm_provider": "groq",
+                        "metadata": {"caller": "health_check"},
+                    },
+                )
+                kwargs.pop("standard_logging_object")
+                asyncio.run(logger.async_log_failure_event(
+                    kwargs, None, _dt(1_000.0), _dt(1_002.0)))
+                ev = logger._queue.get_nowait()
+        finally:
+            penalty_store.PenaltyStore.get = original
+
+        # Row still recorded and labelled, but no penalty noise from probes.
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(ev.caller, "health_check")
+        self.assertEqual(ev.status, "error")
+
     def test_penalty_uses_error_text_from_kwargs(self):
         import proxy_app.penalty_store as penalty_store
 
