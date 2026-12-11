@@ -375,10 +375,14 @@ class TelemetryLogger(CustomLogger):
             log.error("async_log_success_event failed: %s", traceback.format_exc())
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        # #1493: LiteLLM's async failure hook always passes response_obj=None; the
+        # real error only exists in kwargs. Keep one extraction for both the
+        # telemetry row and the penalty classifier below.
+        error_text = _failure_text(kwargs, response_obj)
         try:
             self._ensure_writer()
             await self._enqueue(kwargs, response_obj, start_time, end_time, status="error",
-                                error=_failure_message(response_obj))
+                                error=error_text)
         except Exception:
             log.error("async_log_failure_event failed: %s", traceback.format_exc())
         # ponytail: best-effort penalty recording for #196. Lazy import avoids
@@ -387,10 +391,10 @@ class TelemetryLogger(CustomLogger):
             from ..penalty_store import PenaltyStore, classify_failure
             model_id = kwargs.get("model", "unknown")
             provider, model = _split_provider_model(model_id)
-            status_code = getattr(response_obj, "status_code", None)
-            error_message = getattr(response_obj, "message", None) or str(response_obj)
-            exception_type = type(response_obj).__name__
-            failure_type = classify_failure(status_code, error_message, exception_type)
+            exc = kwargs.get("exception")
+            status_code = _failure_status(kwargs, response_obj)
+            exception_type = type(exc if exc is not None else response_obj).__name__
+            failure_type = classify_failure(status_code, error_text, exception_type)
             await PenaltyStore.get().arecord_failure(provider, model, failure_type)
         except Exception:
             log.debug("penalty recording skipped: %s", traceback.format_exc())
@@ -598,6 +602,12 @@ class TelemetryLogger(CustomLogger):
 # Upper bound on the stored error text: one line, no stack traces, no bodies.
 _ERROR_MAX_CHARS = 300
 
+# Provider auth errors sometimes echo the credential ("Bearer sk-..."). The
+# telemetry DB is not a secret store, so strip it before the text is written.
+_SECRET_RE = re.compile(
+    r"(?i)(api[_ -]?key|token|bearer|authorization)[=: ]+[A-Za-z0-9_./+=:-]+"
+)
+
 
 def _first_str(*values: Any) -> str:
     for v in values:
@@ -606,18 +616,85 @@ def _first_str(*values: Any) -> str:
     return ""
 
 
-def _failure_message(response_obj: Any) -> str:
-    """Best-effort one-line error text for the ``error`` column (#1493).
+def _first_int(*values: Any) -> Optional[int]:
+    for v in values:
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+    return None
 
-    LiteLLM hands the failure hook a dict, an exception or an HTTP response.
-    The previous ``getattr(response_obj, "message", "unknown")`` matched none
-    of those for real failures, so every production row read literally
-    "unknown" and the 85% failure rate could not be diagnosed.
+
+def _failure_status(kwargs: Any, response_obj: Any = None) -> Optional[int]:
+    """Best-effort HTTP status for a failure LiteLLM reported through kwargs."""
+    info: Any = {}
+    if isinstance(kwargs, dict):
+        std = kwargs.get("standard_logging_object")
+        if isinstance(std, dict):
+            info = std.get("error_information") or {}
+    exc = kwargs.get("exception") if isinstance(kwargs, dict) else None
+    values = []
+    # The exception is the most specific source; the logging payload is derived
+    # from it, so it is only a fallback.
+    for obj in (exc, response_obj):
+        values.append(getattr(obj, "status_code", None))
+        values.append(getattr(getattr(obj, "response", None), "status_code", None))
+    if isinstance(info, dict):
+        values.append(info.get("error_code"))
+    return _first_int(*values)
+
+
+def _failure_text(kwargs: Any, response_obj: Any = None) -> str:
+    """Real error text for a LiteLLM failure hook call (#1493).
+
+    LiteLLM's ``async_log_failure_event`` is invoked with ``response_obj=None``
+    and the failure payload inside ``kwargs`` (see litellm_logging.py
+    ``_failure_handler_helper_fn``): ``standard_logging_object`` carries the
+    cleaned ``error_information`` and ``exception`` holds the original object.
+    Reading ``response_obj`` alone is why every production row read "unknown".
+    """
+    text = ""
+    if isinstance(kwargs, dict):
+        std = kwargs.get("standard_logging_object")
+        info = std.get("error_information") if isinstance(std, dict) else None
+        if isinstance(info, dict):
+            message = _first_str(info.get("error_message"), info.get("error_str"),
+                                 info.get("message"), info.get("detail"))
+            error_class = _first_str(info.get("error_class"))
+            if message:
+                text = message
+                if error_class and error_class.lower() not in message.lower():
+                    text = "%s: %s" % (error_class, message)
+        exc = kwargs.get("exception")
+        if not text and isinstance(exc, BaseException):
+            text = _exception_text(exc)
+        if not text:
+            text = _first_str(kwargs.get("error_str"), kwargs.get("error"))
+    if not text:
+        text = _failure_message(response_obj)
+    return _clean_error_text(text)
+
+
+def _clean_error_text(text: str) -> str:
+    """One line, no credentials, bounded length."""
+    text = _SECRET_RE.sub(r"\1=[REDACTED]", text or "")
+    return " ".join(text.split())[:_ERROR_MAX_CHARS]
+
+
+def _failure_message(response_obj: Any) -> str:
+    """Best-effort one-line error text from a failure response object.
+
+    LiteLLM hands this hook ``None`` in practice; treat that as "no text" so
+    the caller can fall back to ``kwargs`` instead of storing "NoneType".
 
     Deliberately does NOT stringify arbitrary dicts/objects: a dumped request
     body would copy prompt text (and user data) into the telemetry database.
     Only known error fields, exception text, and the status code are used.
     """
+    if response_obj is None:
+        return ""
     text = ""
     if isinstance(response_obj, dict):
         err = response_obj.get("error")
@@ -645,7 +722,7 @@ def _failure_message(response_obj: Any) -> str:
         text = type(response_obj).__name__
         if status:
             text += " status=%s" % status
-    return " ".join(text.split())[:_ERROR_MAX_CHARS]
+    return _clean_error_text(text)
 
 
 def _exception_text(exc: BaseException) -> str:
