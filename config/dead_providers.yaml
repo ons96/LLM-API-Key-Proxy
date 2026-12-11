@@ -300,6 +300,10 @@ blocked_models:
   model: gemma2-9b-it
   reason: Decommissioned by Groq (telemetry 2026-12-11)
   last_confirmed_dead: '2026-12-11'
+- provider: together
+  model: muse-spark-1.3-contributor
+  reason: slug absent on together (sweep 2026-10-05)
+  last_confirmed_dead: '2026-10-05'
 direct_free_fallbacks:
 - provider: crowllm
   model: mimo-v2.6-pro:free
@@ -327,8 +331,4 @@ direct_free_fallbacks:
 - provider: mistral
   model: grok-4.7-free
   reason: mistral does not serve slug (sweep 2026-10-05)
-  last_confirmed_dead: '2026-10-05'
-- provider: together
-  model: muse-spark-1.3-contributor
-  reason: slug absent on together (sweep 2026-10-05)
   last_confirmed_dead: '2026-10-05'
