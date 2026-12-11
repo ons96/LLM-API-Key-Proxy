@@ -22,6 +22,7 @@ class FakeAdapter:
         self._outcomes = outcomes or {}
         self._list_error = list_error
         self.calls = []
+        self.requests = []
 
     async def list_models(self):
         if self._list_error is not None:
@@ -31,6 +32,7 @@ class FakeAdapter:
     async def chat_completions(self, request):
         model = request["model"].split("/", 1)[1]
         self.calls.append(model)
+        self.requests.append(dict(request))
         outcome = self._outcomes.get(model)
         if outcome is not None:
             raise outcome
@@ -136,3 +138,45 @@ async def test_no_models_is_still_skipped():
 
     assert status["status"] == "skipped"
     assert status["state"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_probes_are_labelled_non_streaming_health_checks():
+    """Probe requests must carry stream=False + caller=health_check so
+    telemetry can separate probe noise from real traffic."""
+    adapter = FakeAdapter(["a"])
+    await run_check(adapter)
+
+    assert len(adapter.requests) == 1
+    assert adapter.requests[0]["stream"] is False
+    assert adapter.requests[0]["metadata"] == {"caller": "health_check"}
+
+
+@pytest.mark.asyncio
+async def test_dead_models_are_not_probed(monkeypatch):
+    """Models on the dead list must be skipped, others still probed."""
+    monkeypatch.setattr(
+        "src.proxy_app.health_checker._dead_candidate",
+        lambda provider, model: model == "a",
+    )
+    adapter = FakeAdapter(
+        ["a", "b", "c"], {m: HttpError(404) for m in ("a", "b", "c")}
+    )
+    status = await run_check(adapter)
+
+    assert "a" not in adapter.calls
+    assert status["models_probed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_all_dead_models_skips_provider(monkeypatch):
+    monkeypatch.setattr(
+        "src.proxy_app.health_checker._dead_candidate",
+        lambda provider, model: True,
+    )
+    adapter = FakeAdapter(["a", "b"])
+    status = await run_check(adapter)
+
+    assert adapter.calls == []
+    assert status["status"] == "skipped"
+    assert status["reason"] == "all_models_dead"

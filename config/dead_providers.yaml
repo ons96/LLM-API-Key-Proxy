@@ -264,6 +264,18 @@ blocked_models:
   model: gpt-5.1-codex
   reason: no channel under group free (probe 2026-09-10)
   last_confirmed_dead: '2026-09-10'
+- provider: sharellm
+  model: spark-x2.6
+  reason: HTML page returned instead of a chat completion (telemetry 2026-12-11)
+  last_confirmed_dead: '2026-12-11'
+- provider: sharellm
+  model: dots3-note
+  reason: HTML page returned instead of a chat completion (telemetry 2026-12-11)
+  last_confirmed_dead: '2026-12-11'
+- provider: sharellm
+  model: deepseek-v4-flash-0731
+  reason: HTML page returned instead of a chat completion (telemetry 2026-12-11)
+  last_confirmed_dead: '2026-12-11'
 direct_free_fallbacks:
 - provider: crowllm
   model: mimo-v2.6-pro:free
