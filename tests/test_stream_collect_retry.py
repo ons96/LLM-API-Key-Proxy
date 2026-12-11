@@ -29,6 +29,9 @@ def _request():
     return {
         "model": "larprouter/qwen3.7-max",
         "messages": [{"role": "user", "content": "hi"}],
+        # Health probes send stream=False explicitly (see health_checker.py).
+        # The collect-retry must override it, not duplicate the kwarg.
+        "stream": False,
     }
 
 
