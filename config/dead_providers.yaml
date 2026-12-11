@@ -65,6 +65,10 @@ blocked_providers:
   reason: BadGateway 502 - provider unreachable from VPS-40 (not the laptop :8400
     daemon)
   last_confirmed_dead: '2026-09-10'
+- provider: together
+  reason: Invalid API key on all models (telemetry 2026-12-11); archived on purpose,
+    may offer free usage again if a new key is supplied; remove this entry to restore
+  last_confirmed_dead: '2026-12-11'
 blocked_provider_prefixes:
 - prefix: g4f_
   reason: g4f provider variants are unreliable fallbacks
@@ -287,6 +291,14 @@ blocked_models:
 - provider: sharellm
   model: nemotron-3-ultra
   reason: HTML page returned instead of a chat completion (telemetry 2026-12-11)
+  last_confirmed_dead: '2026-12-11'
+- provider: groq
+  model: mixtral-8x7b-32768
+  reason: Decommissioned by Groq (telemetry 2026-12-11)
+  last_confirmed_dead: '2026-12-11'
+- provider: groq
+  model: gemma2-9b-it
+  reason: Decommissioned by Groq (telemetry 2026-12-11)
   last_confirmed_dead: '2026-12-11'
 direct_free_fallbacks:
 - provider: crowllm
