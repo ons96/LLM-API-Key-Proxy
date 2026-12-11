@@ -247,7 +247,8 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         then surfaces the original converted error).
         """
         try:
-            stream_resp: Any = await litellm.acompletion(**request, stream=True)
+            retry_request = {**request, "stream": True}
+            stream_resp: Any = await litellm.acompletion(**retry_request)
             parts: List[str] = []
             model_name = str(request.get("model", ""))
             chunk_id = ""
