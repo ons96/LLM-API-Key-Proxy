@@ -27,11 +27,43 @@ from proxy_app.telemetry.logger import (  # noqa: E402
     _ERROR_MAX_CHARS,
     TelemetryLogger,
     _failure_message,
+    _failure_status,
+    _failure_text,
 )
+
+
+class _AuthError(RuntimeError):
+    """Provider auth error: exception text plus an HTTP status, as LiteLLM sends."""
+
+    status_code = 401
 
 
 def _dt(seconds: float) -> datetime:
     return datetime.fromtimestamp(seconds)
+
+
+def _litellm_failure_kwargs(**extra):
+    """Shape LiteLLM actually hands the async failure hook.
+
+    See litellm_logging.py ``_failure_handler_helper_fn``: response_obj is None
+    and everything useful sits in these kwargs.
+    """
+    kwargs = {
+        "litellm_call_id": "req-1493",
+        "model": "groq/llama-3.3-70b",
+        "log_event_type": "failed_api_call",
+        "litellm_params": {"custom_llm_provider": "groq"},
+        "standard_logging_object": {
+            "status": "failure",
+            "error_information": {
+                "error_class": "GroqException",
+                "error_message": "429 Too Many Requests",
+                "error_code": "429",
+            },
+        },
+    }
+    kwargs.update(extra)
+    return kwargs
 
 
 class TestFailureMessageExtraction(unittest.TestCase):
@@ -80,7 +112,82 @@ class TestFailureMessageExtraction(unittest.TestCase):
         self.assertEqual(text, "dict")
 
 
+class TestFailureTextFromKwargs(unittest.TestCase):
+    """#1493 follow-up: the error lives in kwargs, never in response_obj."""
+
+    def test_standard_logging_object_message_and_class(self):
+        self.assertEqual(_failure_text(_litellm_failure_kwargs(), None),
+                         "GroqException: 429 Too Many Requests")
+
+    def test_exception_fallback_when_no_standard_object(self):
+        kwargs = {"exception": RuntimeError("socket closed")}
+        self.assertEqual(_failure_text(kwargs, None), "RuntimeError: socket closed")
+
+    def test_none_response_obj_is_not_a_message(self):
+        self.assertEqual(_failure_message(None), "")
+        self.assertNotIn("NoneType", _failure_text(_litellm_failure_kwargs(), None))
+
+    def test_redacts_credentials(self):
+        kwargs = {"exception": RuntimeError(
+            "AuthenticationError: Bearer sk-abc123 not valid")}
+        text = _failure_text(kwargs, None)
+        self.assertNotIn("sk-abc123", text)
+        self.assertIn("[REDACTED]", text)
+
+    def test_status_from_error_code(self):
+        self.assertEqual(_failure_status(_litellm_failure_kwargs(), None), 429)
+
+    def test_status_from_exception_when_no_code(self):
+        exc = SimpleNamespace(status_code=401)
+        self.assertEqual(_failure_status({"exception": exc}, None), 401)
+
+    def test_empty_kwargs_returns_empty_text(self):
+        self.assertEqual(_failure_text({}, None), "")
+
+
 class TestFailureRowWritten(unittest.TestCase):
+    def test_litellm_shaped_failure_stores_real_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = TelemetryLogger(db_path=str(Path(tmp) / "telemetry.db"))
+            logger._ensure_writer = lambda: None
+
+            asyncio.run(logger.async_log_failure_event(
+                _litellm_failure_kwargs(), None, _dt(1_000.0), _dt(1_002.0)))
+
+            ev = logger._queue.get_nowait()
+            self.assertEqual(ev.error, "GroqException: 429 Too Many Requests")
+            self.assertEqual(ev.status, "error")
+            self.assertEqual(ev.provider, "groq")
+
+    def test_penalty_uses_error_text_from_kwargs(self):
+        import proxy_app.penalty_store as penalty_store
+
+        class _Fake:
+            def __init__(self):
+                self.calls = []
+
+            async def arecord_failure(self, provider, model, failure_type):
+                self.calls.append((provider, model, failure_type))
+
+        fake = _Fake()
+        original = penalty_store.PenaltyStore.__dict__["get"]
+        penalty_store.PenaltyStore.get = classmethod(lambda cls: fake)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                logger = TelemetryLogger(db_path=str(Path(tmp) / "telemetry.db"))
+                logger._ensure_writer = lambda: None
+                # No standard_logging_object: the exception is the only source,
+                # which is the shape that used to be stored as "unknown".
+                kwargs = _litellm_failure_kwargs(
+                    exception=_AuthError("401 Unauthorized: invalid api key"))
+                kwargs.pop("standard_logging_object")
+                asyncio.run(logger.async_log_failure_event(
+                    kwargs, None, _dt(1_000.0), _dt(1_002.0)))
+        finally:
+            penalty_store.PenaltyStore.get = original
+
+        self.assertEqual(fake.calls, [("groq", "llama-3.3-70b", "invalid_key")])
+
     def test_failed_row_stores_real_error_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "telemetry.db"
