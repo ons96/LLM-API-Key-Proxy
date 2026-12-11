@@ -378,7 +378,7 @@ class TelemetryLogger(CustomLogger):
         try:
             self._ensure_writer()
             await self._enqueue(kwargs, response_obj, start_time, end_time, status="error",
-                                error=str(getattr(response_obj, "message", "unknown")))
+                                error=_failure_message(response_obj))
         except Exception:
             log.error("async_log_failure_event failed: %s", traceback.format_exc())
         # ponytail: best-effort penalty recording for #196. Lazy import avoids
@@ -593,6 +593,65 @@ class TelemetryLogger(CustomLogger):
             log.error("bulk insert failed: %s", traceback.format_exc())
         finally:
             conn.close()
+
+
+# Upper bound on the stored error text: one line, no stack traces, no bodies.
+_ERROR_MAX_CHARS = 300
+
+
+def _first_str(*values: Any) -> str:
+    for v in values:
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def _failure_message(response_obj: Any) -> str:
+    """Best-effort one-line error text for the ``error`` column (#1493).
+
+    LiteLLM hands the failure hook a dict, an exception or an HTTP response.
+    The previous ``getattr(response_obj, "message", "unknown")`` matched none
+    of those for real failures, so every production row read literally
+    "unknown" and the 85% failure rate could not be diagnosed.
+
+    Deliberately does NOT stringify arbitrary dicts/objects: a dumped request
+    body would copy prompt text (and user data) into the telemetry database.
+    Only known error fields, exception text, and the status code are used.
+    """
+    text = ""
+    if isinstance(response_obj, dict):
+        err = response_obj.get("error")
+        if isinstance(err, dict):
+            text = _first_str(err.get("message"), err.get("detail"),
+                              err.get("type"), err.get("code"))
+        else:
+            text = _first_str(err, response_obj.get("message"),
+                              response_obj.get("detail"))
+    else:
+        text = _first_str(getattr(response_obj, "message", None))
+        if not text:
+            inner = getattr(response_obj, "error", None)
+            if isinstance(inner, dict):
+                text = _first_str(inner.get("message"), inner.get("detail"),
+                                  inner.get("type"), inner.get("code"))
+            elif isinstance(inner, str):
+                text = inner
+            elif isinstance(inner, BaseException):
+                text = _exception_text(inner)
+        if not text and isinstance(response_obj, BaseException):
+            text = _exception_text(response_obj)
+    if not text:
+        status = getattr(response_obj, "status_code", None)
+        text = type(response_obj).__name__
+        if status:
+            text += " status=%s" % status
+    return " ".join(text.split())[:_ERROR_MAX_CHARS]
+
+
+def _exception_text(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return "%s: %s" % (name, detail) if detail else name
 
 
 def _split_provider_model(model_id: str) -> tuple[str, str]:
