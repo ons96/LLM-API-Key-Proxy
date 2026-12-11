@@ -387,6 +387,10 @@ class TelemetryLogger(CustomLogger):
             log.error("async_log_failure_event failed: %s", traceback.format_exc())
         # ponytail: best-effort penalty recording for #196. Lazy import avoids
         # circular dep; failure here must never break the request path.
+        # Health probes are skipped: their outcome is already the health
+        # state recorded separately (update_provider_health).
+        if _is_health_check(kwargs):
+            return
         try:
             from ..penalty_store import PenaltyStore, classify_failure
             model_id = kwargs.get("model", "unknown")
@@ -607,6 +611,23 @@ _ERROR_MAX_CHARS = 300
 _SECRET_RE = re.compile(
     r"(?i)(api[_ -]?key|token|bearer|authorization)[=: ]+[A-Za-z0-9_./+=:-]+"
 )
+
+
+def _is_health_check(kwargs: Any) -> bool:
+    """True when the failed call was a gateway health probe.
+
+    Probes are labelled ``metadata.caller == "health_check"`` by
+    HealthChecker._probe_model. Probe failures must not feed the penalty
+    store: a dead-key provider is already recorded via the health state,
+    and probe noise would drown real-traffic penalties.
+    """
+    if not isinstance(kwargs, dict):
+        return False
+    params = kwargs.get("litellm_params")
+    if not isinstance(params, dict):
+        return False
+    metadata = params.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("caller") == "health_check"
 
 
 def _first_str(*values: Any) -> str:

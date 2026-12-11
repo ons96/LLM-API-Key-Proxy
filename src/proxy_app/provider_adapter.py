@@ -21,6 +21,41 @@ from .safe_errors import safe_error_detail
 logger = logging.getLogger(__name__)
 
 
+# Statuses that describe a per-request, non-transient condition. Letting any of
+# these collapse into a 500 makes the router retry a permanent error and lets
+# clients misreport the cause (Codex prints "high demand" for a 404). Adapters
+# that do not inspect the upstream response themselves use this helper.
+FORWARDABLE_UPSTREAM_STATUSES = (400, 401, 402, 403, 404, 429)
+
+
+def forwardable_upstream_status(error: Exception) -> Optional[int]:
+    """Return the provider's own status when it should survive the gateway hop."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+    if status is not None and status in FORWARDABLE_UPSTREAM_STATUSES:
+        return status
+    return None
+
+
+def _is_stream_shaped_empty_error(error: Exception) -> bool:
+    """True when LiteLLM rejected a streamed reply sent as a plain reply.
+
+    The observed shape is "Empty or invalid response" quoting received
+    ``chat.completion.chunk`` payloads: the upstream streamed despite a
+    non-stream request, so asking for a stream and collecting it works.
+    HTML error pages produce the same opening words but no chunks, and
+    must not trigger the retry.
+    """
+    text = str(error).lower()
+    return "empty or invalid" in text and "chat.completion.chunk" in text
+
+
 @dataclass
 class ModelCapabilities:
     """Model capability flags and metadata."""
@@ -188,8 +223,83 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             response = await litellm.acompletion(**request)
             return self._convert_response(response)
         except Exception as e:
-            logger.error(f"{self.provider_name} completion failed: {e}")
-            raise self._convert_error(e)
+            # Some upstreams (larprouter's qwen3.7/3.8) answer a non-stream
+            # request with an SSE stream anyway; LiteLLM rejects it with
+            # "Empty or invalid response" quoting the chunks it received.
+            # Retry once asking for a stream and collect it - the content
+            # is a complete answer.
+            if not _is_stream_shaped_empty_error(e):
+                logger.error(f"{self.provider_name} completion failed: {e}")
+                raise self._convert_error(e)
+            collected = await self._collect_streamed_reply(request)
+            if collected is None:
+                logger.error(f"{self.provider_name} completion failed: {e}")
+                raise self._convert_error(e)
+            return collected
+
+    async def _collect_streamed_reply(
+        self, request: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Retry once with stream=True and assemble the chunks into one reply.
+
+        Returns None when the retry fails or yields no text content
+        (tool-call-only streams included: accepted limitation, the caller
+        then surfaces the original converted error).
+        """
+        try:
+            stream_resp: Any = await litellm.acompletion(**request, stream=True)
+            parts: List[str] = []
+            model_name = str(request.get("model", ""))
+            chunk_id = ""
+            created = int(time.time())
+            finish_reason = None
+            async for chunk in stream_resp:
+                data = self._convert_chunk(chunk)
+                if not isinstance(data, dict):
+                    data = getattr(data, "__dict__", {}) or {}
+                if not chunk_id:
+                    chunk_id = str(data.get("id") or "")
+                if data.get("created"):
+                    created = int(data["created"])
+                if data.get("model"):
+                    model_name = str(data["model"])
+                for choice in data.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        choice = getattr(choice, "__dict__", {}) or {}
+                    delta = choice.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        delta = getattr(delta, "__dict__", {}) or {}
+                    content = delta.get("content")
+                    if isinstance(content, str):
+                        parts.append(content)
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+            text = "".join(parts)
+            if not text:
+                return None
+            return {
+                "id": chunk_id or f"collected-{created}",
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": text},
+                        "finish_reason": finish_reason or "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            }
+        except Exception as retry_error:
+            logger.warning(
+                f"{self.provider_name} streamed-reply retry failed: {retry_error}"
+            )
+            return None
 
     async def _stream_completion(
         self, request: Dict[str, Any]
@@ -223,10 +333,44 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         - Standard OpenAI: "rate_limit", "insufficient_quota"
         - AIHubMix/GLM: error code 1302, "exceeded", "concurrency"
         - Generic: "quota", "usage", "exhausted", "daily", "limit"
+
+        A status code carried by the exception itself wins over the keyword
+        guess below. litellm raises NotFoundError with status_code 404 when a
+        provider does not carry the requested model; flattening that to 500
+        made the gateway retry a permanent error four times and then report
+        it as a transient fault, so clients showed "high demand" instead of
+        the real cause. The keyword heuristics stay as the fallback for
+        providers that do not attach a status.
         """
         error_str = str(error).lower()
+
+        upstream_status = getattr(error, "status_code", None)
+        if upstream_status is None:
+            response = getattr(error, "response", None)
+            upstream_status = getattr(response, "status_code", None)
+        try:
+            upstream_status = int(upstream_status) if upstream_status is not None else None
+        except (TypeError, ValueError):
+            upstream_status = None
+
+        if upstream_status in (400, 401, 402, 403, 404, 429):
+            return HTTPException(status_code=upstream_status, detail=str(error))
+
         if "authentication" in error_str or "api_key" in error_str:
             status_code = 401
+        elif any(
+            kw in error_str
+            for kw in [
+                "payment required",
+                "billing",
+                "insufficient_quota_paid",
+                "payment_required",
+            ]
+        ):
+            # Billing exhaustion is permanent for this key, not a transient
+            # fault: flattening it to 500 made the gateway retry and report
+            # "high demand". 402 tells the client the truth.
+            status_code = 402
         elif any(
             kw in error_str
             for kw in [
@@ -483,6 +627,9 @@ class GroqAdapter(BaseProviderAdapter):
 
     def _convert_error(self, error: Exception) -> HTTPException:
         """Convert provider error to HTTPException."""
+        passthrough = forwardable_upstream_status(error)
+        if passthrough is not None:
+            return HTTPException(status_code=passthrough, detail=str(error))
         error_str = str(error).lower()
 
         if "authentication" in error_str or "api_key" in error_str:
@@ -620,6 +767,9 @@ class GeminiAdapter(BaseProviderAdapter):
 
     def _convert_error(self, error: Exception) -> HTTPException:
         """Convert provider error to HTTPException."""
+        passthrough = forwardable_upstream_status(error)
+        if passthrough is not None:
+            return HTTPException(status_code=passthrough, detail=str(error))
         error_str = str(error).lower()
 
         if "api_key" in error_str or "permission" in error_str:
@@ -919,6 +1069,9 @@ class G4FAdapter(BaseProviderAdapter):
 
     def _convert_error(self, error: Exception) -> HTTPException:
         """Convert provider error to HTTPException."""
+        passthrough = forwardable_upstream_status(error)
+        if passthrough is not None:
+            return HTTPException(status_code=passthrough, detail=str(error))
         error_str = str(error).lower()
 
         if "rate" in error_str:
@@ -1051,6 +1204,9 @@ class TogetherAdapter(BaseProviderAdapter):
 
     def _convert_error(self, error: Exception) -> HTTPException:
         """Convert provider error to HTTPException."""
+        passthrough = forwardable_upstream_status(error)
+        if passthrough is not None:
+            return HTTPException(status_code=passthrough, detail=str(error))
         return HTTPException(status_code=500, detail=str(error))
 
 
@@ -1182,6 +1338,9 @@ class KiloAdapter(BaseProviderAdapter):
         return chunk
 
     def _convert_error(self, error: Exception) -> HTTPException:
+        passthrough = forwardable_upstream_status(error)
+        if passthrough is not None:
+            return HTTPException(status_code=passthrough, detail=str(error))
         error_str = str(error).lower()
         if "authentication" in error_str or "api_key" in error_str:
             status_code = 401

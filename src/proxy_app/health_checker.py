@@ -38,6 +38,20 @@ def _safe_error(error: object) -> str:
     return _SECRET_IN_ERROR.sub(r"\1=[REDACTED]", str(error))
 
 
+def _dead_candidate(provider: str, model: str) -> bool:
+    """True when router_core's dead-providers list blocks this pair.
+
+    Lazy import + fail-open: a probe must never crash (or silently stop)
+    because the blocklist file or router import is unavailable.
+    """
+    try:
+        from proxy_app.router_core import _is_dead_candidate
+
+        return bool(_is_dead_candidate(provider, model))
+    except Exception:
+        return False
+
+
 def _status_code_of(error: object) -> int | None:
     """Best-effort HTTP status for any adapter error shape."""
     code = getattr(error, "status_code", None)
@@ -101,15 +115,20 @@ class HealthChecker:
             """Check a single provider and return status."""
             try:
                 models = await adapter.list_models()
-                if not models:
+                # Never probe models already confirmed dead: they only
+                # produce guaranteed-failure rows (and penalty noise).
+                live_models = [
+                    m for m in models if not _dead_candidate(provider_name, m)
+                ]
+                if not live_models:
                     return provider_name, {
                         "status": "skipped",
                         "state": STATE_SKIPPED,
-                        "reason": "no_models",
+                        "reason": "all_models_dead",
                     }
 
                 # Bounded: never probe a whole catalog inside the health loop.
-                test_models = list(models[:probe_limit])
+                test_models = list(live_models[:probe_limit])
                 probes = [
                     await self._probe_model(provider_name, model)
                     for model in test_models
@@ -226,6 +245,10 @@ class HealthChecker:
             "model": f"{provider}/{model}",
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 16,
+            # Label probes so telemetry can tell them apart from real
+            # traffic (caller=health_check); penalties skip them too.
+            "stream": False,
+            "metadata": {"caller": "health_check"},
         }
 
         adapter = self.router_integration.adapters.get(provider)
