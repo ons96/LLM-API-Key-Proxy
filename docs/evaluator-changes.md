@@ -66,6 +66,11 @@ count outside 20-40. The `--score` numbers are a measurement, not a gate:
 agreement of 0.87 means four anchors land in a different task class, which is a
 finding to write up, not something to fix by relabelling the anchor.
 
+`chain_match` measures the policy, not the anchors. The shipped
+`config/routing_policy.yaml` is `categories: {}` by design, so every anchor
+reports an empty `actual_chain` and `chain_match` is `0.0` until a category is
+populated. Read it as "the policy is still inert", not as a broken anchor set.
+
 Two disciplines keep the set worth having:
 
 - It is not a tuning corpus. A prompt whose label disagrees with the classifier
@@ -93,3 +98,7 @@ them without re-pinning the anchors to hide them:
 - `_VISION_ASK_RE` needs "read this/the image|screenshot" adjacently, so "read
   the error message in this screenshot" falls through to `short-qa`
   (`anchor-vision-02`).
+
+Re-scored on 2026-12-12: `classifier_agreement: 1.0`, all 31 anchors in the
+class the human labelled, so the three defects above are fixed and the anchors
+are unchanged. `chain_match: 0.0` is the empty-policy reading explained above.
