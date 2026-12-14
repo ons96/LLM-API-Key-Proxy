@@ -371,3 +371,45 @@ snapshot, not freshly verified on 2026-12-14. Local test results
 (403 passed) were re-run 2026-12-14. Treat anything marked
 "live-proven" as proven in a disposable/local namespace unless a
 newer dated VPS snapshot supersedes it.
+
+## Verification correction — 2026-12-14 (Freebuff, fresh clone)
+
+Checked with `git fetch --prune origin` on a fresh Linux clone. The four
+items below replace what this handoff said. Everything else still holds.
+
+1. **`s0-cost-vector` is already merged to `main`.**
+   `origin/s0-cost-vector` no longer exists on GitHub (branch deleted).
+   `main` has `f4f0f41` (2026-12-02, PR #441)
+   "Merge s0-cost-vector into main (sidecar, 80 commits; conflicts resolved)".
+   That commit has one parent (squash style), so the old branch tip
+   `2383c6c` is not an ancestor of `main`. P0 item 1 and ordered step 3
+   (rebase plan / slice order) are done. Do not redo them.
+2. **The decision doc is already on `main`.**
+   `docs/ARCHITECTURE-DECISION-2026-11-22.md` landed in `31241f0`
+   (2026-11-22, PR #390) and is byte-identical to this branch copy.
+   P0 item 2 and the step-2 merge prep are done. The only branch-only
+   content not on `main` is this handoff file and the decision-pointer
+   paragraph in `workload-router/README.md`.
+3. **Divergence, re-measured.** `docs/architecture-decision-2026-11-22`
+   is 2 commits ahead and 74 behind `origin/main` (`029dcc5`,
+   2026-12-11). The old "80 ahead / 7 behind" numbers can no longer be
+   measured because the branch is gone.
+4. **Tests, re-run 2026-12-14** (venv with pytest 9.2.0 + PyYAML, and
+   that venv's `python3` first on `PATH`):
+   - this branch, `cd workload-router && python3 -m pytest tests -o addopts= --quiet`
+     -> **403 passed**
+   - `origin/main` worktree, same command -> **524 passed**
+   - with bare system `python3` (no pytest) main shows 5 failures in
+     `test_verify_pristine.py`, `test_client_feedback.py` and
+     `test_oracle.py`; without PyYAML `test_oracle.py` fails one more.
+     These are environment failures: `tools/verify_pristine.py` runs
+     `python3 -m pytest` as a child, and `test_oracle.py` imports `yaml`.
+   - stdlib self-tests `dynamic_chain`, `distributed_gate`,
+     `cost_efficiency` all printed `OK` (run on this branch).
+5. **Open issues checked live 2026-12-14:** #369, #374, #375, #376,
+   #380, #384, #385, #264, #265 are all still open. No change.
+
+Remaining real work is unchanged: P1 issues (#380/#384 first), the alias
+collision and held models (owner), the read-only VPS inventory refresh,
+and the frozen-repo README pointers. Pointer patch drafts exist but are
+not applied or pushed.
