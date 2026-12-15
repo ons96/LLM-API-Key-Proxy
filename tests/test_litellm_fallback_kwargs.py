@@ -120,3 +120,16 @@ class TestBuildLitellmFallbackKwargs:
         assert kwargs["api_key"] == f"sk-{provider}-test"
         assert kwargs["api_base"] == api_base
         assert kwargs["custom_llm_provider"] == "openai"
+
+    def test_stashes_dispatch_provider_metadata(self):
+        """Telemetry attribution (#1443): the real provider rides in metadata
+        even though custom_llm_provider is the transport label "openai"."""
+        kwargs = build_litellm_fallback_kwargs(
+            request_clean={"model": "kilo/x"},
+            provider="kilo",
+            model="x",
+            api_key="sk-kilo",
+            api_base="https://api.kilo.ai/v1",
+        )
+        assert kwargs["metadata"]["dispatch_provider"] == "kilo"
+

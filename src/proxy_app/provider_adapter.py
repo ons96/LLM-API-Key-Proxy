@@ -211,6 +211,15 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         request_with_key["api_key"] = self.api_key
         request_with_key["api_base"] = self.api_base
         request_with_key["custom_llm_provider"] = "openai"
+        # Telemetry attribution (#1443): custom_llm_provider="openai" is a
+        # transport label only. Stash the real gateway provider in metadata
+        # so telemetry rows record the provider that actually served the
+        # request (matches fallback-chain keys in reorder_chains).
+        _meta = request_with_key.get("metadata")
+        if not isinstance(_meta, dict):
+            _meta = {}
+        _meta.setdefault("dispatch_provider", self.provider_name)
+        request_with_key["metadata"] = _meta
         if self.extra_headers:
             request_with_key["extra_headers"] = self.extra_headers
 

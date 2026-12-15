@@ -413,6 +413,19 @@ class TestLoadTelemetry(unittest.TestCase):
         self.assertAlmostEqual(stat.success_rate, 2.0 / 3.0, places=2)
         self.assertAlmostEqual(stat.avg_tps, 100.0, places=1)  # (100+200+0)/3
 
+    def test_ok_status_counts_as_success(self):
+        """Live telemetry writer uses status='ok', not 'success' (H1)."""
+        _make_telemetry_db(
+            self.db_path,
+            [
+                {"provider": "live", "model": "m-ok", "status": "ok", "tps": 100.0, "ttft_ms": 100.0},
+                {"provider": "live", "model": "m-ok", "status": "error", "tps": 0.0, "ttft_ms": 5000.0},
+            ],
+        )
+        stats = load_telemetry(str(self.db_path), window_h=24, min_samples=1)
+        self.assertIn(("live", "m-ok"), stats)
+        self.assertAlmostEqual(stats[("live", "m-ok")].success_rate, 0.5, places=2)
+
     def test_respects_window(self):
         """Events older than window_h are excluded."""
         old_ts = time.time() - (48 * 3600)  # 48h ago, outside 24h window

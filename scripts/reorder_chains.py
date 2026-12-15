@@ -120,6 +120,9 @@ PROBE_TPS_MIN = 0.3
 PROBE_TPS_MAX = 10.0
 
 # SQL fragment appended to every llm_events aggregation WHERE clause.
+# Telemetry writers use status='ok'; older rows/tools use 'success'.
+SUCCESS_STATUS_SQL = "status IN ('success', 'ok')"
+
 PROBE_EXCLUDE_SQL = (
     "AND NOT (COALESCE(completion_tokens, 0) <= {max_tok}"
     " AND tps >= {tps_min} AND tps <= {tps_max})"
@@ -370,7 +373,7 @@ def load_telemetry(
                     COALESCE(NULLIF(concrete_provider, ''), provider) AS provider,
                     COALESCE(NULLIF(concrete_model, ''), model) AS model,
                     COUNT(*) AS samples,
-                    SUM(CASE WHEN status='success' THEN 1.0 ELSE 0.0 END) AS successes,
+                    SUM(CASE WHEN {SUCCESS_STATUS_SQL} THEN 1.0 ELSE 0.0 END) AS successes,
                     AVG(tps) AS avg_tps,
                     AVG(ttft_ms) AS avg_ttft_ms,
                     {cache_avg_expr}
@@ -392,7 +395,7 @@ def load_telemetry(
                 f"""
                 SELECT provider, model,
                        COUNT(*) AS samples,
-                       SUM(CASE WHEN status='success' THEN 1.0 ELSE 0.0 END) AS successes,
+                       SUM(CASE WHEN {SUCCESS_STATUS_SQL} THEN 1.0 ELSE 0.0 END) AS successes,
                        AVG(tps) AS avg_tps,
                        AVG(ttft_ms) AS avg_ttft_ms,
                        {cache_avg_expr}
@@ -426,6 +429,20 @@ def load_telemetry(
             window_h,
             min_samples,
         )
+        _total_samples = sum(st.samples for st in stats.values())
+        _total_successes = sum(st.success_rate * st.samples for st in stats.values())
+        if _total_samples > 0 and _total_successes <= 0:
+            cur = conn.execute(
+                "SELECT status, COUNT(*) AS n FROM llm_events "
+                "WHERE ts_start >= ? GROUP BY status ORDER BY n DESC",
+                (cutoff,),
+            )
+            _vocab = [(r["status"], int(r["n"])) for r in cur.fetchall()]
+            logger.warning(
+                "telemetry has %d samples but 0 successes; status vocabulary=%s",
+                _total_samples,
+                _vocab,
+            )
         return stats
     finally:
         conn.close()
@@ -764,6 +781,25 @@ def reorder_config(
         return 0, 0, ["no virtual_models found"]
 
     stats = load_telemetry(telemetry_db, window_h, min_samples)
+    if stats:
+        _chain_keys = {
+            (str(entry.get("provider", "")), str(entry.get("model", "")))
+            for _cfg in virtual_models.values()
+            for entry in (_cfg.get("fallback_chain") or [])
+        }
+        _overlap = len(set(stats) & _chain_keys)
+        _model_overlap = len({m for _p, m in stats} & {m for _p, m in _chain_keys})
+        if _model_overlap:
+            _overlap = _model_overlap
+        if _overlap == 0:
+            _sample = sorted(stats)[:5]
+            logger.warning(
+                "telemetry keys=%d but zero overlap with %d chain keys; "
+                "sample telemetry=%s",
+                len(stats),
+                len(_chain_keys),
+                _sample,
+            )
     penalties = load_penalty_scores()
     quality_scores = load_quality_scores()
     chain_pins = load_chain_pins()

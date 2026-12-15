@@ -223,3 +223,19 @@ def test_prefix_cache_upsert_still_works(tmp_path):
             "SELECT provider, model, prefix_hash, last_cached_tokens FROM prefix_cache_state"
         ).fetchall()
     assert cached == [("groq", "llama-3.3-70b", "abc123", 8)]
+
+def test_dispatch_provider_metadata_wins_over_transport_label(tmp_path):
+    """#1443: when a dispatch site stashes the real provider in metadata,
+    concrete_provider records it instead of the litellm transport label."""
+    db = str(tmp_path / "dispatch.db")
+    tl.init_db(db)
+    telemetry = tl.TelemetryLogger(db_path=db)
+    telemetry._start_times["req-1443"] = tl._now_ms() - 50
+    kwargs = _kwargs({"dispatch_provider": "cliproxyapi"})
+    kwargs["litellm_params"]["custom_llm_provider"] = "openai"
+    asyncio.run(telemetry._enqueue(kwargs, _Resp(), None, None, "ok", None))
+    telemetry._sync_bulk_insert([telemetry._queue.get_nowait()])
+    row = _one_row(db)
+    assert row["concrete_provider"] == "cliproxyapi"
+    assert row["concrete_model"] == "llama-3.3-70b"
+

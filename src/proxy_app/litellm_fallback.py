@@ -40,6 +40,13 @@ def build_litellm_fallback_kwargs(
         "api_key": api_key if api_key else "EMPTY",
         "custom_llm_provider": "openai",
     }
+    # Telemetry attribution (#1443): record the real gateway provider;
+    # custom_llm_provider is only the litellm transport label.
+    _meta = kwargs.get("metadata")
+    if not isinstance(_meta, dict):
+        _meta = {}
+    _meta.setdefault("dispatch_provider", provider)
+    kwargs["metadata"] = _meta
     if api_base:
         kwargs["api_base"] = api_base
     if extra_headers:

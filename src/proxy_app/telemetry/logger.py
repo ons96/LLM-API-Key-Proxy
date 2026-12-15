@@ -461,6 +461,15 @@ class TelemetryLogger(CustomLogger):
         custom_provider = ""
         if isinstance(litellm_params, dict):
             custom_provider = litellm_params.get("custom_llm_provider", "") or ""
+        # #1443: dispatch sites stash the REAL gateway provider in metadata
+        # (custom_llm_provider is the litellm transport label, almost always
+        # "openai"). Prefer it so concrete_provider matches fallback-chain
+        # keys used by reorder_chains.
+        _meta0 = litellm_params.get("metadata") if isinstance(litellm_params, dict) else None
+        if isinstance(_meta0, dict):
+            _dp = _decision_field(_meta0.get("dispatch_provider"))
+            if _dp:
+                custom_provider = _dp
         response_model = getattr(response_obj, "model", None) or ""
         # Strip any "provider/" prefix from response_model since we want just
         # the model name (e.g. "llama-3.3-70b-versatile", not "groq/llama-...").
