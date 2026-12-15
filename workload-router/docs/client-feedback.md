@@ -85,6 +85,28 @@ changed. Automatic header capture and task-boundary hooks are the next adapter
 slice, after checking the installed client's API. Clients that cannot correlate
 an actual attempt must stay ungraded, rather than guessing.
 
+## OpenCode adapter slice (2026-12-15)
+
+`integrations/opencode_router_tee.py` is an opt-in local tee shim
+(`127.0.0.1:8911`) between OpenCode and the router sidecar. OpenCode plugin
+hooks (`chat.headers`, `chat.params`, `experimental.chat.system.transform`,
+`event`) cannot observe response headers — they only set outbound headers —
+so capture happens at the HTTP layer the router already speaks: the shim
+observes the real `X-Router-Attempt-Id`, calls `capture()` against a clean
+repo (dirty trees skip capture but still proxy, never failing a request),
+logs one `observed`/`capture-skipped` JSON line per attempt to
+`~/.cache/router-feedback/observations.jsonl`, and streams bytes through
+untouched. Finishing stays manual and explicit:
+
+```sh
+python -m tools.client_feedback finish --attempt-id <id> --trusted-repo [--post]
+```
+
+Verified against a fake loopback upstream: 200 passthrough with the header
+intact, receipt `delivery=pending` written at the capture base. To use it,
+point the `newapi-sidecar` provider baseURL at `http://127.0.0.1:8911/v1`
+with `ROUTER_ORIGIN` set to the sidecar origin.
+
 This utility does not trigger semantic escalation, reconfigure models, change
 routing policy, or enable live learning. Those depend on trustworthy client
 feedback and separate rollout gates.
