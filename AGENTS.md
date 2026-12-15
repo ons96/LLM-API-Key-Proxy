@@ -13,6 +13,10 @@ router. Layers, repo roles and the ordered work list (alias collision,
 review findings #370-#389, `s0-cost-vector` merge, gradual cutover) are in
 [`docs/ARCHITECTURE-DECISION-2026-11-22.md`](docs/ARCHITECTURE-DECISION-2026-11-22.md).
 
+## AUTONOMY
+
+When an agent may act alone and when it must ask: [`docs/AGENT-AUTONOMY.md`](docs/AGENT-AUTONOMY.md).
+
 ## OVERVIEW
 
 FastAPI-based LLM API proxy with virtual models and automatic fallback. Routes requests through 33 free LLM providers (groq, gemini, cerebras, nvidia, mistral, openrouter, sambanova, together, cloudflare, bluesminds, kilo, freemodel, freemodel-anthropic, supacoder, wiwi, iflow, xinjianya, g4f_*, github-models, aihubmix, antigravity, brave_search, duckduckgo, exa, jina, tavily, cloudflare, zyf, etc.) with telemetry-driven fallback chains.
@@ -195,7 +199,7 @@ sudo systemctl restart llm-gateway
 ## ENV VARS
 
 ### Gateway control
-- `GATEWAY_RETRY_UNTIL_DONE` (default false): retry whole chain on hard failure with backoff 2/4/8s, max 3
+- `GATEWAY_RETRY_UNTIL_DONE` (default false): retry whole chain on hard failure with backoff 2s then 4s, max 3 attempts
 - `GATEWAY_FORCE_TRY_COOLDOWN` (default false): ignore cooldown state, try all candidates
 - `FREE_ONLY_MODE` (default true): reject non-free providers
 - `USE_DYNAMIC_CHAIN` (default false): enable telemetry-driven re-ranking (#251)
