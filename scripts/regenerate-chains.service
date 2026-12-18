@@ -1,0 +1,23 @@
+[Unit]
+Description=LLM-API-Key-Proxy: daily chain regeneration with live per-model health filter
+After=network-online.target llm-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# regenerate_chains.py exits 2 when the cycle changed nothing.
+SuccessExitStatus=2
+Environment=REPO_PATH=/home/ubuntu/LLM-API-Key-Proxy
+Environment=TELEMETRY_DB_PATH=/home/ubuntu/gateway-data/telemetry.db
+WorkingDirectory=/home/ubuntu/LLM-API-Key-Proxy
+ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/regenerate_chains.py --config ${REPO_PATH}/config/virtual_models.yaml --telemetry-db ${TELEMETRY_DB_PATH} --apply --health-workers 4
+# Reload the gateway so the new chain file is active.
+ExecStartPost=/bin/sh -c 'systemctl restart llm-gateway.service || true'
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/LLM-API-Key-Proxy/config /home/ubuntu/LLM-API-Key-Proxy/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

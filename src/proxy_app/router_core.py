@@ -7,6 +7,7 @@ Maintains OpenAI API compatibility throughout.
 
 import asyncio
 import copy
+import re
 import time
 import json
 import logging
@@ -247,8 +248,18 @@ class ErrorCategory(Enum):
     TRANSIENT = "transient"  # Retry same provider
     RATE_LIMIT = "rate_limit"  # Cooldown provider, try next
     AUTH_ERROR = "auth_error"  # Disable provider
+    QUOTA_EXHAUSTED = "quota_exhausted"  # Hard allowance/credit spent; long cooldown
     INVALID_REQUEST = "invalid_request"  # Fail immediately
     PROVIDER_ERROR = "provider_error"  # Try next provider
+
+
+def is_retryable_error_category(category: "ErrorCategory") -> bool:
+    """Retry only transient faults and soft throttles.
+
+    Hard quota/credit exhaustion (QUOTA_EXHAUSTED) must fall back to the next
+    candidate at once instead of retrying the same model.
+    """
+    return category in (ErrorCategory.TRANSIENT, ErrorCategory.RATE_LIMIT)
 
 
 # #378: a 429 says "slow down", not "the allowance is spent". Throttling and
@@ -289,6 +300,15 @@ _QUOTA_BREACHES = (
     "depleted",
     "limit reached",
 )
+# Balance/credit wording that does not use the word quota or credit (for
+# example: "This key has $0.000020 left and this request needs $0.000120").
+_CREDIT_BALANCE_RE = re.compile(
+    r"(?:\$\s*[\d,]+(?:\.\d+)?\s*(?:left|remaining)|"
+    r"has\s+\$\s*[\d,]+(?:\.\d+)?\s+left|top[ -]?up|"
+    r"insufficient\s+(?:credit|credits|balance|funds)|"
+    r"credit\s+balance\s+(?:is\s+)?(?:too\s+low|empty|zero|negative)|"
+    r"no\s+(?:credits?|balance)\b|out\s+of\s+credits?)"
+)
 
 
 def quota_exhaustion_text(text: str) -> bool:
@@ -306,6 +326,8 @@ def quota_exhaustion_text(text: str) -> bool:
         return False
     if any(marker in lowered for marker in _THROTTLE_MARKERS):
         return False
+    if _CREDIT_BALANCE_RE.search(lowered):
+        return True
     has_subject = any(subject in lowered for subject in _QUOTA_SUBJECTS)
     return has_subject and any(breach in lowered for breach in _QUOTA_BREACHES)
 
@@ -1566,10 +1588,7 @@ class RouterCore:
                     raise
                 except Exception as exc:
                     category, retry_after_s = await self._classify_error(exc)
-                    retryable = category in (
-                        ErrorCategory.TRANSIENT,
-                        ErrorCategory.RATE_LIMIT,
-                    )
+                    retryable = is_retryable_error_category(category)
                     if not retryable or attempt >= max_tries:
                         raise
                     if retry_after_s is not None:
@@ -1611,9 +1630,17 @@ class RouterCore:
 
         except Exception as e:
             # Record failure
-            error_type = (await self._classify_error(e))[0]
+            error_type, quota_retry_after = await self._classify_error(e)
 
-            if error_type == ErrorCategory.RATE_LIMIT:
+            if error_type == ErrorCategory.QUOTA_EXHAUSTED:
+                await self.rate_limiter.record_rate_limit_hit(
+                    candidate.provider,
+                    candidate.model,
+                    retry_after=float(quota_retry_after or self._quota_cooldown_seconds()),
+                    reason=REASON_USAGE_CAP,
+                    api_key=api_key,
+                )
+            elif error_type == ErrorCategory.RATE_LIMIT:
                 await self.rate_limiter.record_rate_limit_hit(
                     candidate.provider,
                     candidate.model,
@@ -1632,7 +1659,9 @@ class RouterCore:
             # key exhausted. A bare 429 is a throttle, and charging it as
             # exhaustion would burn a one-time credit for a provider that was
             # merely busy (#378).
-            exhausted = error_type == ErrorCategory.RATE_LIMIT and is_quota_exhaustion(e)
+            exhausted = error_type in (
+                ErrorCategory.RATE_LIMIT, ErrorCategory.QUOTA_EXHAUSTED
+            ) and is_quota_exhaustion(e)
             try:
                 from rotator_library.telemetry import get_telemetry_manager
 
@@ -1770,10 +1799,33 @@ class RouterCore:
         else:
             logger.warning(f"Alias config not found at {alias_path}")
 
+    def _resolve_alias_redirect(self, model_id: str) -> Optional[str]:
+        """Follow redirect aliases (max 5 hops) to a concrete model id."""
+        seen = set()
+        current = model_id
+        for _ in range(5):
+            if current in seen:
+                break
+            seen.add(current)
+            entry = self.aliases.get(current)
+            if not isinstance(entry, dict):
+                break
+            target = entry.get("redirect")
+            if not isinstance(target, str) or not target.strip():
+                break
+            target = target.strip()
+            if target == current:
+                break
+            current = target
+        return current if current != model_id else None
+
     def _resolve_alias(self, model_id: str) -> List[Dict[str, str]]:
         """Resolve a model alias to a list of candidate dicts."""
         if model_id in self.aliases:
-            return self.aliases[model_id].get("candidates", [])
+            entry = self.aliases[model_id]
+            if isinstance(entry, dict):
+                return entry.get("candidates", [])
+        return []
         return []
 
     def _initialize_search_providers(self):
@@ -2049,18 +2101,24 @@ class RouterCore:
             self.provider_metrics[key] = ProviderMetrics()
         return self.provider_metrics[key]
 
+    def _quota_cooldown_seconds(self) -> int:
+        """Cooldown for a hard quota/credit exhaustion (default 24h)."""
+        routing = self.config.get("routing", {}) if isinstance(self.config, dict) else {}
+        raw = routing.get("quota_exhausted_cooldown_seconds", 86400)
+        try:
+            return max(60, int(raw))
+        except (TypeError, ValueError):
+            return 86400
+
     async def _classify_error(
         self, error: Exception
     ) -> Tuple[ErrorCategory, Optional[int]]:
         """Classify error and determine retry behavior."""
         error_str = str(error).lower()
+        quota_exhausted = is_quota_exhaustion(error)
+        quota_cooldown = self._quota_cooldown_seconds()
 
         # #756: HTTP status codes take precedence over message keywords.
-        # A 404 was previously misclassified as RATE_LIMIT when the message
-        # contained a keyword like "limit"/"capacity", causing ~30s of
-        # pointless retries for a model that is simply gone. Status-code
-        # checks are unambiguous; keywords remain the fallback for errors
-        # without a real HTTP response (wrapped exceptions, etc.).
         status_code = getattr(error, "status_code", None)
         if status_code is not None:
             try:
@@ -2068,24 +2126,49 @@ class RouterCore:
             except (TypeError, ValueError):
                 status_code = None
         if status_code is not None:
-            if status_code == 404:
-                # Model/provider gone — skip immediately, never retry.
+            if status_code in (404, 410):
+                # Model/provider gone - skip immediately, never retry.
                 return ErrorCategory.PROVIDER_ERROR, None
+            if status_code == 401:
+                return ErrorCategory.AUTH_ERROR, None
             if status_code == 429:
                 retry_after = _retry_after_from_error(error)
+                if quota_exhausted:
+                    return ErrorCategory.QUOTA_EXHAUSTED, (
+                        retry_after if retry_after is not None else quota_cooldown
+                    )
                 return ErrorCategory.RATE_LIMIT, (
                     retry_after if retry_after is not None else 10
                 )
+            if status_code == 402:
+                retry_after = _retry_after_from_error(error)
+                return ErrorCategory.QUOTA_EXHAUSTED, (
+                    retry_after if retry_after is not None else quota_cooldown
+                )
+            if status_code in (400, 403) and quota_exhausted:
+                # Credit/allowance exhaustion can surface as 400 or 403.
+                retry_after = _retry_after_from_error(error)
+                return ErrorCategory.QUOTA_EXHAUSTED, (
+                    retry_after if retry_after is not None else quota_cooldown
+                )
             if status_code in (500, 501, 502, 503, 504):
                 return ErrorCategory.TRANSIENT, None
-            if status_code in (401, 403):
+            if status_code == 403:
+                # 403 without a credit/quota marker keeps normal auth handling.
                 return ErrorCategory.AUTH_ERROR, None
             if status_code == 400:
                 return ErrorCategory.INVALID_REQUEST, None
             if status_code == 422:
                 return ErrorCategory.INVALID_REQUEST, None
 
-        # Rate limit and usage/quota errors (includes GLM-specific patterns)
+        # Hard allowance/credit exhaustion without a usable status code.
+        if quota_exhausted:
+            retry_after = _retry_after_from_error(error)
+            return ErrorCategory.QUOTA_EXHAUSTED, (
+                retry_after if retry_after is not None else quota_cooldown
+            )
+
+        # Rate limit errors (includes GLM-specific patterns)
         if any(
             keyword in error_str
             for keyword in [
@@ -2139,7 +2222,7 @@ class RouterCore:
         if any(keyword in error_str for keyword in ["bad request", "invalid", "400"]):
             return ErrorCategory.INVALID_REQUEST, None
 
-        # Missing model errors - should try next provider (check lowercase for truncated errors)
+        # Missing model errors - try next provider
         if any(
             keyword in error_str.lower()
             for keyword in [
@@ -2154,7 +2237,7 @@ class RouterCore:
         ):
             return ErrorCategory.PROVIDER_ERROR, None
 
-        # Default to provider error (fall through to try next provider)
+        # Default to provider error (try next provider)
         return ErrorCategory.PROVIDER_ERROR, None
 
     async def _apply_error_cooldown(
@@ -2166,29 +2249,27 @@ class RouterCore:
         error_text: str,
     ) -> None:
         """Apply cooldown/blocking decisions based on classified errors."""
-        if error_category == ErrorCategory.RATE_LIMIT:
-            # Usage caps (the allowance is spent) vs temporary throttling.
-            # Concurrency and rate-limit wording must not become a usage-cap
-            # block, or one busy minute looks like an exhausted provider (#378).
+        if error_category in (ErrorCategory.RATE_LIMIT, ErrorCategory.QUOTA_EXHAUSTED):
             reason = (
                 REASON_USAGE_CAP
-                if quota_exhaustion_text(error_text)
+                if error_category == ErrorCategory.QUOTA_EXHAUSTED
+                or quota_exhaustion_text(error_text)
                 else REASON_RATE_LIMIT
             )
-            # The per-key execution path already recorded the hit against the
-            # exact key. Do not duplicate it as an aggregate, provider-wide
-            # block when sibling keys can still serve the request.
+            cooldown_s = float(retry_after or 0.5)
+            if error_category == ErrorCategory.QUOTA_EXHAUSTED:
+                cooldown_s = float(retry_after or self._quota_cooldown_seconds())
             multi_key = self._has_multiple_api_keys(provider)
             if not multi_key:
                 await self.rate_limiter.record_rate_limit_hit(
                     provider,
                     model,
-                    retry_after=float(retry_after or 0.5),
+                    retry_after=cooldown_s,
                     reason=reason,
                 )
             metrics = self._get_metrics(provider, model)
             if not multi_key:
-                metrics.cooldown_until = time.time() + float(retry_after or 0.5)
+                metrics.cooldown_until = time.time() + cooldown_s
         elif error_category == ErrorCategory.AUTH_ERROR:
             metrics = self._get_metrics(provider, model)
             metrics.cooldown_until = time.time() + 60  # Auth errors take longer to fix
@@ -2938,10 +3019,7 @@ class RouterCore:
                     raise
                 except Exception as exc:
                     category, retry_after_s = await self._classify_error(exc)
-                    retryable = category in (
-                        ErrorCategory.TRANSIENT,
-                        ErrorCategory.RATE_LIMIT,
-                    )
+                    retryable = is_retryable_error_category(category)
                     if not retryable or attempt >= max_tries:
                         raise
                     # Retry-After header (s) overrides backoff when present.
@@ -3030,7 +3108,15 @@ class RouterCore:
                         )
                     )
 
-            if error_category == ErrorCategory.RATE_LIMIT:
+            if error_category == ErrorCategory.QUOTA_EXHAUSTED:
+                await self.rate_limiter.record_rate_limit_hit(
+                    candidate.provider,
+                    candidate.model,
+                    retry_after=float(retry_after or self._quota_cooldown_seconds()),
+                    reason=REASON_USAGE_CAP,
+                    api_key=api_key,
+                )
+            elif error_category == ErrorCategory.RATE_LIMIT:
                 await self.rate_limiter.record_rate_limit_hit(
                     candidate.provider,
                     candidate.model,
@@ -3054,7 +3140,10 @@ class RouterCore:
                     api_key=api_key or "",
                     success=False,
                     error_type="quota_exceeded"
-                    if error_category == ErrorCategory.RATE_LIMIT
+                    if error_category in (
+                        ErrorCategory.RATE_LIMIT,
+                        ErrorCategory.QUOTA_EXHAUSTED,
+                    )
                     else None,
                     model=candidate.model,
                 )
@@ -3259,6 +3348,15 @@ class RouterCore:
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
         """Main routing entry point (inner)."""
         model_id = request.get("model", "")
+
+        redirect_target = self._resolve_alias_redirect(model_id)
+        if redirect_target and redirect_target != model_id:
+            logger.info(
+                f"[{request_id}] Redirecting alias '{model_id}' to '{redirect_target}'"
+            )
+            request = dict(request)
+            request["model"] = redirect_target
+            model_id = redirect_target
 
         # --- NEW: Alias Resolution & Chain Fallback Logic ---
         alias_candidates = self._resolve_alias(model_id)

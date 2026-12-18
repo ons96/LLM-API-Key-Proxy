@@ -72,9 +72,9 @@ class TestChainPolicy(unittest.TestCase):
         self.assertEqual(chain[0]["notes"], "keep")
         self.assertEqual(
             [(entry["provider"], entry["priority"]) for entry in chain],
-            [("nvidia", 1), ("crowllm", 2)],
+            [("nvidia", 1), ("mistral", 2)],
         )
-        self.assertEqual(chain[1]["model"], "mimo-v2.6-pro:free")
+        self.assertEqual(chain[1]["model"], "codestral-latest")
 
     def test_sanitize_empty_chain_injects_direct_fallback(self) -> None:
         chain = chain_policy.sanitize_chain([], self.policy)
@@ -82,8 +82,8 @@ class TestChainPolicy(unittest.TestCase):
             chain,
             [
                 {
-                    "provider": "crowllm",
-                    "model": "mimo-v2.6-pro:free",
+                    "provider": "mistral",
+                    "model": "codestral-latest",
                     "priority": 1,
                 }
             ],
@@ -98,7 +98,7 @@ class TestChainPolicy(unittest.TestCase):
             [(entry["provider"], entry["model"]) for entry in chain],
             [
                 ("crowllm", "vendor-a/mimo-v2.6-pro:free"),
-                ("crowllm", "mimo-v2.6-pro:free"),
+                ("mistral", "codestral-latest"),
             ],
         )
 
@@ -118,7 +118,7 @@ class TestChainPolicy(unittest.TestCase):
         )
         self.assertEqual(
             [(entry["provider"], entry["model"]) for entry in chain],
-            [("crowllm", "mimo-v2.6-pro:free")],
+            [("mistral", "codestral-latest")],
         )
 
     def test_generated_merge_preserves_live_only_configuration(self) -> None:

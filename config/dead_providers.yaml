@@ -298,6 +298,16 @@ blocked_models:
   reason: slug absent on together (sweep 2026-10-05)
   last_confirmed_dead: '2026-10-05'
 direct_free_fallbacks:
+- provider: mistral
+  model: codestral-latest
+- provider: mistral
+  model: pixtral-12b-2409
+- provider: groq
+  model: allam-2-7b
+- provider: freepi
+  model: deepseek-v4.1-flash
+- provider: nvidia
+  model: nvidia/nemotron-3.5-super-vl-120b-a12b
 - provider: crowllm
   model: mimo-v2.6-pro:free
 - provider: septorlabs

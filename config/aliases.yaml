@@ -47,3 +47,6 @@ aliases:
       model: gemini-2.5-flash
     - provider: cliproxyapi
       model: gemini-3-flash
+  p0-minimax-m3:
+    description: Legacy pointer to coding-free (old OpenCode references)
+    redirect: coding-free

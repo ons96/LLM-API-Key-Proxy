@@ -853,6 +853,17 @@ def reorder_config(
                 )
                 log_lines.append(f"[{model_id}] ALL BLOCKED — kept original chain")
             continue
+        if (model_cfg.get("settings") or {}).get("preserve_order"):
+            preserved = []
+            for idx, entry in enumerate(chain, start=1):
+                copied = dict(entry)
+                copied["priority"] = idx
+                preserved.append(copied)
+            model_cfg["fallback_chain"] = preserved
+            log_lines.append(
+                f"[{model_id}] order preserved ({len(preserved)} entries)"
+            )
+            continue
         original_order = [(c.get("provider"), c.get("model")) for c in chain]
         if use_u_formula:
             rm = _get_rank_models()

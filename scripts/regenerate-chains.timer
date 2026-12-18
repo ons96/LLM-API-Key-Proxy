@@ -1,0 +1,11 @@
+[Unit]
+Description=LLM-API-Key-Proxy: daily chain regeneration timer
+Requires=regenerate-chains.service
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

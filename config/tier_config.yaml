@@ -66,11 +66,6 @@ virtual_models:
     I_floor: 0.10
     n_out_tokens: 2000
     purpose: chat
-  glm5-elite:
-    w: 2
-    I_floor: 0.40
-    n_out_tokens: 4000
-    purpose: coding
   agent-oracle:
     w: 3
     I_floor: 0.55

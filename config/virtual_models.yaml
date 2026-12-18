@@ -11,56 +11,47 @@ metadata:
   - build
   - metis
   - momus
-  last_reorder_at: '2026-12-18T17:37:45Z'
+  last_reorder_at: '2026-12-18T19:30:03Z'
   last_reorder_stats:
-    total_models: 19
+    total_models: 17
     reordered: 0
     window_h: 24
     min_samples: 5
     mode: u_formula
+  last_regenerate_at: '2026-12-18T19:29:02Z'
+  last_regenerate_stats:
+    db_candidates: 266
+    candidates_added: 98
+    vms_updated: 16
+    health_checked: 291
+    health_excluded: 275
 virtual_models:
   coding-free:
     description: Pure free-tier agentic coding models (no paid fallback). Daily checkin
       required for freetheai. Updated 2026-06-23 from live probe.
     fallback_chain:
-    - provider: crowllm
-      model: minimax-m2.5:free
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 1
-    - provider: septorlabs
-      model: minimax-m2.5-free
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 2
-    - provider: crowllm
-      model: minimax-m2.7:free
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 3
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 5
     settings:
       timeout_ms: 120000
-      retry_on_rate_limit: true
-      auto_continue_on_truncate: true
-  p0-minimax-m3:
-    description: Phantom minimax-m3 model; routes to available minimax-m2.5 so stale
-      opencode model references resolve quickly instead of exhausting open-ended providers.
-    fallback_chain:
-    - provider: crowllm
-      model: minimax-m2.5:free
-      priority: 1
-    - provider: septorlabs
-      model: minimax-m2.5-free
-      priority: 2
-    - provider: crowllm
-      model: minimax-m2.7:free
-      priority: 3
-    settings:
-      timeout_ms: 120000
-      retry_on_rate_limit: true
-      auto_continue_on_truncate: true
-  glm5-elite:
-    description: NVIDIA GLM-5 primary with intelligent gateway fallback
-    fallback_chain:
-    - provider: cliproxyapi
-      model: gemini-2.5-flash
-      priority: 1
-    settings:
-      timeout_ms: 180000
       retry_on_rate_limit: true
       auto_continue_on_truncate: true
   coding-elite:
@@ -70,18 +61,29 @@ virtual_models:
     - provider: cliproxyapi
       model: gemini-3-flash
       priority: 1
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
+      priority: 2
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 3
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 4
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 5
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 6
     - provider: cliproxyapi
       model: gemini-2.5-flash
-      priority: 2
-    - provider: cliproxyapi
-      model: gpt-oss-120b-medium
-      priority: 3
-    - provider: cliproxyapi
-      model: coder-model
-      priority: 4
-    - provider: blaze-free
-      model: MiniMax-M3-official
-      priority: 5
+      priority: 7
     settings:
       timeout_ms: 180000
       retry_on_rate_limit: true
@@ -92,24 +94,35 @@ virtual_models:
     - provider: cliproxyapi
       model: gemini-3-flash
       priority: 1
-    - provider: jasper
-      model: deepseek-v4.1-flash
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 2
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 3
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 4
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 5
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 6
     - provider: cliproxyapi
       model: gemini-2.5-flash
-      priority: 3
-    - provider: cliproxyapi
-      model: coder-model
-      priority: 4
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
-      priority: 5
+      priority: 7
     - provider: mistral
       model: pixtral-12b-2409
-      priority: 6
+      priority: 8
     - provider: nvidia
       model: nvidia/nemotron-3.5-super-vl-120b-a12b
-      priority: 7
+      priority: 9
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
@@ -119,51 +132,129 @@ virtual_models:
     - provider: cliproxyapi
       model: gemini-3-flash
       priority: 1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 2
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 3
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
+      priority: 4
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 5
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 6
     - provider: cliproxyapi
       model: gemini-2.5-flash
-      priority: 2
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
-      priority: 3
-    - provider: blaze-free
-      model: MiniMax-M3-official
-      priority: 4
+      priority: 7
     - provider: mistral
       model: pixtral-12b-2409
-      priority: 5
+      priority: 8
     - provider: nvidia
       model: nvidia/nemotron-3.5-super-vl-120b-a12b
-      priority: 6
+      priority: 9
     settings:
       timeout_ms: 30000
       retry_on_rate_limit: true
   title-fast:
-    description: Fast title generation with NVIDIA TTFT-ranked fallback chain
+    description: 'Fast title generation: live healthy chat models ordered fastest
+      to slowest'
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 1
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
+      priority: 2
+    - provider: mistral
+      model: pixtral-12b-2409
+      reasoning_effort: None
+      priority: 3
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 4
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      reasoning_effort: None
+      priority: 5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
+      reasoning_effort: None
+      priority: 6
+    - provider: cliproxyapi
+      model: gemini-3-flash
+      reasoning_effort: None
+      priority: 7
+    - provider: groq
+      model: allam-2-7b
+      reasoning_effort: None
+      priority: 8
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 9
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 10
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 11
     settings:
       timeout_ms: 10000
       retry_on_rate_limit: true
+      preserve_order: true
   chat-elite:
     description: Most intelligent chat models (g4f OK, no Claude, no gemini-2.5-pro)
     fallback_chain:
-    - provider: gcli
-      model: gemini-3.1-pro-preview
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 1
-    - provider: crowllm
-      model: gemini-3-pro:free
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 2
-    - provider: crowllm
-      model: gemini-3.1-pro:free
+    - provider: groq
+      model: allam-2-7b
+      reasoning_effort: None
       priority: 3
-    - provider: septorlabs
-      model: minimax-m2.5-free
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: crowllm
-      model: minimax-m2.5:free
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 6
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 7
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      reasoning_effort: None
+      priority: 8
+    - provider: mistral
+      model: pixtral-12b-2409
+      reasoning_effort: None
+      priority: 9
     settings:
       timeout_ms: 300000
       retry_on_rate_limit: true
@@ -185,15 +276,21 @@ virtual_models:
     - provider: groq
       model: openai/gpt-oss-20b
       priority: 5
-    - provider: coarena
-      model: deepseek-v4-1-flash-1017
+    - provider: groq
+      model: allam-2-7b
+      reasoning_effort: None
       priority: 6
-    - provider: coarena
-      model: gpt-6-luna
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 7
     - provider: nvidia
       model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 8
+    - provider: mistral
+      model: pixtral-12b-2409
+      reasoning_effort: None
+      priority: 9
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
@@ -209,27 +306,25 @@ virtual_models:
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
       priority: 3
-    - provider: coarena
-      model: gpt-6-luna
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 4
-    - provider: coarena
-      model: deepseek-v4-1-flash-1017
-      priority: 5
     - provider: groq
       model: allam-2-7b
-      priority: 6
+      priority: 5
     - provider: groq
       model: openai/gpt-oss-120b
-      priority: 7
+      priority: 6
     - provider: groq
       model: openai/gpt-oss-20b
-      priority: 8
+      priority: 7
     - provider: nvidia
       model: nvidia/nemotron-3.5-super-vl-120b-a12b
-      priority: 9
+      priority: 8
     - provider: mistral
       model: pixtral-12b-2409
-      priority: 10
+      priority: 9
     settings:
       timeout_ms: 15000
       retry_on_rate_limit: true
@@ -240,9 +335,45 @@ virtual_models:
       endpoints that skip router_wrapper). Normal path mutates request.model to a
       concrete chain before this is consulted.
     fallback_chain:
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
+      priority: 1
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 2
+    - provider: groq
+      model: allam-2-7b
+      reasoning_effort: None
+      priority: 3
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 4
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 5
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 6
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 7
     - provider: cliproxyapi
       model: gemini-2.5-flash
-      priority: 1
+      priority: 8
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      reasoning_effort: None
+      priority: 9
+    - provider: mistral
+      model: pixtral-12b-2409
+      reasoning_effort: None
+      priority: 10
     settings:
       timeout_ms: 180000
       retry_on_rate_limit: true
@@ -252,30 +383,42 @@ virtual_models:
     description: Roleplay and creative writing models (no g4f, no llama 3.3 70b at
       top, NIM-first, fixed 2026-06-02)
     fallback_chain:
-    - provider: nvidia
-      model: mistralai/mistral-small-4-119b-2603
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 1
-    - provider: nvidia
-      model: mistralai/mistral-large-3-675b-instruct-2512
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: mistralai/mistral-nemotron
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: meta/llama-3.3-70b-instruct
+    - provider: groq
+      model: allam-2-7b
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: upstage/solar-10.7b-instruct
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 5
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: mistralai/mistral-7b-instruct-v0.3
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 7
-    - provider: crowllm
-      model: muse-spark-1-3-contributor:free
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      reasoning_effort: None
       priority: 8
+    - provider: mistral
+      model: pixtral-12b-2409
+      reasoning_effort: None
+      priority: 9
     settings:
       timeout_ms: 60000
       retry_on_rate_limit: true
@@ -284,396 +427,234 @@ virtual_models:
   agent-oracle:
     description: Optimized for oracle agent - ['accuracy', 'depth']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
-      priority: 9
-    - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
-      priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 180000
       retry_on_rate_limit: true
   agent-explore:
     description: Optimized for explore agent - ['latency', 'throughput']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
+    - provider: mistral
+      model: pixtral-12b-2409
       priority: 9
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
   agent-librarian:
     description: Optimized for librarian agent - ['availability', 'reliability']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
+    - provider: mistral
+      model: pixtral-12b-2409
       priority: 9
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
   agent-build:
     description: Optimized for build agent - ['balanced']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
+    - provider: mistral
+      model: pixtral-12b-2409
       priority: 9
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 120000
       retry_on_rate_limit: true
   agent-metis:
     description: Optimized for metis agent - ['accuracy']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
-      priority: 9
-    - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
-      priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 180000
       retry_on_rate_limit: true
   agent-momus:
     description: Optimized for momus agent - ['quality']
     fallback_chain:
-    - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+    - provider: cliproxyapi
+      model: gemini-3-flash
       priority: 1
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
       priority: 2
-    - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+    - provider: groq
+      model: openai/gpt-oss-20b
+      reasoning_effort: None
       priority: 3
-    - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
       priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
       priority: 5
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+    - provider: moonmath
+      model: deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 6
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+    - provider: moonmath
+      model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
       priority: 7
-    - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
       priority: 8
-    - provider: nvidia
-      model: nvidia/gliner-pii
-      priority: 9
-    - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
-      priority: 10
-    - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
-      priority: 11
-    - provider: nvidia
-      model: nvidia/nemotron-voicechat
-      priority: 12
-    - provider: nvidia
-      model: nvidia/studiovoice
-      priority: 13
-    - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
-      priority: 14
-    - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
-      priority: 15
-    - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
-      priority: 16
-    - provider: nvidia
-      model: nvidia/nv-embed-v1
-      priority: 17
-    - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
-      priority: 18
-    - provider: nvidia
-      model: nvidia/usdvalidate
-      priority: 19
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-lightning-30b-a3b
-      priority: 20
     settings:
       timeout_ms: 180000
       retry_on_rate_limit: true
