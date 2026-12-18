@@ -63,6 +63,12 @@ class AutoDisabledRecheckTest(unittest.TestCase):
                                 "base_url": "https://m.example/v1",
                                 "free_tier_models": ["m2"],
                             },
+                            "auto_empty": {
+                                "enabled": False,
+                                "_auto_disabled_reason": "401 bad token",
+                                "base_url": "https://e.example/v1",
+                                "env_var": "E_KEY",
+                            },
                         }
                     }
                 )
@@ -82,6 +88,7 @@ class AutoDisabledRecheckTest(unittest.TestCase):
             )
             self.assertEqual(report["recovered_candidates"], ["auto/m1"])
             self.assertEqual(report["manual_disabled_skipped"], ["manual"])
+            self.assertEqual(report["skipped_no_models"], ["auto_empty"])
             self.assertEqual(cfg.read_text(), before)
             self.assertTrue(out.exists())
 

@@ -140,6 +140,7 @@ def probe_once(
             }
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace")[:160]
+        text = " ".join(text.split())
         return {
             "ok": False,
             "status": exc.code,
@@ -207,11 +208,20 @@ def run_recheck(
         and cfg.get("enabled", True) is False
         and not cfg.get("_auto_disabled_reason")
     )
+    auto_disabled = {
+        str(provider_id)
+        for provider_id, cfg in (doc.get("providers") or {}).items()
+        if isinstance(cfg, dict)
+        and cfg.get("enabled", True) is False
+        and cfg.get("_auto_disabled_reason")
+    }
+    probed = {row["provider"] for row in results}
     report: Dict[str, Any] = {
         "checked_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "router_config": str(router_path),
         "report_only": True,
         "manual_disabled_skipped": manual_disabled,
+        "skipped_no_models": sorted(auto_disabled - probed),
         "results": results,
         "recovered_candidates": [
             f"{row['provider']}/{row['model']}" for row in results if row["ok"]
@@ -253,6 +263,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"checked {len(results)} auto-disabled model(s); "
         f"recovered {len(recovered)}; wrote {args.output}"
     )
+    if report.get("skipped_no_models"):
+        print(
+            "  skipped (no models listed): "
+            + ", ".join(report["skipped_no_models"])
+        )
     for row in results:
         state = "OK" if row["ok"] else "FAIL"
         print(
