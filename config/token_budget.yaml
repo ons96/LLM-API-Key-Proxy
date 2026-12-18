@@ -9,14 +9,14 @@
 #
 # Class defaults (tokens) - tune here or via TOKEN_BUDGET_OVERRIDES env JSON.
 class_defaults:
-  greeting: 128
-  short-qa: 512
-  code-edit: 1024
-  code-gen: 2048
+  greeting: 256
+  short-qa: 1024
+  code-edit: 2048
+  code-gen: 4096
   reasoning: 4096
   agentic-multi-step: 8192
-  summarization: 1500
-  vision-caption: 512
+  summarization: 2048
+  vision-caption: 1024
   file-analysis: 2048
 
 # Tier multipliers: T0-T1 get the class default; higher tiers may raise the cap
