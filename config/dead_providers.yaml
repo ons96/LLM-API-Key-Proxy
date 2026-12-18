@@ -12,9 +12,6 @@ blocked_providers:
 - provider: futureppo
   reason: Invalid API token (401) on all models
   last_confirmed_dead: '2026-08-18'
-- provider: tokenrouter
-  reason: 403 credit limit insufficient
-  last_confirmed_dead: '2026-08-18'
 - provider: pooled
   reason: 502/503/timeouts on all entries
   last_confirmed_dead: '2026-08-18'
@@ -61,10 +58,6 @@ blocked_providers:
 - provider: bayunzi
   reason: Cloudflare WAF blocks VPS-40 datacenter IP (2026-09-09); laptop-direct-only
   last_confirmed_dead: '2026-09-09'
-- provider: privaite
-  reason: BadGateway 502 - provider unreachable from VPS-40 (not the laptop :8400
-    daemon)
-  last_confirmed_dead: '2026-09-10'
 - provider: together
   reason: Invalid API key on all models (telemetry 2026-12-11); archived on purpose,
     may offer free usage again if a new key is supplied; remove this entry to restore

@@ -11,7 +11,7 @@ metadata:
   - build
   - metis
   - momus
-  last_reorder_at: '2026-12-10T07:00:04Z'
+  last_reorder_at: '2026-12-18T17:37:45Z'
   last_reorder_stats:
     total_models: 19
     reordered: 0
@@ -92,17 +92,17 @@ virtual_models:
     - provider: cliproxyapi
       model: gemini-3-flash
       priority: 1
-    - provider: cliproxyapi
-      model: gemini-2.5-flash
-      priority: 2
-    - provider: cliproxyapi
-      model: coder-model
-      priority: 3
-    - provider: jasper
-      model: nemotron-3-super-120b-a12b
-      priority: 4
     - provider: jasper
       model: deepseek-v4.1-flash
+      priority: 2
+    - provider: cliproxyapi
+      model: gemini-2.5-flash
+      priority: 3
+    - provider: cliproxyapi
+      model: coder-model
+      priority: 4
+    - provider: jasper
+      model: nemotron-3-super-120b-a12b
       priority: 5
     - provider: mistral
       model: pixtral-12b-2409
@@ -117,10 +117,10 @@ virtual_models:
     description: Fastest coding models (TPS/latency ranked, no g4f, free first)
     fallback_chain:
     - provider: cliproxyapi
-      model: gemini-2.5-flash
+      model: gemini-3-flash
       priority: 1
     - provider: cliproxyapi
-      model: gemini-3-flash
+      model: gemini-2.5-flash
       priority: 2
     - provider: jasper
       model: nemotron-3-super-120b-a12b
@@ -149,24 +149,21 @@ virtual_models:
   chat-elite:
     description: Most intelligent chat models (g4f OK, no Claude, no gemini-2.5-pro)
     fallback_chain:
-    - provider: gemini
-      model: gemini-3-pro-preview
-      priority: 1
     - provider: gcli
       model: gemini-3.1-pro-preview
-      priority: 2
+      priority: 1
     - provider: crowllm
       model: gemini-3-pro:free
-      priority: 3
+      priority: 2
     - provider: crowllm
       model: gemini-3.1-pro:free
-      priority: 4
+      priority: 3
     - provider: septorlabs
       model: minimax-m2.5-free
-      priority: 5
+      priority: 4
     - provider: crowllm
       model: minimax-m2.5:free
-      priority: 6
+      priority: 5
     settings:
       timeout_ms: 300000
       retry_on_rate_limit: true
@@ -176,26 +173,26 @@ virtual_models:
     - provider: mistral
       model: codestral-latest
       priority: 1
-    - provider: groq
-      model: openai/gpt-oss-20b
-      priority: 2
-    - provider: groq
-      model: openai/gpt-oss-120b
-      priority: 3
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-super-vl-120b-a12b
-      priority: 4
-    - provider: coarena
-      model: deepseek-v4-1-flash-1017
-      priority: 5
-    - provider: coarena
-      model: gpt-6-luna
-      priority: 6
     - provider: moonmath
       model: deepseek-v4.1-flash
-      priority: 7
+      priority: 2
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      priority: 3
+    - provider: groq
+      model: openai/gpt-oss-120b
+      priority: 4
+    - provider: groq
+      model: openai/gpt-oss-20b
+      priority: 5
+    - provider: coarena
+      model: deepseek-v4-1-flash-1017
+      priority: 6
+    - provider: coarena
+      model: gpt-6-luna
+      priority: 7
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
       priority: 8
     settings:
       timeout_ms: 120000
@@ -203,35 +200,35 @@ virtual_models:
   chat-fast:
     description: Fastest chat models (live-probed 2026-12-04, tier-0 free only)
     fallback_chain:
-    - provider: coarena
-      model: deepseek-v4-1-flash-1017
-      priority: 1
-    - provider: coarena
-      model: gpt-6-luna
-      priority: 2
-    - provider: groq
-      model: allam-2-7b
-      priority: 3
     - provider: mistral
       model: codestral-latest
-      priority: 4
-    - provider: groq
-      model: openai/gpt-oss-20b
-      priority: 5
-    - provider: groq
-      model: openai/gpt-oss-120b
-      priority: 6
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-super-vl-120b-a12b
-      priority: 7
-    - provider: mistral
-      model: pixtral-12b-2409
-      priority: 8
+      priority: 1
     - provider: moonmath
       model: deepseek-v4.1-flash
-      priority: 9
+      priority: 2
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      priority: 3
+    - provider: coarena
+      model: gpt-6-luna
+      priority: 4
+    - provider: coarena
+      model: deepseek-v4-1-flash-1017
+      priority: 5
+    - provider: groq
+      model: allam-2-7b
+      priority: 6
+    - provider: groq
+      model: openai/gpt-oss-120b
+      priority: 7
+    - provider: groq
+      model: openai/gpt-oss-20b
+      priority: 8
+    - provider: nvidia
+      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      priority: 9
+    - provider: mistral
+      model: pixtral-12b-2409
       priority: 10
     settings:
       timeout_ms: 15000
@@ -288,61 +285,61 @@ virtual_models:
     description: Optimized for oracle agent - ['accuracy', 'depth']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -354,61 +351,61 @@ virtual_models:
     description: Optimized for explore agent - ['latency', 'throughput']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -420,61 +417,61 @@ virtual_models:
     description: Optimized for librarian agent - ['availability', 'reliability']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -486,61 +483,61 @@ virtual_models:
     description: Optimized for build agent - ['balanced']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -552,61 +549,61 @@ virtual_models:
     description: Optimized for metis agent - ['accuracy']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -618,61 +615,61 @@ virtual_models:
     description: Optimized for momus agent - ['quality']
     fallback_chain:
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      model: nvidia/nemotron-content-safety-reasoning-4b
       priority: 1
     - provider: nvidia
-      model: nvidia/nemotron-3-nano-30b-a3b
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
       priority: 2
     - provider: nvidia
-      model: nvidia/nvidia-nemotron-nano-9b-v2
+      model: nvidia/nemotron-3-nano-30b-a3b
       priority: 3
     - provider: nvidia
-      model: nvidia/nemotron-nano-12b-v2-vl
+      model: nvidia/nvidia-nemotron-nano-9b-v2
       priority: 4
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-nano-8b-v1
+      model: nvidia/nemotron-nano-12b-v2-vl
       priority: 5
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia/llama-3.1-nemotron-nano-8b-v1
       priority: 6
     - provider: nvidia
-      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
+      model: nvidia/llama-3.3-nemotron-super-49b-v1
       priority: 7
     - provider: nvidia
-      model: nvidia/gliner-pii
+      model: nvidia/llama-3.3-nemotron-super-49b-v1.5
       priority: 8
     - provider: nvidia
-      model: nvidia/nemotron-3-content-safety
+      model: nvidia/gliner-pii
       priority: 9
     - provider: nvidia
-      model: nvidia/llama-3.1-nemotron-70b-instruct
+      model: nvidia/nemotron-3-content-safety
       priority: 10
     - provider: nvidia
-      model: nvidia/nemotron-voicechat
+      model: nvidia/llama-3.1-nemotron-70b-instruct
       priority: 11
     - provider: nvidia
-      model: nvidia/studiovoice
+      model: nvidia/nemotron-voicechat
       priority: 12
     - provider: nvidia
-      model: nvidia/llama-nemotron-rerank-vl-1b-v2
+      model: nvidia/studiovoice
       priority: 13
     - provider: nvidia
-      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
+      model: nvidia/llama-nemotron-rerank-vl-1b-v2
       priority: 14
     - provider: nvidia
-      model: nvidia/rerank-qa-mistral-4b
+      model: nvidia/llama-3_2-nemoretriever-300m-embed-v1
       priority: 15
     - provider: nvidia
-      model: nvidia/nv-embed-v1
+      model: nvidia/rerank-qa-mistral-4b
       priority: 16
     - provider: nvidia
-      model: nvidia/nv-embedcode-7b-v1
+      model: nvidia/nv-embed-v1
       priority: 17
     - provider: nvidia
-      model: nvidia/usdvalidate
+      model: nvidia/nv-embedcode-7b-v1
       priority: 18
     - provider: nvidia
-      model: nvidia/nemotron-content-safety-reasoning-4b
+      model: nvidia/usdvalidate
       priority: 19
     - provider: nvidia
       model: nvidia/nemotron-3.5-lightning-30b-a3b
@@ -687,19 +684,19 @@ virtual_models:
       coding-elite/coding-fast (which use direct trusted providers and skip scrubbing).
     fallback_chain:
     - provider: privaite
-      model: claude-opus-4-8
+      model: gpt-5.5
       priority: 1
     - provider: privaite
-      model: claude-fable-5
+      model: claude-opus-4-8
       priority: 2
     - provider: privaite
-      model: gpt-5.5
+      model: claude-fable-5
       priority: 3
     - provider: privaite
-      model: glm-5.2
+      model: glm-5.1
       priority: 4
     - provider: privaite
-      model: glm-5.1
+      model: glm-5.2
       priority: 5
     - provider: privaite
       model: kimi-k3

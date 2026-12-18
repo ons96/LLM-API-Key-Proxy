@@ -764,6 +764,13 @@ class RotatingClient:
             kwargs["model"] = f"openai/{model.split('/', 1)[1]}"
             kwargs["api_base"] = os.getenv(api_base_env).rstrip("/")
             kwargs["custom_llm_provider"] = "openai"
+            # Telemetry attribution (#1443): stash the real provider parsed
+            # above; custom_llm_provider is only the litellm transport label.
+            _meta = kwargs.get("metadata")
+            if not isinstance(_meta, dict):
+                _meta = {}
+            _meta.setdefault("dispatch_provider", provider)
+            kwargs["metadata"] = _meta
 
         return kwargs
 

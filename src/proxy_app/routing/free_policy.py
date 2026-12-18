@@ -185,8 +185,13 @@ def load_tiers(
                 tiers[name] = PAID_TIER
                 types.setdefault(name, "unknown")
 
+        router_free: dict[str, set[str]] = {}
+        for name, cfg in providers_cfg.items():
+            if isinstance(cfg, dict) and cfg.get("free_tier_models"):
+                router_free[name] = set(cfg.get("free_tier_models") or [])
         _CACHE.update(
-            {"stamp": stamp, "tiers": tiers, "types": types, "models": models}
+            {"stamp": stamp, "tiers": tiers, "types": types, "models": models,
+             "_router_free_models": router_free}
         )
         return _CACHE
 
@@ -294,6 +299,13 @@ def filter_model_ids(
                 cache, provider, model, free_only=True
             )
             if not allowed:
+                continue
+            # Picker-only tightening (2026-12-15): catalog marks upstream ids
+            # free for fully_free providers (stale snapshot), so also require
+            # membership in the router free set when one is declared. Request
+            # gating is unchanged.
+            declared = _lookup(cache.get("_router_free_models", {}), provider, set()) or set()
+            if declared and model not in declared:
                 continue
         kept.append(model_id)
     return kept

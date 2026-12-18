@@ -16,7 +16,17 @@ coding-smart:
   model: gemini-3.1-pro-preview
 
 chat-fast:
-- provider: coarena
-  model: gpt-6-luna
-- provider: coarena
-  model: deepseek-v4-1-flash-1017
+- provider: mistral
+  model: codestral-latest
+- provider: moonmath
+  model: deepseek-v4.1-flash
+- provider: moonmath
+  model: zro/deepseek-v4.1-flash
+
+chat-smart:
+- provider: mistral
+  model: codestral-latest
+- provider: moonmath
+  model: deepseek-v4.1-flash
+- provider: moonmath
+  model: zro/deepseek-v4.1-flash

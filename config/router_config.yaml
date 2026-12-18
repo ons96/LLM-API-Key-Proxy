@@ -251,8 +251,8 @@ providers:
     - mimo-v2-pro
     - mimo-v2-omni
     _dead: true
-    _dead_reason: "Railway app down \u2014 all routes return 404 JSON status page\
-      \ (audit 2026-07-03). Not recoverable."
+    _dead_reason: Railway app down — all routes return 404 JSON status page (audit
+      2026-07-03). Not recoverable.
   brave_search:
     enabled: true
     env_var: BRAVE_API_KEY
@@ -495,8 +495,8 @@ providers:
     free_tier_models:
     - auto
     _dead: true
-    _dead_reason: "No OpenAI-compat API at base_url \u2014 all /v1 routes 404 (nginx),\
-      \ root 200 only (audit 2026-07-03). Base URL wrong or API removed."
+    _dead_reason: No OpenAI-compat API at base_url — all /v1 routes 404 (nginx), root
+      200 only (audit 2026-07-03). Base URL wrong or API removed.
   xinjianya:
     enabled: false
     env_var: XINJIANYA_API_KEY
@@ -514,8 +514,8 @@ providers:
     - moonshotai/kimi-k2.5
     - minimaxai/minimax-m2.5
     _dead: true
-    _dead_reason: "DNS fail \u2014 Name or service not known (audit 2026-07-03). Domain\
-      \ dead."
+    _dead_reason: DNS fail — Name or service not known (audit 2026-07-03). Domain
+      dead.
   blaze-free:
     enabled: true
     env_var: BLAZE_FREE_API_KEY
@@ -561,13 +561,32 @@ providers:
     env_var: TOKENROUTER_API_KEY
     base_url: https://api.tokenrouter.com/v1
     free_tier: true
-    free_tier_models: []
+    free_tier_models:
+    - deepseek/deepseek-v4.1-flash-1017-free
+    - z-ai/glm-5.3-flash-free
+    - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+  jarvisai:
+    enabled: true
+    env_var: JARVISAI_API_KEY
+    base_url: http://127.0.0.1:9891/v1
+    free_tier: true
+    free_tier_models:
+    - gpt-6.1-sol
+    - gpt-6-astra
+  freepi:
+    enabled: true
+    env_var: FREEPI_API_KEY
+    base_url: https://inference.freepi.ai/v1
+    free_tier: true
+    free_tier_models:
+    - deepseek-v4.1-flash
   zenllm-free:
     base_url: https://api.zenllm.org/v1
     enabled: true
-    env_var: ZENLLM_RESPONSES_API_KEY
+    env_var: ZENLLM_MUSE_API_KEY
     free_tier: true
-    free_tier_models: []
+    free_tier_models:
+    - muse-ember-1.1:free
   freetheai:
     enabled: true
     env_var: FREETHEAI_API_KEY
@@ -862,16 +881,46 @@ providers:
     enabled: true
     free_tier: true
     free_tier_models:
-    - qwen-3.5-122b-a10b
-    - qwen-3.5-2b
+    - agnes-2.5-flash
+    - agnes-3.0-flash
+    - deepseek-v4.1-flash
+    - gemini-3.1-pro
+    - gemini-3.5-flash-lite
+    - gemini-3.7-flash
+    - gemma-4-31b
+    - glm-5.3-flash
+    - hy4-flash
+    - kimi-k3.1-pro
+    - llama-3.1-8b
+    - minimax-m3.1-flash
+    - qwen-3.5-9b
+    - qwen-3.8-27b
+    - qwen-3.8-27b-uncensored
+    - qwen-4-35b-a3b
+    - step-5
   fasfas:
     env_var: FASFAS_API_KEY
     base_url: https://ai.coffeevps.com/v1
     enabled: true
     free_tier: true
     free_tier_models:
-    - qwen-3.5-122b-a10b
-    - qwen-3.5-2b
+    - agnes-2.5-flash
+    - agnes-3.0-flash
+    - deepseek-v4.1-flash
+    - gemini-3.1-pro
+    - gemini-3.5-flash-lite
+    - gemini-3.7-flash
+    - gemma-4-31b
+    - glm-5.3-flash
+    - hy4-flash
+    - kimi-k3.1-pro
+    - llama-3.1-8b
+    - minimax-m3.1-flash
+    - qwen-3.5-9b
+    - qwen-3.8-27b
+    - qwen-3.8-27b-uncensored
+    - qwen-4-35b-a3b
+    - step-5
   respan:
     env_var: RESPAN_API_KEY
     base_url: https://gateway.respan.ai/v1

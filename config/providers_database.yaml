@@ -3560,12 +3560,25 @@ providers:
   checkin_required: false
   checkin_unlimited: false
   free_one_time: false
-  last_verified: '2026-11-17'
+  last_verified: '2026-12-15'
   free_models:
+  - id: agnes-2.5-flash
+  - id: agnes-3.0-flash
   - id: deepseek-v4.1-flash
-  - id: glm-5.2
+  - id: gemini-3.1-pro
+  - id: gemini-3.5-flash-lite
+  - id: gemini-3.7-flash
+  - id: gemma-4-31b
   - id: glm-5.3-flash
-  - id: haiku-5.5
+  - id: hy4-flash
+  - id: kimi-k3.1-pro
+  - id: llama-3.1-8b
+  - id: minimax-m3.1-flash
+  - id: qwen-3.5-9b
+  - id: qwen-3.8-27b
+  - id: qwen-3.8-27b-uncensored
+  - id: qwen-4-35b-a3b
+  - id: step-5
 - id: fasfas
   name: FasFas
   env_var: FASFAS_API_KEY
@@ -3583,15 +3596,25 @@ providers:
   checkin_required: false
   checkin_unlimited: false
   free_one_time: false
-  last_verified: '2026-11-19'
+  last_verified: '2026-12-15'
   free_models:
+  - id: agnes-2.5-flash
+  - id: agnes-3.0-flash
   - id: deepseek-v4.1-flash
-  - id: kimi-k3.1-pro
+  - id: gemini-3.1-pro
+  - id: gemini-3.5-flash-lite
+  - id: gemini-3.7-flash
+  - id: gemma-4-31b
   - id: glm-5.3-flash
-  - id: glm-5.2
-  - id: haiku-5.5
-  - id: mai-image-2.7-flash
-  - id: mai-image-2.7
+  - id: hy4-flash
+  - id: kimi-k3.1-pro
+  - id: llama-3.1-8b
+  - id: minimax-m3.1-flash
+  - id: qwen-3.5-9b
+  - id: qwen-3.8-27b
+  - id: qwen-3.8-27b-uncensored
+  - id: qwen-4-35b-a3b
+  - id: step-5
 - id: respan
   name: Respan
   env_var: RESPAN_API_KEY
@@ -3778,3 +3801,52 @@ providers:
   last_verified: '2026-11-27T05:25:00Z'
   free_quota:
     note: 3 free models per provider catalog
+- id: jarvisai
+  name: JarvisAI (Responses via shim)
+  base_url: http://127.0.0.1:9891/v1
+  env_var: JARVISAI_API_KEY
+  enabled: true
+  free_tier: true
+  provider_type: fully_free
+  quota_reset: none
+  last_verified: '2026-12-17T02:40:00Z'
+  notes: responses-api shim :9891, stream-only upstream; key refreshed 2026-12-17, gpt-6.1-sol+gpt-6-astra live, gpt-6.3-astra upstream suspended
+  free_models:
+  - gpt-6.1-sol
+  - gpt-6-astra
+- id: freepi
+  name: FreePi
+  base_url: https://inference.freepi.ai/v1
+  env_var: FREEPI_API_KEY
+  enabled: true
+  free_tier: true
+  provider_type: free_tier_limited
+  quota_reset: none
+  last_verified: '2026-12-15T00:55:00Z'
+  notes: 1 free model, reasoning+tools verified 2026-12-15
+  free_models:
+  - deepseek-v4.1-flash
+  - key_name: jarvisai
+    display_name: 'JarvisAI (Responses via shim)'
+    base_url: http://127.0.0.1:9891/v1
+    env_var: JARVISAI_API_KEY
+    enabled: true
+    free_tier: true
+    provider_type: fully_free
+    quota_reset: none
+    last_verified: '2026-12-17T02:40:00Z'
+    notes: responses-api shim :9891, stream-only upstream; key refreshed 2026-12-17, gpt-6.1-sol+gpt-6-astra live, gpt-6.3-astra suspended
+    free_models:
+    - gpt-6.1-sol
+  - key_name: freepi
+    display_name: 'FreePi'
+    base_url: https://inference.freepi.ai/v1
+    env_var: FREEPI_API_KEY
+    enabled: true
+    free_tier: true
+    provider_type: free_tier_limited
+    quota_reset: none
+    last_verified: '2026-12-15T00:55:00Z'
+    notes: 1 free model, reasoning+tools verified 2026-12-15
+    free_models:
+    - deepseek-v4.1-flash

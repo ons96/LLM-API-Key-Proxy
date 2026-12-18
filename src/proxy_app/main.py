@@ -1398,6 +1398,20 @@ async def list_models(
                   If False, returns minimal OpenAI-compatible response.
     """
     model_ids = await client.get_all_available_models(grouped=False)
+    # free-only listing filter (restored 2026-12-15; existed in Nov backups)
+    try:
+        from proxy_app.routing import free_policy as _free_policy
+        _root = Path(__file__).resolve().parent.parent.parent
+        _free_on = _free_policy.free_only_from_disk(_root)
+        if not _free_on:
+            logging.info("free_only: OFF - /v1/models is unfiltered")
+        else:
+            _cache = _free_policy.load_tiers(_root)
+            _before = len(model_ids)
+            model_ids = _free_policy.filter_model_ids(model_ids, _cache, free_only=True)
+            logging.info("free_only: /v1/models hides %d of %d model ids", _before-len(model_ids), _before)
+    except Exception as _exc:
+        logging.error("free_only model filter failed: %s", _exc)
 
     # Get virtual models from router
     virtual_models = []
