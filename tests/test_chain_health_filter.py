@@ -104,13 +104,31 @@ class HealthFilterTest(unittest.TestCase):
                 coding_rankings_path=f["coding_rankings"],
                 chat_rankings_path=f["chat_rankings"],
                 telemetry_db=str(tmp / "missing-telemetry.db"),
-                apply_changes=False,
+                apply_changes=True,
                 health_check=True,
                 health_probe_fn=fake_probe,
             )
+            self.assertEqual(code, 3)
             self.assertFalse(report["health"]["available"])
             self.assertEqual(report["health"]["excluded"], [])
+            self.assertFalse(report["wrote"])
             self.assertEqual(before, f["config"].read_text())
+
+    def test_title_fast_sort_puts_reasoning_models_last(self):
+        results = {
+            ("p", "reason"): {"latency_ms": 1, "reasoning": True},
+            ("p", "plain"): {"latency_ms": 100, "reasoning": False},
+        }
+        entries = [
+            {"provider": "p", "model": "reason"},
+            {"provider": "p", "model": "plain"},
+        ]
+        ordered = sorted(
+            entries,
+            key=lambda e: rc._title_fast_sort_key(e, results, {}),
+        )
+        self.assertEqual(ordered[0]["model"], "plain")
+        self.assertEqual(ordered[1]["model"], "reason")
 
 
 if __name__ == "__main__":

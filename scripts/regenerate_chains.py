@@ -434,7 +434,9 @@ def probe_model(
         {
             "model": f"{provider}/{model}",
             "messages": [{"role": "user", "content": _HEALTH_PROMPT}],
-            "max_tokens": 4,
+            # Reasoning models spend tokens on hidden reasoning before content;
+            # 64 tokens gives them room to return a real visible answer.
+            "max_tokens": 64,
             "temperature": 0,
             "stream": False,
         }
@@ -453,7 +455,38 @@ def probe_model(
             payload = resp.read()
             latency_ms = round((time.time() - started) * 1000.0, 1)
             if resp.status == 200:
-                return {"ok": True, "latency_ms": latency_ms, "reason": ""}
+                try:
+                    data = json.loads(payload.decode("utf-8", "replace"))
+                    choice = (data.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    content = message.get("content")
+                    tool_calls = message.get("tool_calls")
+                    has_text = isinstance(content, str) and bool(content.strip())
+                    if not has_text and not tool_calls:
+                        return {
+                            "ok": False,
+                            "latency_ms": latency_ms,
+                            "reason": "empty_completion",
+                        }
+                    usage = data.get("usage") or {}
+                    details = usage.get("completion_tokens_details") or {}
+                    reasoning = bool(
+                        message.get("reasoning")
+                        or message.get("reasoning_content")
+                        or (details.get("reasoning_tokens") or 0) > 0
+                    )
+                except (ValueError, AttributeError, TypeError):
+                    return {
+                        "ok": False,
+                        "latency_ms": latency_ms,
+                        "reason": "invalid_json",
+                    }
+                return {
+                    "ok": True,
+                    "latency_ms": latency_ms,
+                    "reason": "",
+                    "reasoning": reasoning,
+                }
             reason = classify_health_failure(resp.status, payload.decode("utf-8", "replace"))
             return {
                 "ok": False,
@@ -488,7 +521,7 @@ def probe_model(
         }
 
 
-def _gateway_healthy(gateway_url: str, timeout: float = 3.0) -> bool:
+def _gateway_healthy(gateway_url: str, timeout: float = 15.0) -> bool:
     try:
         with urllib.request.urlopen(
             gateway_url.rstrip("/") + "/health", timeout=timeout
@@ -538,6 +571,7 @@ def run_health_check(
         result.setdefault("ok", False)
         result.setdefault("reason", "" if result.get("ok") else "unhealthy")
         result.setdefault("latency_ms", None)
+        result.setdefault("reasoning", False)
         return key, result
 
     results: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -589,9 +623,10 @@ def _title_fast_sort_key(
     result = results.get(key) or {}
     latency = result.get("latency_ms")
     tps = float(tps_map.get(key, 0) or 0)
+    reasoning_rank = 1 if result.get("reasoning") else 0
     if isinstance(latency, (int, float)):
-        return (0, float(latency), -tps, key)
-    return (1, float("inf"), -tps, key)
+        return (reasoning_rank, 0, float(latency), -tps, key)
+    return (reasoning_rank, 1, float("inf"), -tps, key)
 
 
 def _collect_raw_pairs(
@@ -786,6 +821,19 @@ def regenerate(
                 for (p, m), r in sorted(excluded_map.items())
             ]
 
+    if health_check and not health_available:
+        log_lines = [
+            f"health check unavailable: {health_skip_reason}; refusing to write unfiltered chains"
+        ]
+        report = {
+            "added": {},
+            "candidates_total": len(candidates),
+            "log": log_lines,
+            "wrote": False,
+            "health": health_report,
+        }
+        return 3, report
+
     merged_doc, added_per_vm, log_lines = build_merged_doc(
         live_doc,
         candidates,
@@ -795,17 +843,15 @@ def regenerate(
         exclude_keys=excluded_keys,
     )
     if health_check:
-        if not health_available:
-            log_lines.append(f"health check skipped: {health_skip_reason}")
-        else:
+        if health_available:
             for entry in health_report["excluded"]:
                 log_lines.append(
                     f"[health] exclude {entry['provider']}/{entry['model']} "
                     f"({entry['reason']})"
                 )
             log_lines.append(
-                "health check excluded %d unhealthy model(s) before chain selection"
-                % len(health_report["excluded"])
+                "health check probed %d model(s), excluded %d unhealthy model(s) before chain selection"
+                % (health_report["checked"], len(health_report["excluded"]))
             )
 
     health_changed = False
@@ -827,6 +873,20 @@ def regenerate(
                 for e in chain
                 if isinstance(e, dict)
             ]
+            # Reasoning models can return empty visible text on short title
+            # prompts; keep them out of title-fast when non-reasoning models exist.
+            non_reasoning = [
+                e
+                for e in chain
+                if not (
+                    health_results.get(
+                        chain_policy.candidate_key(e.get("provider"), e.get("model"))
+                    )
+                    or {}
+                ).get("reasoning")
+            ]
+            if non_reasoning:
+                chain = non_reasoning
             kept = sorted(
                 chain,
                 key=lambda e: _title_fast_sort_key(e, health_results, tps_map),

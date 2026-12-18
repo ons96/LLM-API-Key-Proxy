@@ -11,20 +11,20 @@ metadata:
   - build
   - metis
   - momus
-  last_reorder_at: '2026-12-18T19:30:03Z'
+  last_reorder_at: '2026-12-18T19:51:56Z'
   last_reorder_stats:
     total_models: 17
-    reordered: 0
+    reordered: 16
     window_h: 24
     min_samples: 5
     mode: u_formula
-  last_regenerate_at: '2026-12-18T19:29:02Z'
+  last_regenerate_at: '2026-12-18T19:51:50Z'
   last_regenerate_stats:
     db_candidates: 266
-    candidates_added: 98
-    vms_updated: 16
-    health_checked: 291
-    health_excluded: 275
+    candidates_added: 0
+    vms_updated: 0
+    health_checked: 275
+    health_excluded: 261
 virtual_models:
   coding-free:
     description: Pure free-tier agentic coding models (no paid fallback). Daily checkin
@@ -38,16 +38,16 @@ virtual_models:
       model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 2
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 3
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 4
+      priority: 3
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: mistral
+      model: codestral-latest
       reasoning_effort: None
       priority: 5
     settings:
@@ -65,20 +65,20 @@ virtual_models:
       model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 2
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 5
+      priority: 3
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 5
+    - provider: groq
+      model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 6
     - provider: cliproxyapi
@@ -98,20 +98,20 @@ virtual_models:
       model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 2
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 5
+      priority: 3
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 5
+    - provider: groq
+      model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 6
     - provider: cliproxyapi
@@ -168,50 +168,26 @@ virtual_models:
     description: 'Fast title generation: live healthy chat models ordered fastest
       to slowest'
     fallback_chain:
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 1
-    - provider: groq
-      model: openai/gpt-oss-20b
-      reasoning_effort: None
-      priority: 2
-    - provider: mistral
-      model: pixtral-12b-2409
-      reasoning_effort: None
-      priority: 3
     - provider: mistral
       model: codestral-latest
       reasoning_effort: None
-      priority: 4
-    - provider: nvidia
-      model: nvidia/nemotron-3.5-super-vl-120b-a12b
+      priority: 1
+    - provider: mistral
+      model: pixtral-12b-2409
       reasoning_effort: None
-      priority: 5
+      priority: 2
     - provider: cliproxyapi
       model: gemini-2.5-flash
       reasoning_effort: None
-      priority: 6
-    - provider: cliproxyapi
-      model: gemini-3-flash
-      reasoning_effort: None
-      priority: 7
+      priority: 3
     - provider: groq
       model: allam-2-7b
       reasoning_effort: None
-      priority: 8
-    - provider: moonmath
-      model: deepseek-v4.1-flash
+      priority: 4
+    - provider: cliproxyapi
+      model: gemini-3-flash
       reasoning_effort: None
-      priority: 9
-    - provider: numes
-      model: deepseek/deepseek-v4.1-flash:free
-      reasoning_effort: None
-      priority: 10
-    - provider: moonmath
-      model: zro/deepseek-v4.1-flash
-      reasoning_effort: None
-      priority: 11
+      priority: 5
     settings:
       timeout_ms: 10000
       retry_on_rate_limit: true
@@ -220,31 +196,31 @@ virtual_models:
     description: Most intelligent chat models (g4f OK, no Claude, no gemini-2.5-pro)
     fallback_chain:
     - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 1
-    - provider: groq
-      model: openai/gpt-oss-20b
-      reasoning_effort: None
-      priority: 2
-    - provider: groq
       model: allam-2-7b
       reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
-    - provider: numes
-      model: deepseek/deepseek-v4.1-flash:free
-      reasoning_effort: None
-      priority: 5
+      priority: 1
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 6
+      priority: 2
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 3
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 5
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 6
+    - provider: groq
+      model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 7
     - provider: nvidia
@@ -261,14 +237,14 @@ virtual_models:
   chat-smart:
     description: Best intelligence-to-speed ratio (g4f OK, no Claude, no iflow)
     fallback_chain:
-    - provider: mistral
-      model: codestral-latest
-      priority: 1
     - provider: moonmath
       model: deepseek-v4.1-flash
-      priority: 2
+      priority: 1
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      priority: 2
+    - provider: mistral
+      model: codestral-latest
       priority: 3
     - provider: groq
       model: openai/gpt-oss-120b
@@ -297,14 +273,14 @@ virtual_models:
   chat-fast:
     description: Fastest chat models (live-probed 2026-12-04, tier-0 free only)
     fallback_chain:
-    - provider: mistral
-      model: codestral-latest
-      priority: 1
     - provider: moonmath
       model: deepseek-v4.1-flash
-      priority: 2
+      priority: 1
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      priority: 2
+    - provider: mistral
+      model: codestral-latest
       priority: 3
     - provider: numes
       model: deepseek/deepseek-v4.1-flash:free
@@ -347,8 +323,8 @@ virtual_models:
       model: allam-2-7b
       reasoning_effort: None
       priority: 3
-    - provider: mistral
-      model: codestral-latest
+    - provider: moonmath
+      model: deepseek-v4.1-flash
       reasoning_effort: None
       priority: 4
     - provider: numes
@@ -356,11 +332,11 @@ virtual_models:
       reasoning_effort: None
       priority: 5
     - provider: moonmath
-      model: deepseek-v4.1-flash
+      model: zro/deepseek-v4.1-flash
       reasoning_effort: None
       priority: 6
-    - provider: moonmath
-      model: zro/deepseek-v4.1-flash
+    - provider: mistral
+      model: codestral-latest
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
@@ -434,24 +410,24 @@ virtual_models:
       model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 2
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
-    - provider: numes
-      model: deepseek/deepseek-v4.1-flash:free
-      reasoning_effort: None
-      priority: 5
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 6
+      priority: 3
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 4
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 5
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 6
+    - provider: groq
+      model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
@@ -516,8 +492,8 @@ virtual_models:
       model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 3
-    - provider: mistral
-      model: codestral-latest
+    - provider: moonmath
+      model: deepseek-v4.1-flash
       reasoning_effort: None
       priority: 4
     - provider: numes
@@ -525,11 +501,11 @@ virtual_models:
       reasoning_effort: None
       priority: 5
     - provider: moonmath
-      model: deepseek-v4.1-flash
+      model: zro/deepseek-v4.1-flash
       reasoning_effort: None
       priority: 6
-    - provider: moonmath
-      model: zro/deepseek-v4.1-flash
+    - provider: mistral
+      model: codestral-latest
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
@@ -554,24 +530,24 @@ virtual_models:
       model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 2
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
-    - provider: numes
-      model: deepseek/deepseek-v4.1-flash:free
-      reasoning_effort: None
-      priority: 5
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 6
+      priority: 3
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 4
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 5
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 6
+    - provider: groq
+      model: openai/gpt-oss-120b
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
@@ -592,28 +568,28 @@ virtual_models:
     - provider: cliproxyapi
       model: gemini-3-flash
       priority: 1
-    - provider: groq
-      model: openai/gpt-oss-120b
-      reasoning_effort: None
-      priority: 2
-    - provider: groq
-      model: openai/gpt-oss-20b
-      reasoning_effort: None
-      priority: 3
-    - provider: mistral
-      model: codestral-latest
-      reasoning_effort: None
-      priority: 4
-    - provider: numes
-      model: deepseek/deepseek-v4.1-flash:free
-      reasoning_effort: None
-      priority: 5
     - provider: moonmath
       model: deepseek-v4.1-flash
       reasoning_effort: None
-      priority: 6
+      priority: 2
+    - provider: numes
+      model: deepseek/deepseek-v4.1-flash:free
+      reasoning_effort: None
+      priority: 3
     - provider: moonmath
       model: zro/deepseek-v4.1-flash
+      reasoning_effort: None
+      priority: 4
+    - provider: mistral
+      model: codestral-latest
+      reasoning_effort: None
+      priority: 5
+    - provider: groq
+      model: openai/gpt-oss-120b
+      reasoning_effort: None
+      priority: 6
+    - provider: groq
+      model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
@@ -636,8 +612,8 @@ virtual_models:
       model: openai/gpt-oss-20b
       reasoning_effort: None
       priority: 3
-    - provider: mistral
-      model: codestral-latest
+    - provider: moonmath
+      model: deepseek-v4.1-flash
       reasoning_effort: None
       priority: 4
     - provider: numes
@@ -645,11 +621,11 @@ virtual_models:
       reasoning_effort: None
       priority: 5
     - provider: moonmath
-      model: deepseek-v4.1-flash
+      model: zro/deepseek-v4.1-flash
       reasoning_effort: None
       priority: 6
-    - provider: moonmath
-      model: zro/deepseek-v4.1-flash
+    - provider: mistral
+      model: codestral-latest
       reasoning_effort: None
       priority: 7
     - provider: cliproxyapi
