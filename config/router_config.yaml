@@ -241,8 +241,8 @@ providers:
     - mimo-v2-pro
     - mimo-v2-omni
     _dead: true
-    _dead_reason: "Railway app down \u2014 all routes return 404 JSON status page\
-      \ (audit 2026-07-03). Not recoverable."
+    _dead_reason: Railway app down — all routes return 404 JSON status page (audit
+      2026-07-03). Not recoverable.
   brave_search:
     enabled: true
     env_var: BRAVE_API_KEY
@@ -468,8 +468,8 @@ providers:
     free_tier_models:
     - auto
     _dead: true
-    _dead_reason: "No OpenAI-compat API at base_url \u2014 all /v1 routes 404 (nginx),\
-      \ root 200 only (audit 2026-07-03). Base URL wrong or API removed."
+    _dead_reason: No OpenAI-compat API at base_url — all /v1 routes 404 (nginx), root
+      200 only (audit 2026-07-03). Base URL wrong or API removed.
   xinjianya:
     enabled: false
     env_var: XINJIANYA_API_KEY
@@ -487,8 +487,8 @@ providers:
     - moonshotai/kimi-k2.5
     - minimaxai/minimax-m2.5
     _dead: true
-    _dead_reason: "DNS fail \u2014 Name or service not known (audit 2026-07-03). Domain\
-      \ dead."
+    _dead_reason: DNS fail — Name or service not known (audit 2026-07-03). Domain
+      dead.
   blaze-free:
     enabled: true
     env_var: BLAZE_FREE_API_KEY
@@ -778,6 +778,55 @@ providers:
     - qwen3.8-flash-free
     - sensenova-6.8-flash-lite
     - step-5-preview-free
+  numes:
+    enabled: true
+    env_var: NUMES_API_KEY
+    base_url: https://api.numes.ai/api/v1
+    free_tier: true
+    free_tier_models:
+    - deepseek/deepseek-v4.1-flash:free
+  routeway:
+    enabled: true
+    env_var: ROUTEWAY_API_KEY
+    base_url: https://api.routeway.ai/v1
+    free_tier: true
+    free_tier_models:
+    - gemma-4-26b-a4b-it-musica:free
+    - gemma-4-26b-a4b-it-chimerax:free
+    - gemma-4-26b-a4b-it-darksoul:free
+    - gemma-4-26b-a4b-it-luminous:free
+    - gemma-4-26b-a4b-it-moonlight:free
+    - gemma-4-26b-a4b-it-meromero:free
+  voidai:
+    enabled: true
+    env_var: VOIDAI_API_KEY
+    base_url: https://api.voidai.app/v1
+    free_tier: true
+    free_tier_models:
+    - gpt-5-mini
+  bandelbanget:
+    enabled: true
+    env_var: BANDELBANGET_API_KEY
+    base_url: https://bandelbanget.xyz/v1
+    free_tier: true
+    free_tier_models:
+    - glm-5.3-flash
+  xinjianya_2:
+    enabled: true
+    env_var: XINJIANYA_2_API_KEY
+    base_url: https://new.xinjianya.top/v1
+    free_tier: true
+    free_tier_models:
+    - gemini-auto
+  evolvex:
+    enabled: true
+    env_var: EVOLVEX_API_KEY
+    base_url: https://api.evolvex.gg/v1
+    free_tier: true
+    free_tier_models:
+    - free-nemotron
+    - free-glm-air
+    - free-step-flash
 search:
   default_enabled: true
   max_additional_searches: 2
