@@ -1,0 +1,19 @@
+[Unit]
+Description=LLM-API-Key-Proxy: weekly report-only recheck of auto-disabled providers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=REPO_PATH=/home/ubuntu/LLM-API-Key-Proxy
+WorkingDirectory=/home/ubuntu/LLM-API-Key-Proxy
+ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/recheck_auto_disabled.py --router-config ${REPO_PATH}/config/router_config.yaml --output ${REPO_PATH}/data/auto_disabled_recheck.json --max-models 1 --timeout 20
+
+Nice=10
+MemoryHigh=64M
+MemoryMax=96M
+CPUQuota=20%
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/LLM-API-Key-Proxy/data
+PrivateTmp=true

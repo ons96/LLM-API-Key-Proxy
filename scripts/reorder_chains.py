@@ -47,6 +47,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -612,6 +613,42 @@ def load_quality_scores(rankings_path: Optional[Path] = None) -> Dict[str, float
     return scores
 
 
+def _normalize_model_name(value: str) -> str:
+    """Lowercase and unify separators so gemini-2.5-flash == gemini-2-5-flash."""
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+
+
+def lookup_quality_score(
+    quality_scores: Optional[Dict[str, float]], provider: str, model: str
+) -> float:
+    """Match a chain entry to a rankings row across naming schemes.
+
+    Rankings use vendor/model with hyphenated versions (google/gemini-2-5-flash)
+    while chains use provider/model with dots (cliproxyapi/gemini-2.5-flash).
+    Tries exact provider/model, exact model id, provider/bare, bare, then a
+    normalized bare-model match. Returns 0.0 when no ranking row matches.
+    """
+    if not quality_scores:
+        return 0.0
+    provider = str(provider or "")
+    model = str(model or "")
+    bare = model.rsplit("/", 1)[-1]
+    for key in (f"{provider}/{model}", model, f"{provider}/{bare}", bare):
+        if key in quality_scores:
+            return float(quality_scores[key])
+    target = _normalize_model_name(bare)
+    if not target:
+        return 0.0
+    best = 0.0
+    found = False
+    for ranking_id, score in quality_scores.items():
+        ranking_bare = str(ranking_id).rsplit("/", 1)[-1]
+        if _normalize_model_name(ranking_bare) == target:
+            found = True
+            best = max(best, float(score))
+    return best if found else 0.0
+
+
 def load_chain_pins(pins_path: Optional[Path] = None) -> Dict[str, List[Dict]]:
     """Read chain_pins.yaml -> {virtual_model_id: [entry, ...]}.
 
@@ -736,7 +773,7 @@ def reorder_chain(
         entry = ChainEntry(provider, model, priority, idx)
         stat = stats.get((provider, model))
         pen = penalties.get((provider, model), 0.0)
-        quality = (quality_scores or {}).get(f"{provider}/{model}", 0.0)
+        quality = lookup_quality_score(quality_scores, provider, model)
         score, reason = compute_composite(
             stat, pen, min_samples, max_tps, max_ttft_ms, quality
         )
@@ -903,20 +940,42 @@ def compute_time_sort_key(
     return (primary, response, tail_latency, -float(tps), provider, model)
 
 
+def is_time_first_vm(vm_name: str) -> bool:
+    """Fast/title chains rank by measured time; other chains rank by quality."""
+    name = str(vm_name or "").lower()
+    return name == "title-fast" or name.endswith("-fast")
+
+
+def quality_tier_for(score: float) -> int:
+    """Bucket a normalized quality score (0-1) into tiers 0..3."""
+    if score >= 0.70:
+        return 3
+    if score >= 0.55:
+        return 2
+    if score >= 0.40:
+        return 1
+    return 0
+
+
 def order_chain_by_measured_time(
     vm_name: str,
     chain: List[Dict],
     stats: Dict[Tuple[str, str], TelemetryStat],
     timings: Optional[Dict[Tuple[str, str], Dict[str, Optional[float]]]] = None,
     pins: Optional[List[Dict]] = None,
+    quality_scores: Optional[Dict[str, float]] = None,
 ) -> Tuple[List[Dict], List[str], bool]:
-    """Order one chain by measured time; untimed entries follow in order.
+    """Order one chain.
 
+    Fast/title chains order by measured time; untimed entries follow in order
+    and TPS is only a tie-breaker. Quality chains (smart/elite/agent/chat-rp)
+    order by quality tier first, then by measured time inside each tier.
     Pinned entries stay at the head in pin order. Soft-failed entries marked
-    last_resort stay at the tail. Returns (chain, reasons, used_time_rank).
+    last_resort stay at the tail. Returns (chain, reasons, reordered).
     """
     if not chain:
         return chain, [], False
+    quality_first = not is_time_first_vm(vm_name)
     pin_keys = {(p.get("provider"), p.get("model")) for p in (pins or [])}
     pin_pos = {
         (p.get("provider"), p.get("model")): idx
@@ -935,27 +994,38 @@ def order_chain_by_measured_time(
             normal.append(entry)
     pinned.sort(key=lambda e: pin_pos.get((e.get("provider"), e.get("model")), 999))
 
-    timed: List[Tuple[Tuple, int, Dict]] = []
-    untimed: List[Tuple[int, Dict]] = []
+    time_keys: Dict[int, Optional[Tuple]] = {}
+    tiers: Dict[int, Tuple[int, float]] = {}
     for idx, entry in enumerate(normal):
         provider = entry.get("provider", "")
         model = entry.get("model", "")
         stat = stats.get((provider, model))
         timing = (timings or {}).get((provider, model))
-        key = compute_time_sort_key(vm_name, provider, model, stat, timing)
-        if key is None:
-            untimed.append((idx, entry))
-        else:
-            timed.append((key + (idx,), idx, entry))
-    timed.sort(key=lambda item: item[0])
+        time_keys[idx] = compute_time_sort_key(vm_name, provider, model, stat, timing)
+        if quality_first:
+            quality = lookup_quality_score(quality_scores, provider, model)
+            tiers[idx] = (quality_tier_for(quality), quality)
 
-    if not timed and not soft_tail:
+    def _sort_key(item: Tuple[int, Dict]) -> Tuple:
+        idx, _entry = item
+        key = time_keys[idx]
+        has_time = 0 if key is not None else 1
+        time_part = key if key is not None else ()
+        if quality_first:
+            tier, _quality = tiers[idx]
+            return (-tier, has_time, time_part, idx)
+        return (has_time, time_part, idx)
+
+    ordered_normal = [entry for _, entry in sorted(enumerate(normal), key=_sort_key)]
+    ordered_chain = pinned + ordered_normal + soft_tail
+    if [(e.get("provider"), e.get("model")) for e in ordered_chain] == [
+        (e.get("provider"), e.get("model")) for e in chain
+    ]:
         return chain, [], False
 
     new_chain: List[Dict] = []
-    for entry in pinned + [e for _, _, e in timed] + [e for _, e in untimed] + soft_tail:
-        copied = dict(entry)
-        new_chain.append(copied)
+    for entry in ordered_chain:
+        new_chain.append(dict(entry))
     reasons: List[str] = []
     for idx, entry in enumerate(new_chain, start=1):
         provider = entry.get("provider", "")
@@ -968,16 +1038,23 @@ def order_chain_by_measured_time(
             reasons.append(f"  #{idx} {provider}/{model}: PINNED (chain head)")
         elif _is_last_resort(entry):
             reasons.append(f"  #{idx} {provider}/{model}: last-resort tail")
-        elif key is not None:
-            reasons.append(
-                f"  #{idx} {provider}/{model}: time_rank "
-                f"task={key[0]:.0f}ms median={key[1]:.0f}ms "
-                f"p90={key[2]:.0f}ms tps={-key[3]:.1f}"
-            )
         else:
-            reasons.append(
-                f"  #{idx} {provider}/{model}: no timing samples — preserved order"
-            )
+            if quality_first:
+                quality = lookup_quality_score(quality_scores, provider, model)
+                tier = quality_tier_for(quality)
+                label = f"quality_tier={tier} q={quality:.2f}"
+            else:
+                label = "time_rank"
+            if key is not None:
+                reasons.append(
+                    f"  #{idx} {provider}/{model}: {label} "
+                    f"task={key[0]:.0f}ms median={key[1]:.0f}ms "
+                    f"p90={key[2]:.0f}ms tps={-key[3]:.1f}"
+                )
+            else:
+                reasons.append(
+                    f"  #{idx} {provider}/{model}: {label} no timing samples"
+                )
     return new_chain, reasons, True
 
 
@@ -1144,7 +1221,7 @@ def reorder_config(
                 mdl = c.get("model", "")
                 stat = stats.get((prov, mdl))
                 pen = penalties.get((prov, mdl), 0.0)
-                quality = quality_scores.get(f"{prov}/{mdl}", 0.0)
+                quality = lookup_quality_score(quality_scores, prov, mdl)
                 s, _ = compute_composite(
                     stat, pen, min_samples, max_tps, max_ttft_ms, quality
                 )
@@ -1180,6 +1257,7 @@ def reorder_config(
             stats,
             timings_map,
             chain_pins.get(model_id),
+            quality_scores,
         )
         if used_time_rank:
             new_chain = timed_chain

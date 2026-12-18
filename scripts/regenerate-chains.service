@@ -10,9 +10,17 @@ SuccessExitStatus=2
 Environment=REPO_PATH=/home/ubuntu/LLM-API-Key-Proxy
 Environment=TELEMETRY_DB_PATH=/home/ubuntu/gateway-data/telemetry.db
 WorkingDirectory=/home/ubuntu/LLM-API-Key-Proxy
-ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/regenerate_chains.py --config ${REPO_PATH}/config/virtual_models.yaml --providers-db ${REPO_PATH}/config/providers_database.yaml --router-config ${REPO_PATH}/config/router_config.yaml --task-timings ${REPO_PATH}/data/chain_probe_timings.json --telemetry-db ${TELEMETRY_DB_PATH} --apply --health-timeout 20 --health-workers 6
-# Reload the gateway so the new chain file is active.
-ExecStartPost=/bin/sh -c 'systemctl restart llm-gateway.service || true'
+ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/regenerate_chains.py --config ${REPO_PATH}/config/virtual_models.yaml --providers-db ${REPO_PATH}/config/providers_database.yaml --router-config ${REPO_PATH}/config/router_config.yaml --task-timings ${REPO_PATH}/data/chain_probe_timings.json --telemetry-db ${TELEMETRY_DB_PATH} --apply --health-timeout 20 --health-workers 6 --second-chance-delay 3
+# Restart the gateway only when the chain file changed (exit 0).
+# Exit 2 = nothing changed; exit 3 = health check unavailable; exit 1 = error.
+# $EXIT_STATUS is set for ExecStopPost, not ExecStartPost.
+ExecStopPost=/bin/sh -c 'if [ "$EXIT_STATUS" = "0" ]; then systemctl restart llm-gateway.service || true; fi'
+
+# Keep this cycle small so it never competes with llm-gateway and ZeroClaw.
+MemoryHigh=96M
+MemoryMax=128M
+CPUQuota=25%
+Nice=10
 
 NoNewPrivileges=true
 ProtectSystem=strict

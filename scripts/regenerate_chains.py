@@ -812,6 +812,54 @@ def run_health_check(
     }
 
 
+def run_second_chance(
+    soft_pairs: Iterable[Tuple[str, str]],
+    gateway_url: str,
+    api_key: Optional[str],
+    timeout: float = 20.0,
+    workers: int = 4,
+    probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    delay_s: float = 0.0,
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Probe soft-failed models once more after a short delay.
+
+    Soft failures (timeout, 429, 5xx, unreachable) can be transient. A model
+    that passes here returns to the healthy pool instead of the chain tail.
+    """
+    unique: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    for provider, model in soft_pairs:
+        key = chain_policy.candidate_key(provider, model)
+        unique.setdefault(key, (str(provider), str(model)))
+    if not unique:
+        return {}
+    if delay_s and delay_s > 0:
+        time.sleep(delay_s)
+
+    def _one(item: Tuple[Tuple[str, str], Tuple[str, str]]):
+        key, (provider, model) = item
+        if probe_fn is not None:
+            result = probe_fn(provider, model, gateway_url, api_key, timeout)
+        else:
+            result = probe_model(
+                provider, model, gateway_url, api_key, timeout, retries=0
+            )
+        if not isinstance(result, dict):
+            result = {"ok": bool(result)}
+        result.setdefault("ok", False)
+        result.setdefault("reason", "" if result.get("ok") else "unhealthy")
+        result.setdefault("latency_ms", None)
+        result.setdefault("reasoning", False)
+        return key, result
+
+    results: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, min(int(workers), 16))
+    ) as executor:
+        for key, result in executor.map(_one, unique.items()):
+            results[key] = result
+    return results
+
+
 def run_task_timings(
     ok_results: Dict[Tuple[str, str], Dict[str, Any]],
     gateway_url: str,
@@ -1027,6 +1075,8 @@ def regenerate(
     cliproxy_models: Optional[List[str]] = None,
     task_timings_path: Optional[Path] = None,
     timing_probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    second_chance: bool = True,
+    second_chance_delay: float = 0.0,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run one regeneration cycle. Returns (exit_code, report)."""
     config_path = Path(config_path)
@@ -1057,6 +1107,8 @@ def regenerate(
         "checked": 0,
         "excluded": [],
         "soft_failed": [],
+        "second_chance_checked": 0,
+        "second_chance_recovered": [],
         "reason": "",
         "order_changed": [],
         "timings_measured": 0,
@@ -1110,6 +1162,34 @@ def regenerate(
                     soft_map[key] = reason
                 else:
                     excluded_map[key] = reason
+            if second_chance and soft_map:
+                soft_pairs = [
+                    (p, m)
+                    for (p, m) in raw_pairs
+                    if chain_policy.candidate_key(p, m) in soft_map
+                ]
+                recovered_map = run_second_chance(
+                    soft_pairs,
+                    url,
+                    proxy_key,
+                    timeout=health_timeout,
+                    workers=health_workers,
+                    probe_fn=health_probe_fn,
+                    delay_s=second_chance_delay,
+                )
+                health_report["second_chance_checked"] = len(recovered_map)
+                for key, result in recovered_map.items():
+                    if not result.get("ok"):
+                        continue
+                    previous = soft_map.pop(key, "")
+                    health_results[key] = result
+                    health_report["second_chance_recovered"].append(
+                        {
+                            "provider": key[0],
+                            "model": key[1],
+                            "previous_reason": previous,
+                        }
+                    )
             excluded_keys = set(excluded_map)
             soft_keys = set(soft_map)
             healthy_direct = [
@@ -1191,6 +1271,12 @@ def regenerate(
                 log_lines.append(
                     f"[health] exclude {entry['provider']}/{entry['model']} "
                     f"({entry['reason']})"
+                )
+            for entry in health_report.get("second_chance_recovered", []):
+                log_lines.append(
+                    f"[health] second chance recovered "
+                    f"{entry['provider']}/{entry['model']} "
+                    f"(was {entry['previous_reason']})"
                 )
             for entry in health_report["soft_failed"]:
                 log_lines.append(
@@ -1292,6 +1378,9 @@ def regenerate(
         "health_checked": health_report["checked"],
         "health_excluded": len(health_report["excluded"]),
         "health_soft_failed": len(health_report["soft_failed"]),
+        "health_second_chance_recovered": len(
+            health_report.get("second_chance_recovered", [])
+        ),
         "timings_measured": health_report["timings_measured"],
     }
 
@@ -1397,6 +1486,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--health-workers", type=int, default=4,
         help="Concurrent model health probes (default: 4)",
     )
+    parser.add_argument(
+        "--second-chance-delay", type=float, default=3.0,
+        help="Seconds to wait before one extra probe of soft-failed models (default: 3)",
+    )
+    parser.add_argument(
+        "--no-second-chance", action="store_true",
+        help="Skip the second-chance probe for soft-failed models",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Debug logging")
     args = parser.parse_args(argv)
 
@@ -1424,6 +1521,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             health_workers=args.health_workers,
             router_config_path=args.router_config,
             task_timings_path=args.task_timings,
+            second_chance=not args.no_second_chance,
+            second_chance_delay=args.second_chance_delay,
         )
     except Exception as exc:  # surface as exit code, not traceback
         logger.error("regeneration failed: %r", exc)

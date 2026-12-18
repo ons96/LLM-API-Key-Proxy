@@ -257,6 +257,58 @@ class HealthFilterTest(unittest.TestCase):
             soft_entry = [e for e in chain if e["provider"] == "provA" and e["model"] == "m-soft"][0]
             self.assertTrue(soft_entry.get("last_resort"))
 
+    def test_second_chance_recovers_flaky_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            f = _fixtures(tmp)
+            doc = yaml.safe_load(f["config"].read_text())
+            doc["virtual_models"]["coding-fast"]["fallback_chain"] = [
+                {"provider": "provA", "model": "m-flaky", "priority": 1},
+                {"provider": "provA", "model": "m-live", "priority": 2},
+            ]
+            f["config"].write_text(yaml.safe_dump(doc))
+            calls = {}
+
+            def fake_probe(provider, model, url, key, timeout):
+                key_pair = (provider, model)
+                calls[key_pair] = calls.get(key_pair, 0) + 1
+                if model == "m-flaky" and calls[key_pair] == 1:
+                    return {
+                        "ok": False,
+                        "latency_ms": 30,
+                        "reason": "upstream_error (HTTP 503)",
+                    }
+                return {"ok": True, "latency_ms": 25, "reason": ""}
+
+            code, report = rc.regenerate(
+                config_path=f["config"],
+                providers_db_path=f["providers_db"],
+                policy_path=f["policy"],
+                coding_rankings_path=f["coding_rankings"],
+                chat_rankings_path=f["chat_rankings"],
+                telemetry_db=str(tmp / "missing-telemetry.db"),
+                apply_changes=True,
+                health_check=True,
+                health_probe_fn=fake_probe,
+                cliproxy_models=[],
+            )
+            self.assertEqual(code, 0, report.get("log"))
+            self.assertEqual(calls[("provA", "m-flaky")], 2)
+            self.assertEqual(report["health"]["second_chance_checked"], 1)
+            self.assertTrue(
+                any(
+                    e["model"] == "m-flaky"
+                    for e in report["health"]["second_chance_recovered"]
+                )
+            )
+            self.assertFalse(
+                any(e["model"] == "m-flaky" for e in report["health"]["soft_failed"])
+            )
+            out = yaml.safe_load(f["config"].read_text())
+            chain = out["virtual_models"]["coding-fast"]["fallback_chain"]
+            entry = [e for e in chain if e["model"] == "m-flaky"][0]
+            self.assertFalse(entry.get("last_resort"))
+
     def test_healthy_model_wins_spare_capacity_over_soft_failures(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

@@ -119,6 +119,74 @@ class TimeOrderingTest(unittest.TestCase):
         self.assertEqual([e["model"] for e in ordered], ["live", "soft"])
         self.assertTrue(any("last-resort tail" in line for line in reasons))
 
+    def test_quality_join_matches_vendor_model_and_dotted_versions(self):
+        path = Path(tempfile.mkdtemp(prefix="quality_join_")) / "rankings.yaml"
+        path.write_text(yaml.safe_dump({
+            "models": [
+                {"id": "google/gemini-2-5-flash", "scores": {"composite_score": 78}},
+                {"id": "openai/gpt-5-2", "scores": {"composite_score": 60}},
+            ]
+        }))
+        scores = rc.load_quality_scores(path)
+        self.assertAlmostEqual(
+            rc.lookup_quality_score(scores, "cliproxyapi", "gemini-2.5-flash"),
+            0.78,
+        )
+        self.assertAlmostEqual(
+            rc.lookup_quality_score(scores, "groq", "openai/gpt-5.2"), 0.60
+        )
+        self.assertEqual(rc.lookup_quality_score(scores, "p", "unknown"), 0.0)
+
+    def test_quality_chain_puts_higher_tier_before_faster_low_tier(self):
+        stats = {
+            ("p", "strong"): TelemetryStat(
+                "p", "strong", 10, 1.0, 10.0, 100.0,
+                median_total_ms=900.0, coding_ms=800.0,
+            ),
+            ("p", "weak"): TelemetryStat(
+                "p", "weak", 10, 1.0, 80.0, 100.0,
+                median_total_ms=300.0, coding_ms=200.0,
+            ),
+        }
+        quality = {"p/strong": 0.78, "p/weak": 0.39}
+        chain = [
+            {"provider": "p", "model": "weak", "priority": 1},
+            {"provider": "p", "model": "strong", "priority": 2},
+        ]
+        ordered, reasons, used = rc.order_chain_by_measured_time(
+            "coding-smart", chain, stats, {}, None, quality
+        )
+        self.assertTrue(used)
+        self.assertEqual([e["model"] for e in ordered], ["strong", "weak"])
+        self.assertTrue(any("quality_tier" in line for line in reasons))
+
+        fast_ordered, _, _ = rc.order_chain_by_measured_time(
+            "chat-fast", chain, stats, {}, None, quality
+        )
+        self.assertEqual([e["model"] for e in fast_ordered], ["weak", "strong"])
+
+    def test_quality_chain_orders_time_inside_same_tier(self):
+        stats = {
+            ("p", "slow"): TelemetryStat(
+                "p", "slow", 10, 1.0, 10.0, 100.0,
+                median_total_ms=900.0, coding_ms=800.0,
+            ),
+            ("p", "fast"): TelemetryStat(
+                "p", "fast", 10, 1.0, 10.0, 100.0,
+                median_total_ms=300.0, coding_ms=200.0,
+            ),
+        }
+        quality = {"p/slow": 0.60, "p/fast": 0.60}
+        chain = [
+            {"provider": "p", "model": "slow", "priority": 1},
+            {"provider": "p", "model": "fast", "priority": 2},
+        ]
+        ordered, _, used = rc.order_chain_by_measured_time(
+            "agent-build", chain, stats, {}, None, quality
+        )
+        self.assertTrue(used)
+        self.assertEqual([e["model"] for e in ordered], ["fast", "slow"])
+
     def test_dry_run_reorder_uses_time_rank_and_keeps_file(self):
         tmp = tempfile.mkdtemp(prefix="time_order_")
         try:
