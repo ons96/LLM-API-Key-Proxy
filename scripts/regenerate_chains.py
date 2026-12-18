@@ -63,6 +63,15 @@ logger = logging.getLogger("regenerate_chains")
 DEFAULT_CONFIG_PATH = reorder_chains.DEFAULT_CONFIG_PATH
 DEFAULT_PROVIDERS_DB = _REPO_ROOT / "config" / "providers_database.yaml"
 DEFAULT_POLICY_PATH = chain_policy.DEFAULT_POLICY_PATH
+DEFAULT_ROUTER_CONFIG = _REPO_ROOT / "config" / "router_config.yaml"
+DEFAULT_TASK_TIMINGS_PATH = _REPO_ROOT / "data" / "chain_probe_timings.json"
+_SOFT_FAILURE_KINDS = (
+    "timeout",
+    "rate_limited",
+    "upstream_error",
+    "provider_unreachable",
+)
+_IMAGE_MODEL_MARKERS = ("image", "imagen", "dall-e")
 
 # Per-VM score floors, mirroring generate_virtual_models.generate_virtual_models_yaml
 # thresholds. Unmapped VM names default to 0.30 (ponytail: single default floor;
@@ -107,12 +116,109 @@ def family_for(vm_name: str) -> Tuple[str, str, float, int]:
     return weights_key, capability, MIN_SCORES.get(vm_name, DEFAULT_MIN_SCORE), cap
 
 
-def load_db_candidates(db_path: Path) -> List[Dict[str, Any]]:
+def load_disabled_providers(router_config_path: Path) -> Set[str]:
+    """Providers that router_config.yaml explicitly disables."""
+    path = Path(router_config_path)
+    if not path.exists():
+        return set()
+    try:
+        doc = yaml.safe_load(path.read_text()) or {}
+    except Exception as exc:
+        logger.warning("could not read router config %s: %r", path, exc)
+        return set()
+    providers = doc.get("providers") or {}
+    return {
+        str(pid)
+        for pid, cfg in providers.items()
+        if isinstance(cfg, dict) and cfg.get("enabled", True) is False
+    }
+
+
+def is_text_model_id(model_id: str) -> bool:
+    text = str(model_id or "").lower()
+    return not any(marker in text for marker in _IMAGE_MODEL_MARKERS)
+
+
+def _fetch_cliproxy_models(router_config_path: Path, timeout: float = 5.0) -> List[str]:
+    """Read the local CLIProxyAPI /v1/models list."""
+    path = Path(router_config_path)
+    if not path.exists():
+        return []
+    try:
+        doc = yaml.safe_load(path.read_text()) or {}
+        cfg = (doc.get("providers") or {}).get("cliproxyapi") or {}
+        if not isinstance(cfg, dict) or not cfg.get("enabled", True):
+            return []
+        base = str(cfg.get("base_url") or "").rstrip("/")
+        if not base:
+            return []
+        req = urllib.request.Request(
+            base + "/models", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return [
+            str(item.get("id")).strip()
+            for item in (data.get("data") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+    except Exception as exc:
+        logger.info("cliproxyapi model discovery failed: %r", exc)
+        return []
+
+
+def load_cliproxyapi_candidates(
+    router_config_path: Optional[Path] = None,
+    model_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Build chat/code/tools candidates for cliproxyapi text models."""
+    ids = list(model_ids) if model_ids is not None else _fetch_cliproxy_models(
+        router_config_path or DEFAULT_ROUTER_CONFIG
+    )
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    for raw in ids:
+        model_id = str(raw).strip()
+        if not model_id or not is_text_model_id(model_id) or model_id in seen:
+            continue
+        seen.add(model_id)
+        candidates.append(
+            {
+                "provider": "cliproxyapi",
+                "model": model_id,
+                "capabilities": ["chat", "code", "tools"],
+                "context": 0,
+                "tps": 0,
+            }
+        )
+    return candidates
+
+
+def _merge_candidates(
+    base: List[Dict[str, Any]], extra: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    merged = list(base)
+    seen = {
+        chain_policy.candidate_key(c.get("provider"), c.get("model")) for c in base
+    }
+    for cand in extra:
+        key = chain_policy.candidate_key(cand.get("provider"), cand.get("model"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(cand)
+    return merged
+
+
+def load_db_candidates(
+    db_path: Path, disabled_providers: Optional[Set[str]] = None
+) -> List[Dict[str, Any]]:
     """providers_database.yaml -> flat candidate list.
 
     Guards against explicitly-null YAML lists (capabilities: null was a live
     gateway crasher — see repo gotcha); treats null as empty.
     """
+    disabled = {str(p) for p in (disabled_providers or set())}
     doc = yaml.safe_load(Path(db_path).read_text()) or {}
     candidates: List[Dict[str, Any]] = []
     for p in doc.get("providers") or []:
@@ -121,7 +227,7 @@ def load_db_candidates(db_path: Path) -> List[Dict[str, Any]]:
         if not p.get("enabled", False) or not p.get("free_tier", False):
             continue
         provider_id = str(p.get("id", "")).strip()
-        if not provider_id:
+        if not provider_id or provider_id in disabled:
             continue
         provider_caps = [str(c).lower() for c in (p.get("capabilities") or [])]
         for m in p.get("free_models") or []:
@@ -162,15 +268,20 @@ def merge_candidates_for_vm(
     chat_maps: Tuple[Dict[str, Dict], Dict[str, Dict]],
     policy: Dict[str, Any],
     exclude_keys: Optional[Set[Tuple[str, str]]] = None,
+    disabled_providers: Optional[Set[str]] = None,
+    soft_keys: Optional[Set[Tuple[str, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Extend one virtual model's chain with policy-safe DB candidates.
 
     Returns (new_chain, log_lines). Existing entries always keep their
-    relative head positions; new candidates append after them.
+    relative head positions; new candidates append after them. Below-floor
+    candidates still fill spare capacity so each chain keeps a wide pool.
     """
     weights_key, required_cap, min_score, cap = family_for(vm_name)
     chain = model_cfg.get("fallback_chain") or []
     excluded = exclude_keys or set()
+    disabled = {str(p) for p in (disabled_providers or set())}
+    soft = soft_keys or set()
     existing_keys = {
         chain_policy.candidate_key(c.get("provider"), c.get("model")) for c in chain
     }
@@ -179,11 +290,14 @@ def merge_candidates_for_vm(
     by_exact, by_model = coding_maps if is_coding else chat_maps
 
     scored: List[Tuple[float, Dict[str, Any]]] = []
+    below_floor: List[Tuple[float, Dict[str, Any]]] = []
     bootstrap: List[Dict[str, Any]] = []
     seen = set()
     log_lines: List[str] = []
     for cand in candidates:
         if required_cap not in cand["capabilities"]:
+            continue
+        if str(cand.get("provider")) in disabled:
             continue
         key = chain_policy.candidate_key(cand["provider"], cand["model"])
         if key in existing_keys or key in seen or key in excluded:
@@ -198,38 +312,54 @@ def merge_candidates_for_vm(
             if score >= min_score:
                 scored.append((score, cand))
             else:
+                below_floor.append((score, cand))
                 log_lines.append(
-                    f"[{vm_name}] skip {cand['provider']}/{cand['model']}: "
-                    f"score {score:.2f} < min {min_score}"
+                    f"[{vm_name}] keep {cand['provider']}/{cand['model']}: "
+                    f"score {score:.2f} < min {min_score} (spare capacity)"
                 )
         else:
             bootstrap.append(cand)
 
-    merged = [
-        dict(c)
-        for c in chain
-        if chain_policy.candidate_key(c.get("provider"), c.get("model")) not in excluded
-    ]
+    existing_healthy: List[Dict[str, Any]] = []
+    existing_soft: List[Dict[str, Any]] = []
+    for c in chain:
+        key = chain_policy.candidate_key(c.get("provider"), c.get("model"))
+        if key in excluded:
+            continue
+        if str(c.get("provider")) in disabled:
+            continue
+        copied = dict(c)
+        copied.pop("last_resort", None)
+        if key in soft:
+            existing_soft.append(copied)
+        else:
+            existing_healthy.append(copied)
+
     scored.sort(key=lambda t: (-t[0], t[1]["provider"], t[1]["model"]))
-    for _, cand in scored:
+    below_floor.sort(key=lambda t: (-t[0], t[1]["provider"], t[1]["model"]))
+    new_healthy: List[Dict[str, Any]] = []
+    new_soft: List[Dict[str, Any]] = []
+    ordered_new: List[Tuple[str, Dict[str, Any]]] = (
+        [("scored", cand) for _, cand in scored]
+        + [("below floor", cand) for _, cand in below_floor]
+        + [("bootstrap", cand) for cand in bootstrap]
+    )
+    for label, cand in ordered_new:
+        key = chain_policy.candidate_key(cand["provider"], cand["model"])
         entry = {
             "provider": cand["provider"],
             "model": cand["model"],
             "reasoning_effort": "None",
         }
-        merged.append(entry)
-        log_lines.append(f"[{vm_name}] +candidate {cand['provider']}/{cand['model']} (scored)")
-    for cand in bootstrap:
-        entry = {
-            "provider": cand["provider"],
-            "model": cand["model"],
-            "reasoning_effort": "None",
-        }
-        merged.append(entry)
+        if key in soft:
+            new_soft.append(entry)
+        else:
+            new_healthy.append(entry)
         log_lines.append(
-            f"[{vm_name}] +candidate {cand['provider']}/{cand['model']} (bootstrap)"
+            f"[{vm_name}] +candidate {cand['provider']}/{cand['model']} ({label})"
         )
 
+    merged = existing_healthy + new_healthy + existing_soft + new_soft
     max_entries = max(len(chain), cap)
     new_chain = chain_policy.sanitize_chain(merged, policy, max_entries=max_entries)
     return new_chain, log_lines
@@ -242,6 +372,8 @@ def build_merged_doc(
     chat_rankings_path: Optional[Path],
     policy: Dict[str, Any],
     exclude_keys: Optional[Set[Tuple[str, str]]] = None,
+    disabled_providers: Optional[Set[str]] = None,
+    soft_keys: Optional[Set[Tuple[str, str]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, List[str]], List[str]]:
     """Merge DB candidates into every eligible live virtual model.
 
@@ -279,6 +411,8 @@ def build_merged_doc(
             for entry in other_cfg.get("fallback_chain") or []:
                 if not isinstance(entry, dict):
                     continue
+                if str(entry.get("provider")) in (disabled_providers or set()):
+                    continue
                 key = chain_policy.candidate_key(
                     entry.get("provider"), entry.get("model")
                 )
@@ -312,6 +446,8 @@ def build_merged_doc(
             chat_maps,
             policy,
             exclude_keys=exclude_keys,
+            disabled_providers=disabled_providers,
+            soft_keys=soft_keys,
         )
         log_lines.extend(vm_log)
         before = {
@@ -337,6 +473,17 @@ def build_merged_doc(
 # ---------------------------------------------------------------------------
 
 _HEALTH_PROMPT = "Reply OK only."
+_CODING_PROMPT = (
+    "Write a Python function named add(a, b) that returns a + b. "
+    "Return only the code."
+)
+_DEPRECATION_MARKERS = (
+    "no longer available",
+    "no longer supported",
+    "is deprecated",
+    "has been deprecated",
+    "please switch to",
+)
 _TRANSPORT_MARKERS = (
     "connection error",
     "connectionerror",
@@ -416,27 +563,29 @@ def classify_health_failure(status_code: Optional[int], body: str) -> str:
     return f"http_{status_code}" if status_code is not None else "error"
 
 
-def probe_model(
+def is_soft_failure(reason: str) -> bool:
+    """True when a failed probe may work later under lighter traffic."""
+    kind = str(reason or "").lower().split(" (", 1)[0].strip()
+    return kind in _SOFT_FAILURE_KINDS
+
+
+def _probe_model_once(
     provider: str,
     model: str,
     gateway_url: str,
     api_key: str,
-    timeout: float = 12.0,
+    timeout: float,
+    prompt: str,
+    max_tokens: int,
 ) -> Dict[str, Any]:
-    """Send one minimal chat request through the local gateway for one model.
-
-    Returns a dict with ok, latency_ms, reason and provider_wide. A failure
-    only excludes that provider/model pair; provider_wide is a hint used only
-    when every probed model of the provider fails the same way.
-    """
     url = gateway_url.rstrip("/") + "/v1/chat/completions"
     body = json.dumps(
         {
             "model": f"{provider}/{model}",
-            "messages": [{"role": "user", "content": _HEALTH_PROMPT}],
+            "messages": [{"role": "user", "content": prompt}],
             # Reasoning models spend tokens on hidden reasoning before content;
             # 64 tokens gives them room to return a real visible answer.
-            "max_tokens": 64,
+            "max_tokens": max_tokens,
             "temperature": 0,
             "stream": False,
         }
@@ -467,6 +616,13 @@ def probe_model(
                             "ok": False,
                             "latency_ms": latency_ms,
                             "reason": "empty_completion",
+                        }
+                    visible = (content or "").lower()
+                    if any(marker in visible for marker in _DEPRECATION_MARKERS):
+                        return {
+                            "ok": False,
+                            "latency_ms": latency_ms,
+                            "reason": "model_gone (deprecated response)",
                         }
                     usage = data.get("usage") or {}
                     details = usage.get("completion_tokens_details") or {}
@@ -521,6 +677,57 @@ def probe_model(
         }
 
 
+def probe_model(
+    provider: str,
+    model: str,
+    gateway_url: str,
+    api_key: str,
+    timeout: float = 20.0,
+    prompt: str = _HEALTH_PROMPT,
+    max_tokens: int = 64,
+    retries: int = 1,
+) -> Dict[str, Any]:
+    """Probe one model; retry once on timeout or upstream 5xx."""
+    last: Dict[str, Any] = {}
+    for attempt in range(max(0, int(retries)) + 1):
+        result = _probe_model_once(
+            provider, model, gateway_url, api_key, timeout, prompt, max_tokens
+        )
+        result["attempts"] = attempt + 1
+        last = result
+        if result.get("ok"):
+            return result
+        kind = str(result.get("reason") or "").split(" (", 1)[0].strip()
+        if kind not in ("timeout", "upstream_error") or attempt >= retries:
+            return result
+    return last
+
+
+def probe_task_timing(
+    provider: str,
+    model: str,
+    gateway_url: str,
+    api_key: str,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    """Measure one normal coding-task response for the time-per-task rank."""
+    result = probe_model(
+        provider,
+        model,
+        gateway_url,
+        api_key,
+        timeout=timeout,
+        prompt=_CODING_PROMPT,
+        max_tokens=64,
+        retries=0,
+    )
+    return {
+        "ok": bool(result.get("ok")),
+        "latency_ms": result.get("latency_ms"),
+        "reason": result.get("reason", ""),
+    }
+
+
 def _gateway_healthy(gateway_url: str, timeout: float = 15.0) -> bool:
     try:
         with urllib.request.urlopen(
@@ -535,7 +742,7 @@ def run_health_check(
     pairs: Iterable[Tuple[str, str]],
     gateway_url: str,
     api_key: Optional[str],
-    timeout: float = 12.0,
+    timeout: float = 20.0,
     workers: int = 4,
     probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -605,6 +812,89 @@ def run_health_check(
     }
 
 
+def run_task_timings(
+    ok_results: Dict[Tuple[str, str], Dict[str, Any]],
+    gateway_url: str,
+    api_key: Optional[str],
+    timeout: float = 20.0,
+    workers: int = 4,
+    timing_probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[Tuple[str, str], Dict[str, Optional[float]]]:
+    """Record short title and normal coding task latency for healthy models."""
+    if not ok_results:
+        return {}
+    if timing_probe_fn is None and not api_key:
+        return {}
+
+    def _one(item: Tuple[Tuple[str, str], Dict[str, Any]]):
+        key, health_result = item
+        provider, model = key
+        if timing_probe_fn is not None:
+            result = timing_probe_fn(provider, model, gateway_url, api_key, timeout)
+        else:
+            result = probe_task_timing(provider, model, gateway_url, api_key, timeout)
+        if not isinstance(result, dict):
+            result = {"ok": bool(result)}
+        title_ms = health_result.get("latency_ms")
+        coding_ms = result.get("latency_ms") if result.get("ok") else None
+        return key, {
+            "title_ms": title_ms if isinstance(title_ms, (int, float)) else None,
+            "coding_ms": coding_ms if isinstance(coding_ms, (int, float)) else None,
+        }
+
+    timings: Dict[Tuple[str, str], Dict[str, Optional[float]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, min(int(workers), 16))
+    ) as executor:
+        for key, row in executor.map(_one, ok_results.items()):
+            timings[key] = row
+    return timings
+
+
+def load_task_timings_file(
+    path: Optional[Path] = None,
+) -> Dict[Tuple[str, str], Dict[str, Optional[float]]]:
+    target = Path(path) if path else DEFAULT_TASK_TIMINGS_PATH
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text())
+    except (OSError, ValueError):
+        return {}
+    out: Dict[Tuple[str, str], Dict[str, Optional[float]]] = {}
+    for raw_key, row in (data.get("models") or {}).items():
+        if not isinstance(row, dict) or "/" not in str(raw_key):
+            continue
+        provider, model = str(raw_key).split("/", 1)
+        out[(provider, model)] = {
+            "title_ms": row.get("title_ms"),
+            "coding_ms": row.get("coding_ms"),
+        }
+    return out
+
+
+def write_task_timings_file(
+    path: Optional[Path],
+    timings: Dict[Tuple[str, str], Dict[str, Optional[float]]],
+) -> None:
+    target = Path(path) if path else DEFAULT_TASK_TIMINGS_PATH
+    merged = load_task_timings_file(target)
+    for key, row in timings.items():
+        if row.get("title_ms") is None and row.get("coding_ms") is None:
+            continue
+        merged[key] = dict(merged.get(key) or {}, **row)
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "models": {
+            f"{p}/{m}": row for (p, m), row in sorted(merged.items())
+        },
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    tmp.replace(target)
+
+
 def _renumber_chain(chain: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     renumbered = []
     for idx, entry in enumerate(chain, start=1):
@@ -623,10 +913,11 @@ def _title_fast_sort_key(
     result = results.get(key) or {}
     latency = result.get("latency_ms")
     tps = float(tps_map.get(key, 0) or 0)
+    soft_rank = 1 if entry.get("last_resort") else 0
     reasoning_rank = 1 if result.get("reasoning") else 0
     if isinstance(latency, (int, float)):
-        return (reasoning_rank, 0, float(latency), -tps, key)
-    return (reasoning_rank, 1, float("inf"), -tps, key)
+        return (soft_rank, reasoning_rank, 0, float(latency), -tps, key)
+    return (soft_rank, reasoning_rank, 1, float("inf"), -tps, key)
 
 
 def _collect_raw_pairs(
@@ -685,13 +976,15 @@ def collect_probe_pairs(
     live_doc: Dict[str, Any],
     static_vms: Dict[str, Any],
     policy: Dict[str, Any],
+    disabled_providers: Optional[Set[str]] = None,
 ) -> List[Tuple[str, str]]:
     """All provider/model pairs that could enter a generated chain."""
     pairs: List[Tuple[str, str]] = []
     seen = set()
+    disabled = {str(p) for p in (disabled_providers or set())}
 
     def add(provider: Any, model: Any) -> None:
-        if not provider or not model:
+        if not provider or not model or str(provider) in disabled:
             return
         key = chain_policy.candidate_key(provider, model)
         if key in seen:
@@ -728,8 +1021,12 @@ def regenerate(
     health_check: bool = False,
     health_probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     gateway_url: Optional[str] = None,
-    health_timeout: float = 12.0,
+    health_timeout: float = 20.0,
     health_workers: int = 4,
+    router_config_path: Optional[Path] = None,
+    cliproxy_models: Optional[List[str]] = None,
+    task_timings_path: Optional[Path] = None,
+    timing_probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run one regeneration cycle. Returns (exit_code, report)."""
     config_path = Path(config_path)
@@ -742,7 +1039,13 @@ def regenerate(
         return 1, {"error": f"providers_database not found: {providers_db_path}"}
 
     policy = chain_policy.load_policy(policy_path)
-    candidates = load_db_candidates(providers_db_path)
+    router_cfg = Path(router_config_path) if router_config_path else DEFAULT_ROUTER_CONFIG
+    disabled_providers = load_disabled_providers(router_cfg)
+    db_candidates = load_db_candidates(
+        providers_db_path, disabled_providers=disabled_providers
+    )
+    cliproxy_candidates = load_cliproxyapi_candidates(router_cfg, cliproxy_models)
+    candidates = _merge_candidates(db_candidates, cliproxy_candidates)
     live_doc = yaml.safe_load(config_path.read_text()) or {}
     static_vms = reorder_chains.load_static_virtual_models(
         reorder_chains.STATIC_VIRTUAL_MODELS_PATH
@@ -753,21 +1056,31 @@ def regenerate(
         "available": False,
         "checked": 0,
         "excluded": [],
+        "soft_failed": [],
         "reason": "",
         "order_changed": [],
+        "timings_measured": 0,
     }
     health_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
     health_available = False
     health_skip_reason = ""
     build_policy = policy
     excluded_keys: Set[Tuple[str, str]] = set()
+    soft_keys: Set[Tuple[str, str]] = set()
+    proxy_key = None
+    url = gateway_url or os.environ.get("GATEWAY_URL", "http://127.0.0.1:8000")
+    task_timings: Dict[Tuple[str, str], Dict[str, Optional[float]]] = {}
 
     if health_check:
-        raw_pairs = collect_probe_pairs(candidates, live_doc, static_vms, policy)
-        proxy_key = None
+        raw_pairs = collect_probe_pairs(
+            candidates,
+            live_doc,
+            static_vms,
+            policy,
+            disabled_providers=disabled_providers,
+        )
         if health_probe_fn is None:
             proxy_key = load_proxy_api_key()
-        url = gateway_url or os.environ.get("GATEWAY_URL", "http://127.0.0.1:8000")
         health = run_health_check(
             raw_pairs,
             url,
@@ -786,14 +1099,19 @@ def regenerate(
         else:
             provider_down = health.get("provider_down") or set()
             excluded_map: Dict[Tuple[str, str], str] = {}
+            soft_map: Dict[Tuple[str, str], str] = {}
             for key, result in health_results.items():
                 if result.get("ok"):
                     continue
                 reason = str(result.get("reason") or "unhealthy")
                 if key[0] in provider_down:
-                    reason = f"provider down: {reason}"
-                excluded_map[key] = reason
+                    excluded_map[key] = f"provider down: {reason}"
+                elif is_soft_failure(reason):
+                    soft_map[key] = reason
+                else:
+                    excluded_map[key] = reason
             excluded_keys = set(excluded_map)
+            soft_keys = set(soft_map)
             healthy_direct = [
                 fb
                 for fb in (policy.get("direct_free_fallbacks") or [])
@@ -820,6 +1138,29 @@ def regenerate(
                 {"provider": p, "model": m, "reason": r}
                 for (p, m), r in sorted(excluded_map.items())
             ]
+            health_report["soft_failed"] = [
+                {"provider": p, "model": m, "reason": r}
+                for (p, m), r in sorted(soft_map.items())
+            ]
+            ok_results = {
+                key: result
+                for key, result in health_results.items()
+                if result.get("ok")
+            }
+            if ok_results and (
+                timing_probe_fn is not None or (health_probe_fn is None and proxy_key)
+            ):
+                task_timings = run_task_timings(
+                    ok_results,
+                    url,
+                    proxy_key,
+                    timeout=health_timeout,
+                    workers=health_workers,
+                    timing_probe_fn=timing_probe_fn,
+                )
+                health_report["timings_measured"] = len(task_timings)
+                if apply_changes and task_timings:
+                    write_task_timings_file(task_timings_path, task_timings)
 
     if health_check and not health_available:
         log_lines = [
@@ -841,6 +1182,8 @@ def regenerate(
         chat_rankings_path,
         build_policy,
         exclude_keys=excluded_keys,
+        disabled_providers=disabled_providers,
+        soft_keys=soft_keys,
     )
     if health_check:
         if health_available:
@@ -849,9 +1192,19 @@ def regenerate(
                     f"[health] exclude {entry['provider']}/{entry['model']} "
                     f"({entry['reason']})"
                 )
+            for entry in health_report["soft_failed"]:
+                log_lines.append(
+                    f"[health] soft tail {entry['provider']}/{entry['model']} "
+                    f"({entry['reason']})"
+                )
             log_lines.append(
-                "health check probed %d model(s), excluded %d unhealthy model(s) before chain selection"
-                % (health_report["checked"], len(health_report["excluded"]))
+                "health check probed %d model(s), excluded %d hard failure(s), "
+                "kept %d soft failure(s) at chain tail"
+                % (
+                    health_report["checked"],
+                    len(health_report["excluded"]),
+                    len(health_report["soft_failed"]),
+                )
             )
 
     health_changed = False
@@ -865,42 +1218,66 @@ def regenerate(
         for vm_name, cfg in (merged_doc.get("virtual_models") or {}).items():
             if vm_name in static_vms or not isinstance(cfg, dict):
                 continue
-            if vm_name != "title-fast":
-                continue
-            chain = cfg.get("fallback_chain") or []
-            before_order = [
-                (e.get("provider"), e.get("model"))
-                for e in chain
+            chain = [
+                e for e in (cfg.get("fallback_chain") or []) if isinstance(e, dict)
+            ]
+            before_order = [(e.get("provider"), e.get("model")) for e in chain]
+            live_before = [
+                (e.get("provider"), e.get("model"), bool(e.get("last_resort")))
+                for e in (
+                    ((live_doc.get("virtual_models") or {}).get(vm_name) or {}).get(
+                        "fallback_chain"
+                    )
+                    or []
+                )
                 if isinstance(e, dict)
             ]
-            # Reasoning models can return empty visible text on short title
-            # prompts; keep them out of title-fast when non-reasoning models exist.
-            non_reasoning = [
-                e
-                for e in chain
-                if not (
-                    health_results.get(
-                        chain_policy.candidate_key(e.get("provider"), e.get("model"))
-                    )
-                    or {}
-                ).get("reasoning")
+            for entry in chain:
+                key = chain_policy.candidate_key(
+                    entry.get("provider"), entry.get("model")
+                )
+                if key in soft_keys:
+                    entry["last_resort"] = True
+                else:
+                    entry.pop("last_resort", None)
+            if vm_name == "title-fast":
+                # Reasoning models can return empty visible text on short title
+                # prompts; keep them out when non-reasoning models exist.
+                non_reasoning = [
+                    e
+                    for e in chain
+                    if not (
+                        health_results.get(
+                            chain_policy.candidate_key(
+                                e.get("provider"), e.get("model")
+                            )
+                        )
+                        or {}
+                    ).get("reasoning")
+                ]
+                if non_reasoning:
+                    chain = non_reasoning
+                kept = sorted(
+                    chain,
+                    key=lambda e: _title_fast_sort_key(e, health_results, tps_map),
+                )[:15]
+                after_order = [(e.get("provider"), e.get("model")) for e in kept]
+                if after_order != before_order:
+                    health_report["order_changed"].append(vm_name)
+                log_lines.append(
+                    f"[{vm_name}] fastest-first: "
+                    + ", ".join(f"{p}/{m}" for p, m in after_order[:5])
+                    + ("..." if len(after_order) > 5 else "")
+                )
+                cfg["fallback_chain"] = _renumber_chain(kept)
+            else:
+                cfg["fallback_chain"] = _renumber_chain(chain)
+            after_state = [
+                (e.get("provider"), e.get("model"), bool(e.get("last_resort")))
+                for e in cfg["fallback_chain"]
             ]
-            if non_reasoning:
-                chain = non_reasoning
-            kept = sorted(
-                chain,
-                key=lambda e: _title_fast_sort_key(e, health_results, tps_map),
-            )[:15]
-            after_order = [(e.get("provider"), e.get("model")) for e in kept]
-            if after_order != before_order:
-                health_report["order_changed"].append(vm_name)
+            if after_state != live_before:
                 health_changed = True
-            log_lines.append(
-                f"[{vm_name}] fastest-first: "
-                + ", ".join(f"{p}/{m}" for p, m in after_order[:5])
-                + ("..." if len(after_order) > 5 else "")
-            )
-            cfg["fallback_chain"] = _renumber_chain(kept)
 
     added_per_vm = _compute_added_per_vm(live_doc, merged_doc, static_vms)
     added_total = sum(len(v) for v in added_per_vm.values())
@@ -908,11 +1285,14 @@ def regenerate(
     metadata = merged_doc.setdefault("metadata", {})
     metadata["last_regenerate_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     metadata["last_regenerate_stats"] = {
-        "db_candidates": len(candidates),
+        "db_candidates": len(db_candidates),
+        "cliproxy_candidates": len(cliproxy_candidates),
         "candidates_added": added_total,
         "vms_updated": len(added_per_vm),
         "health_checked": health_report["checked"],
         "health_excluded": len(health_report["excluded"]),
+        "health_soft_failed": len(health_report["soft_failed"]),
+        "timings_measured": health_report["timings_measured"],
     }
 
     report: Dict[str, Any] = {
@@ -933,6 +1313,7 @@ def regenerate(
             max_tps=max_tps,
             max_ttft_ms=max_ttft_ms,
             dry_run=False,
+            task_timings=task_timings,
         )
         report["total_models"] = total
         report["reordered"] = reordered
@@ -1001,8 +1382,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Local gateway base URL for health probes (default: GATEWAY_URL or http://127.0.0.1:8000)",
     )
     parser.add_argument(
-        "--health-timeout", type=float, default=12.0,
-        help="Timeout in seconds for each model health probe (default: 12)",
+        "--router-config", type=Path, default=DEFAULT_ROUTER_CONFIG,
+        help=f"Path to router_config.yaml for disabled providers and cliproxyapi URL (default: {DEFAULT_ROUTER_CONFIG})",
+    )
+    parser.add_argument(
+        "--task-timings", type=Path, default=DEFAULT_TASK_TIMINGS_PATH,
+        help=f"Path to write measured title/coding task timings (default: {DEFAULT_TASK_TIMINGS_PATH})",
+    )
+    parser.add_argument(
+        "--health-timeout", type=float, default=20.0,
+        help="Timeout in seconds for each model health probe (default: 20)",
     )
     parser.add_argument(
         "--health-workers", type=int, default=4,
@@ -1033,6 +1422,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             gateway_url=args.gateway_url,
             health_timeout=args.health_timeout,
             health_workers=args.health_workers,
+            router_config_path=args.router_config,
+            task_timings_path=args.task_timings,
         )
     except Exception as exc:  # surface as exit code, not traceback
         logger.error("regeneration failed: %r", exc)

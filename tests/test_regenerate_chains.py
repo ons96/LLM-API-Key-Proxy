@@ -93,6 +93,7 @@ class RegenerateChainsTest(unittest.TestCase):
             chat_rankings_path=f["chat_rankings"],
             telemetry_db=str(tmp / "missing-telemetry.db"),
             apply_changes=apply_changes,
+            cliproxy_models=[],
         )
         return code, report, f, before
 

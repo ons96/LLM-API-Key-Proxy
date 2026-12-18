@@ -3850,3 +3850,97 @@ providers:
     notes: 1 free model, reasoning+tools verified 2026-12-15
     free_models:
     - deepseek-v4.1-flash
+- id: cliproxyapi
+  name: CLIProxyAPI
+  base_url: http://127.0.0.1:8317/v1
+  env_var: CLIPROXYAPI_API_KEY
+  enabled: true
+  free_tier: true
+  no_api_key_required: true
+  capabilities:
+  - chat
+  - code
+  - tools
+  - function_calling
+  notes: Local CLIProxyAPI OAuth router on VPS-40 (127.0.0.1:8317). Text models only; image model gemini-3.1-flash-image is excluded. Health probe decides which models work.
+  free_models:
+  - id: gemini-3-flash
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-2.5-flash
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-2.5-flash-lite
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: claude-opus-4-6-thinking
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: claude-sonnet-4-6
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: coder-model
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-2.5-pro
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3-flash-preview
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3-pro-high
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3-pro-low
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3-pro-preview
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3.1-flash-lite-preview
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3.1-pro-high
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3.1-pro-low
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gemini-3.1-pro-preview
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true
+  - id: gpt-oss-120b-medium
+    context: 0
+    tps: 0
+    capabilities: [chat, code, tools]
+    free: true

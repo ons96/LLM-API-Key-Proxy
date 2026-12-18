@@ -74,6 +74,23 @@ providers:
     base_url: http://127.0.0.1:8317/v1
     free_tier: true
     no_api_key_required: true
+    free_tier_models:
+    - gemini-3-flash
+    - gemini-2.5-flash
+    - gemini-2.5-flash-lite
+    - claude-opus-4-6-thinking
+    - claude-sonnet-4-6
+    - coder-model
+    - gemini-2.5-pro
+    - gemini-3-flash-preview
+    - gemini-3-pro-high
+    - gemini-3-pro-low
+    - gemini-3-pro-preview
+    - gemini-3.1-flash-lite-preview
+    - gemini-3.1-pro-high
+    - gemini-3.1-pro-low
+    - gemini-3.1-pro-preview
+    - gpt-oss-120b-medium
   g4f:
     enabled: false
     env_var: G4F_API_KEY
