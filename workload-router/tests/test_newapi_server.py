@@ -552,3 +552,31 @@ def test_rate_limit_provider_error_returns_429(sidecar, monkeypatch):
     assert headers["Retry-After"] == "60"
     payload = json.loads(body)
     assert payload == {"error": "rate limited", "error_class": "rate_limit"}
+
+
+def test_phase_router_header_maps_to_route_step(sidecar):
+    server, _, calls, _ = sidecar
+    payload = json.dumps({"model": "auto",
+                          "messages": [{"role": "user", "content": "hello"}]})
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "build_iteration"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-coding"
+    assert result["step"] == "implement"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "plan"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-coding"
+    assert result["step"] == "plan"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "build_iteration",
+                                    "X-Route-Step": "chat"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-chat"
+    assert result["step"] == "chat"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "bogus"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-chat"
+    assert result["step"] == "chat"
+    assert not calls
