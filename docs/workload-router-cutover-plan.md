@@ -72,16 +72,21 @@ Gate (all must hold before Stage 2):
 
 Rollback: unset `WORKLOAD_ROUTER_DRY_RUN` and restart the gateway service.
 
-### Stage 2 - decision comparison report (planned)
+### Stage 2 - decision comparison report (complete, 2026-12-18)
 
 Aggregate the dry-run JSONL against the live chain actually used
 (`live_model` vs `tier`/`deployment`) into a prompt-free report: agreement
 rate, disagreement buckets by phase, and `no_eligible_deployment` share.
 
-Gate: disagreement is explained (catalog gap vs classification gap) and the
-report shows no routing defect in the shadow decisions themselves.
+Report: `docs/workload-router-stage2-report-20261218.md` (5,875 dry-run
+records; 914/2,127 declared-intent alias agreement; `no_eligible_deployment`
+0.5%). Gate met: disagreement is explained by prompt classification and all
+`why` values are in the expected set.
 
 ### Stage 3 - opt-in routing for one alias (planned, code required)
+
+> Superseded for production routing by the sidecar work order in #1344;
+> the in-process gateway shadow stays frozen per the 2026-11-22 decision.
 
 Add `WORKLOAD_ROUTER_MODE=opt-in` plus `WORKLOAD_ROUTER_ALLOWLIST`, route only
 listed aliases through the workload-router executor, keep everything else on
