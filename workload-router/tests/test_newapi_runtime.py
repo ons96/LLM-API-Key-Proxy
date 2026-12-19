@@ -260,3 +260,53 @@ def test_upstream_failure_cooldowns_keep_their_error_class(runtime, monkeypatch)
     with pytest.raises(ProviderError) as caught:
         runtime.complete(request())
     assert caught.value.error_class == "upstream_failure"
+
+
+def test_semantic_failure_escalates_next_request_without_cooldown(runtime, monkeypatch):
+    calls = []
+    install(runtime, monkeypatch, {
+        "sc.a": ProviderCompletion({"content": "wrong"}, "stop"),
+        "sc.b": ProviderCompletion({"content": "ok"}, "stop"),
+    }, calls)
+    first = runtime.complete(request())
+    assert first.route.route_id == "a"
+    identity = rows(runtime)[0]["id"]
+    runtime.ledger.grade_attempt(identity, False, "fail_test", 1200)
+    assert runtime.ledger.outcomes()["semantic_failure"] == 1
+    # A failing test is not an outage: the provider is not cooled.
+    assert runtime.ledger.capacity(route(), 1, 1).feasible
+    assert runtime.ledger.db.execute("SELECT COUNT(*) FROM cooldowns").fetchone()[0] == 0
+    # The graded failure lowers route a's evidence, so the next request
+    # escalates to the other route instead of retrying it.
+    second = runtime.complete(request())
+    assert second.route.route_id == "b"
+
+
+def test_operational_timeout_cools_provider_and_records_failure(runtime, monkeypatch):
+    install(runtime, monkeypatch, {
+        "sc.a": ProviderError("slow", error_class="timeout"),
+        "sc.b": ProviderError("slow", error_class="timeout"),
+    }, [])
+    with pytest.raises(ProviderError) as caught:
+        runtime.complete(request())
+    assert caught.value.error_class == "timeout"
+    assert runtime.ledger.outcomes()["operational_failure"] == 2
+    cooled = runtime.ledger.db.execute("SELECT error_class FROM cooldowns").fetchall()
+    assert [row["error_class"] for row in cooled] == ["timeout", "timeout"]
+    assert not runtime.ledger.capacity(route(), 1, 1).feasible
+
+
+def test_streamed_success_settles_once_with_actual_usage(runtime, monkeypatch):
+    values = [event({"content": "ok"}),
+              event(usage={"prompt_tokens": 10, "completion_tokens": 5}), "[DONE]"]
+    source = Source(values)
+    install(runtime, monkeypatch, {"sc.a": source}, [])
+    stream = runtime.open_stream(request(stream=True))
+    assert list(stream) == values
+    stream.close()
+    stream.close()
+    settled = rows(runtime)
+    assert len(settled) == 1
+    assert settled[0]["status"] == "success" and settled[0]["usage_estimated"] == 0
+    assert settled[0]["input_tokens"] == 10 and settled[0]["output_tokens"] == 5
+    assert runtime.ledger.outcomes()["unclassified"] == 1

@@ -2185,3 +2185,23 @@ because it would serve private aliases without the strict-config audit.
   with the coding/agentic index as corroboration where a model has one. The
   coding index alone would leave most of a wide catalog without a prior.
 - No code or test change in this step; VPS 40 was not modified.
+
+## Semantic vs operational outcomes - 2026-12-19
+
+- Added outcome-class mapping over `routing_decisions` (task-board #1486):
+  graded `fail_build`/`fail_lint`/`fail_test`/`fail_scope`/`fail_tamper` verdicts
+  are `semantic_failure`; a failed provider attempt or oracle `timeout` is
+  `operational_failure`; only a graded `pass` is `success`. A clean HTTP 200
+  with no verdict, or `unknown`, stays `unclassified`.
+- `QuotaLedger.outcomes()` returns the counts and
+  `/v1/router/diagnostics["outcomes"]` exposes them. No new client payload, no
+  prompt or message columns, and no change to the OpenCode plugin were needed.
+- Proved in provider-free tests: a `fail_test` verdict lowers route evidence and
+  sends the next request to another route without a cooldown; a timeout records
+  `failure`/`timeout` and cools the route; a streamed success settles exactly
+  once with actual usage. Schema assertions check no prompt-like column exists.
+- Scope note: the issue body's `{deployment, outcome}` POST does not match the
+  canonical sidecar (`/v1/router/outcome` accepts only `{attempt_id, verdict,
+  grade, duration_ms}`), and OpenCode's `tool.execute.after` cannot read
+  response headers. This implements option (b) from the 2026-12-15 scope note.
+- No VPS deploy, service restart, or credential access.
