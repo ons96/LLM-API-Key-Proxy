@@ -167,6 +167,7 @@ class Route:
     cache_ttl_seconds: float = 600.0
     prefill_ms_per_token: float = 0.015
     handoff_ms: float = 25.0
+    min_interval_seconds: float = 0.0
     profiles: tuple[str, ...] = ("auto-coding", "auto-chat")
     limits: dict[str, float] = field(default_factory=dict)
     provider_limits: dict[str, float] = field(default_factory=dict)
@@ -197,7 +198,7 @@ class Route:
                      "daily_budget", "monthly_budget"):
             if getattr(self, name) is not None:
                 nonnegative(getattr(self, name), name)
-        for name in ("shadow_price", "latency_ms", "prior_success", "prior_failure", "cache_ttl_seconds", "prefill_ms_per_token", "handoff_ms"):
+        for name in ("shadow_price", "latency_ms", "prior_success", "prior_failure", "cache_ttl_seconds", "prefill_ms_per_token", "handoff_ms", "min_interval_seconds"):
             nonnegative(getattr(self, name), name)
         if not self.prior_success or not self.prior_failure:
             raise ValueError("Beta priors must be positive")
@@ -407,6 +408,16 @@ class QuotaLedger:
         ).fetchone()[0]
         if until is not None and until > now:
             return Capacity(False, "cooldown", retry_after=until - now)
+        if route.min_interval_seconds:
+            last = self.db.execute(
+                """SELECT MAX(created_at) FROM routing_decisions
+                   WHERE provider_id=? AND model_id=? AND key_id=?
+                   AND status IN ('reserved', 'started', 'success', 'failure')""",
+                (route.provider_id, route.model_id, route.key_id),
+            ).fetchone()[0]
+            if last is not None and now < last + route.min_interval_seconds:
+                return Capacity(False, "min_interval",
+                                retry_after=last + route.min_interval_seconds - now)
         amounts = self._amounts(route, input_tokens, output_tokens)
         if not math.isfinite(amounts["credits"]):
             return Capacity(False, "unknown_pricing")

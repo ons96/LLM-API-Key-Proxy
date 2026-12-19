@@ -211,3 +211,33 @@ def test_free_only_audit_reports_priced_routes_instead_of_raising():
                                                "priced_routes": ["paid"], "excluded": 1}
     assert free_only_audit([free, priced], False) == {"free_only": False,
                                                       "priced_routes": [], "excluded": 0}
+
+
+def test_profile_specialist_routes_are_chosen_before_shared_fallback():
+    ledger = QuotaLedger()
+    code = route(route_id="code", alias="sc.code", channel_id=1,
+                 provider_id="p1", model_id="m1", key_id="k1",
+                 quota_type="unlimited", limits={}, latency_ms=1000,
+                 profiles=("auto-coding",))
+    chat = route(route_id="chat", alias="sc.chat", channel_id=2,
+                 provider_id="p2", model_id="m2", key_id="k2",
+                 quota_type="unlimited", limits={}, latency_ms=1000,
+                 profiles=("auto-chat",))
+    shared = route(route_id="shared", alias="sc.shared", channel_id=3,
+                   provider_id="p3", model_id="m3", key_id="k3",
+                   quota_type="unlimited", limits={}, latency_ms=1,
+                   profiles=("auto-coding", "auto-chat"))
+    for candidate in (code, chat, shared):
+        ledger.configure(candidate)
+    code_work = Work("auto-coding", "implement", 10, 10)
+    chat_work = Work("auto-chat", "chat", 10, 10)
+    for seed in range(20):
+        assert rank_routes([code, chat, shared], code_work, ledger,
+                           rng=random.Random(seed))[0].route.route_id == "code"
+        assert rank_routes([code, chat, shared], chat_work, ledger,
+                           rng=random.Random(seed))[0].route.route_id == "chat"
+    assert rank_routes([code, chat, shared], code_work, ledger,
+                       explore=False)[0].route.route_id == "code"
+    ledger.cooldown(code, "rate_limit")
+    assert rank_routes([code, chat, shared], code_work, ledger,
+                       explore=False)[0].route.route_id == "shared"

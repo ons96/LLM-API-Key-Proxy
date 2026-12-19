@@ -201,15 +201,22 @@ def rank_routes(routes: list[Route], work: Work, ledger: QuotaLedger, *,
         return sorted(scored, key=lambda item: (item.score, item.route.route_id))
     ordered = sorted((item for item in scored if math.isfinite(item.score)),
                      key=lambda item: (item.score, item.route.route_id))
-    if explore and len(ordered) > 1:
-        generator = rng or random
-        value = time_value_for(weights, work.profile)
+    if ordered:
+        # A route that serves only this profile is the specialist; routes that
+        # serve both profiles stay behind it as fallback.
+        specialists = [item for item in ordered
+                       if set(item.route.profiles) == {work.profile}]
+        pool = specialists or ordered
+        winner = pool[0]
+        if explore and len(pool) > 1:
+            generator = rng or random
+            value = time_value_for(weights, work.profile)
 
-        def sampled(item: Scored) -> float:
-            success = max(1e-9, generator.betavariate(item.alpha, item.beta))
-            return (item.effective_money + item.seconds * value + (1 - success) * weights.escalation_cost) / success
+            def sampled(item: Scored) -> float:
+                success = max(1e-9, generator.betavariate(item.alpha, item.beta))
+                return (item.effective_money + item.seconds * value + (1 - success) * weights.escalation_cost) / success
 
-        winner = min(ordered[:weights.top_n], key=sampled)
+            winner = min(pool[:weights.top_n], key=sampled)
         ordered.remove(winner)
         ordered.insert(0, winner)
     return ordered
