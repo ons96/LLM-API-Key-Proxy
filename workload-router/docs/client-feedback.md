@@ -111,6 +111,18 @@ This utility does not trigger semantic escalation, reconfigure models, change
 routing policy, or enable live learning. Those depend on trustworthy client
 feedback and separate rollout gates.
 
+## Semantic vs operational outcomes
+
+The ledger derives outcome classes from `routing_decisions`, so no new client
+payload is needed. A graded `fail_build`, `fail_lint`, `fail_test`, `fail_scope`
+or `fail_tamper` verdict is `semantic_failure`: it lowers that route's evidence
+but does not cool the provider. A provider failure or an oracle `timeout` is
+`operational_failure` and follows the normal cooldown path. A clean 200 with no
+verdict (or `unknown`) stays `unclassified`, because dispatch is not
+correctness. `QuotaLedger.outcomes()` and `/v1/router/diagnostics["outcomes"]`
+return these counts. The schema stores only bounded verdict and error class
+values, never prompt or message text.
+
 ## Provider-free acceptance check
 
 ```sh

@@ -396,3 +396,64 @@ def test_ledger_migrates_to_the_cost_vector_columns(tmp_path):
     columns = {row[1] for row in reopened.db.execute("PRAGMA table_info(routing_decisions)")}
     assert {"verdict", "cost_money", "cost_opportunity", "elapsed_s"} <= columns
     reopened.close()
+
+
+def test_outcome_classes_map_graded_verdicts_and_operational_failures():
+    from quota_ledger import OUTCOME_CLASSES, outcome_class
+
+    assert set(OUTCOME_CLASSES) == {"success", "semantic_failure",
+                                    "operational_failure", "unclassified"}
+    for verdict in ("fail_build", "fail_lint", "fail_test", "fail_scope", "fail_tamper"):
+        assert outcome_class("success", verdict) == "semantic_failure"
+    assert outcome_class("success", "timeout") == "operational_failure"
+    assert outcome_class("failure", None) == "operational_failure"
+    assert outcome_class("failure", "timeout") == "operational_failure"
+    assert outcome_class("success", "pass") == "success"
+    # A clean 200 with no verdict or an explicit unknown is not correctness.
+    assert outcome_class("success", None) == "unclassified"
+    assert outcome_class("success", "unknown") == "unclassified"
+
+    ledger = QuotaLedger()
+    candidate = route(limits={"rpm": 100, "rpd": 100, "tpm": 100000, "tpd": 100000})
+    ledger.configure(candidate)
+    now = 1000
+
+    def attempt(verdict=None, *, success=True, error_class=None):
+        nonlocal now
+        identity = reserve(ledger, candidate, now=now)
+        ledger.start(identity, now=now)
+        ledger.finish(identity, candidate, success=success, latency_ms=5,
+                      error_class=error_class, now=now + 1)
+        if verdict is not None:
+            ledger.grade_attempt(identity, verdict == "pass", verdict)
+        now += 10
+        return identity
+
+    attempt()
+    attempt("pass")
+    attempt("fail_test")
+    attempt("fail_build")
+    attempt(success=False, error_class="timeout")
+    expected = {"success": 1, "semantic_failure": 2,
+                "operational_failure": 1, "unclassified": 1}
+    assert ledger.outcomes() == expected
+    assert ledger.diagnostics()["outcomes"] == expected
+    # A semantic failure is not an outage: nothing was cooled.
+    assert ledger.db.execute("SELECT COUNT(*) FROM cooldowns").fetchone()[0] == 0
+    ledger.close()
+
+
+def test_routing_decisions_schema_stores_no_prompt_content():
+    ledger = QuotaLedger()
+    forbidden = {"prompt", "prompts", "message", "messages", "content", "body",
+                 "request", "response", "output", "text", "args", "arguments",
+                 "headers"}
+    objects = ledger.db.execute(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+    assert objects
+    columns = set()
+    for (name,) in objects:
+        columns.update(row[1].lower()
+                       for row in ledger.db.execute(f"PRAGMA table_info({name})"))
+    assert columns.isdisjoint(forbidden)
+    ledger.close()
