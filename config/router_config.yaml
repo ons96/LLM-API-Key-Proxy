@@ -241,8 +241,8 @@ providers:
     - mimo-v2-pro
     - mimo-v2-omni
     _dead: true
-    _dead_reason: Railway app down — all routes return 404 JSON status page (audit
-      2026-07-03). Not recoverable.
+    _dead_reason: "Railway app down \u2014 all routes return 404 JSON status page\
+      \ (audit 2026-07-03). Not recoverable."
   brave_search:
     enabled: true
     env_var: BRAVE_API_KEY
@@ -468,8 +468,8 @@ providers:
     free_tier_models:
     - auto
     _dead: true
-    _dead_reason: No OpenAI-compat API at base_url — all /v1 routes 404 (nginx), root
-      200 only (audit 2026-07-03). Base URL wrong or API removed.
+    _dead_reason: "No OpenAI-compat API at base_url \u2014 all /v1 routes 404 (nginx),\
+      \ root 200 only (audit 2026-07-03). Base URL wrong or API removed."
   xinjianya:
     enabled: false
     env_var: XINJIANYA_API_KEY
@@ -487,8 +487,8 @@ providers:
     - moonshotai/kimi-k2.5
     - minimaxai/minimax-m2.5
     _dead: true
-    _dead_reason: DNS fail — Name or service not known (audit 2026-07-03). Domain
-      dead.
+    _dead_reason: "DNS fail \u2014 Name or service not known (audit 2026-07-03). Domain\
+      \ dead."
   blaze-free:
     enabled: true
     env_var: BLAZE_FREE_API_KEY
@@ -827,6 +827,33 @@ providers:
     - free-nemotron
     - free-glm-air
     - free-step-flash
+  grexlabs:
+    enabled: true
+    env_var: null
+    base_url: https://www.grexlabs.in/api/v1
+    free_tier: true
+    free_tier_models:
+    - auto:free
+    - deepseek/deepseek-v4:free
+    - nvidia/nemotron-3-ultra-550b:free
+    - meta/llama-3.2-3b:free
+    - google/gemma-3-4b:free
+    - meta/llama-3-70b:free
+    - mistralai/mistral-small-2409:free
+    - meta/llama-4-maverick:free
+    - moonshotai/kimi-k4:free
+    - zhipu/glm-5.3:free
+    - deepseek/deepseek-r2:free
+    - nvidia/nemotron-3-ultra-550b-a55b:free
+    - baidu/ernie-5.5-flash-preview:free
+    - nvidia/nemotron-3.5-super-vl:free
+    - nvidia/nemotron-3.5-lightning:free
+    - particle-ai/particle-1:free
+    - inclusionai/ling-3.2-flash:free
+    - recursive/flint-v1.0:free
+    - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+    - google/gemma-4-31b-it:free
+    - google/gemma-4-26b-a4b-it:free
 search:
   default_enabled: true
   max_additional_searches: 2
