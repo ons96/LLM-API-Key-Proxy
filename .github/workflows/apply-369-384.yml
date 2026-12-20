@@ -1,0 +1,26 @@
+name: Apply 369-384 patch
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - fix.patch
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+      - name: Apply patch and push
+        run: |
+          git apply --index fix.patch
+          git rm -q fix.patch .github/workflows/apply-369-384.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix(retry,quota): stream chain retry, per-attempt reservation, token settle and cooldown (#385, #374, #375, #384)"
+          git push origin HEAD:${{ github.head_ref }}
