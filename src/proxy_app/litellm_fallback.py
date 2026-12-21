@@ -39,6 +39,9 @@ def build_litellm_fallback_kwargs(
         "model": model,
         "api_key": api_key if api_key else "EMPTY",
         "custom_llm_provider": "openai",
+        # #384: the router owns retries. LiteLLM's own retries would be
+        # invisible to the router's budget, cooldowns and quota accounting.
+        "num_retries": 0,
     }
     # Telemetry attribution (#1443): record the real gateway provider;
     # custom_llm_provider is only the litellm transport label.
