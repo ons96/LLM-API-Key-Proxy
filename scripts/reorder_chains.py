@@ -1058,6 +1058,33 @@ def order_chain_by_measured_time(
     return new_chain, reasons, True
 
 
+def prune_backups(config_path: Path, keep: int = 10) -> int:
+    """Keep only the newest ``keep`` virtual_models backups next to config (#1564)."""
+    try:
+        keep = int(os.environ.get("REORDER_BACKUP_KEEP", keep))
+    except (TypeError, ValueError):
+        keep = 10
+    keep = max(1, keep)
+    try:
+        backups = sorted(
+            config_path.parent.glob(f"{config_path.name}.bak*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return 0
+    removed = 0
+    for old in backups[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        logger.info("pruned %d old chain backup(s), kept newest %d", removed, keep)
+    return removed
+
+
 def reorder_config(
     config_path: Path,
     telemetry_db: str,
@@ -1325,6 +1352,7 @@ def reorder_config(
         backup_path = config_path.with_suffix(f".yaml.bak-{int(time.time())}")
         shutil.copy2(config_path, backup_path)
         logger.info("backed up %s -> %s", config_path, backup_path)
+        prune_backups(config_path)
         with config_path.open("w") as f:
             yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
         log_lines.insert(1, f"REWROTE {config_path} (backup: {backup_path.name})")

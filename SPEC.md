@@ -76,7 +76,7 @@ The core request path. Entry: `POST /v1/chat/completions` at `src/proxy_app/main
 
 Virtual models are aliases that resolve to ordered fallback chains of concrete (provider, model) pairs. Config: `config/virtual_models.yaml`.
 
-**Chain generation:** `scripts/generate_virtual_models.py` (the builder, #341 rebalanced weights). **Runtime reorder:** `scripts/reorder_chains.py --use-u-formula` (telemetry-driven, delegates to `rank_models.py`).
+**Chain generation:** `scripts/generate_virtual_models.py` (the builder, #341 rebalanced weights). **Runtime reorder (current, #1543/#1564):** `scripts/reorder_chains.py` without `--use-u-formula`. Both the 30-min `reorder-chains` timer and the 6-hour `regenerate-chains` cycle use the same measured-time orderer: quality band first (`model_rankings.yaml` quality score), then measured task/response time (`task_ms`, median, p90), with TPS as last tiebreak. Free-tier baseline and `dead_providers.yaml` policy still apply; `chain_pins.yaml` pins only force explicit emergency heads.
 
 | VM | Status | Weights (agentic/tps/other) | SWE-bench floor |
 |---|---|---|---|
@@ -99,7 +99,11 @@ Virtual models are aliases that resolve to ordered fallback chains of concrete (
 
 **Chain-gen weights:** `scripts/generate_virtual_models.py:30-78` `WEIGHTS` dict (hardcoded per VM type, rebalanced #341). `calculate_score(model, weights)` (line 140): log2 TPS scaling, arena_elo normalize (1200-1500), benchmarks /100. `generate_fallback_chain()` (line 278): filters by min thresholds, scores, sorts desc, dedups, caps at max_models.
 
-**U-formula reorder:** `scripts/rank_models.py` + `scripts/unified_ranking.py` `rank_candidates()` -- elite mode 0.75/0.20/0.05 (closest to 80/15/5), smart 0.65/0.25/0.10, fast 0.60/0.30/0.10.
+**U-formula (legacy, off for ordering):** `scripts/rank_models.py` still supports `reorder_chains.py --use-u-formula` for comparison only. It is not scheduled (dropped for new-api on 2026-12-01 because speed dominates and it ignores context/quota/cache; removed from the gateway timer by #1564).
+
+**Runtime request-time selector (#480/#1564):** `src/proxy_app/routing/chain_selector.py` filters candidates by capability and tier quality floor, puts pins first, then sorts by predicted E[time] when prediction confidence is >= 0.7. Cache-affinity guardrails: a warm prompt cache (`prefix_cache_state`, 300s TTL) can keep the same model only if that model is eligible for the request, the prompt is at least `CACHE_MIN_INPUT_TOKENS` (default 1024 tokens), and (with confident telemetry) its predicted time is within `CACHE_TIME_MARGIN` (default 0.15) of the fastest eligible model. Short prompts ignore cache. Sticky sessions stay escalate-only with a 600s TTL. Cache hits log `cache_hit ... ratio=... est_saved_ms=...` from telemetry.
+
+**Chain backups:** `reorder_chains.prune_backups` keeps the newest 10 `virtual_models.yaml.bak*` files (`REORDER_BACKUP_KEEP`); both timers prune after writing.
 
 ### Scoring Detail (from former DESIGN.md)
 
