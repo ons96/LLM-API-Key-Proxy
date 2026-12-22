@@ -32,7 +32,7 @@ LLM-API-Key-Proxy/
 │   ├── providers_database.yaml   # Provider catalog (~64K)
 │   ├── cooldown_policy.yaml      # Wait-vs-fallback per provider
 │   ├── concurrency_policy.yaml    # Per-(provider,model) slot limits
-│   ├── scoring_config.yaml       # U-formula weights
+│   ├── scoring_config.yaml       # legacy U-formula weights (not used for chain ordering)
 │   └── tier_config.yaml          # Model tier definitions
 ├── src/
 │   ├── proxy_app/       # Main gateway (~16K lines)
@@ -50,7 +50,7 @@ LLM-API-Key-Proxy/
 │       ├── provider_status_tracker.py # SQLite health probes (984 lines)
 │       ├── error_handler.py        # Error handling (974 lines)
 │       ├── dynamic_chain.py        # Telemetry-driven re-ranker (387 lines)
-│       ├── scoring_engine.py       # U-formula scoring (392 lines)
+│       ├── scoring_engine.py       # legacy U-formula scoring (392 lines)
 │       ├── distributed_gate.py      # Cross-process cooldown (382 lines)
 │       ├── cost_efficiency.py       # Cost archetype routing (300 lines)
 │       └── providers/               # 33 provider adapters (antigravity, gemini_cli, g4f, etc.)
@@ -73,13 +73,13 @@ LLM-API-Key-Proxy/
 | Health probes | `src/rotator_library/provider_status_tracker.py` | SQLite-persisted provider health |
 | Cooldown policy | `config/cooldown_policy.yaml` | Wait-vs-fallback (e.g. anthropic waits 300s on 429 for cache) |
 | Concurrency gating | `config/concurrency_policy.yaml` + `distributed_gate.py` | Per-(provider,model) slots |
-| Scoring config | `config/scoring_config.yaml` | U-formula weights |
+| Scoring config | `config/scoring_config.yaml` | legacy U-formula weights (not used for ordering) |
 | API key auth | `src/proxy_app/` | Search for `verify_api_key` |
 | TUI launcher | `src/proxy_app/launcher_tui.py` | Interactive launcher |
 
 ## KEY CONCEPTS
 
-### Virtual Models (17 total, chains are telemetry-reordered via `reorder_chains.py`)
+### Virtual Models (chains are reordered by quality tier then measured time)
 
 Current chains (refreshed periodically by VPS cron):
 - **coding-elite**: glm-5.2 -> gpt-5.5-mini -> qwen3.7-plus -> gemini-3.5-flash
@@ -213,6 +213,7 @@ sudo systemctl restart llm-gateway
 - **VPS restart:** Gateway is systemd-managed (`sudo systemctl restart llm-gateway`), NOT nohup+pkill. MemoryMax=400M on VPS-40.
 - **Telemetry tmpfs:** `/dev/shm/telemetry.db` is wiped on machine reboot. Set `TELEMETRY_DB_FALLBACK` to survive (#354).
 - **G4F models:** Some complex IDs don't work (stick to simple names like `g4f/gpt-4`)
-- **Virtual chains are dynamic:** `reorder_chains.py` rewrites `virtual_models.yaml` from telemetry every 30min on VPS-40. Don't hand-edit chains expecting persistence.
+- **Virtual chains are dynamic:** `reorder_chains.py` rewrites `virtual_models.yaml` every 30min on VPS-40, and `regenerate_chains.py` every 6h. Both use the same rule: quality band, then measured task/response time, TPS tiebreak. Don't hand-edit chains expecting persistence.
+- **Chain ordering (#1564):** `--use-u-formula` is legacy and unscheduled; `chain_pins.yaml` is emergency override only. Request-time selection filters by capability + tier floor, then predicted E[time] (confidence >= 0.7). Cache affinity keeps a warm model only if it is eligible, prompt >= `CACHE_MIN_INPUT_TOKENS` (default 1024), and within `CACHE_TIME_MARGIN` (default 0.15) of the fastest eligible model; sticky sessions are escalate-only, 600s TTL. Backups are pruned to newest 10.
 - **Dynamic chain is opt-in:** `USE_DYNAMIC_CHAIN=1` must be set or the static chain from `virtual_models.yaml` is used as-is.
 - **Cooldown policy is per-provider:** `cooldown_policy.yaml` decides wait-vs-switch (e.g. anthropic/openai wait on 429 for cache; default switches immediately).

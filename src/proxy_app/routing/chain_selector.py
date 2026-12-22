@@ -18,6 +18,7 @@ Inert module: wired into USE_DYNAMIC_CHAIN middleware by #481.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,10 @@ CONFIDENT_CONFIDENCE = 0.7
 # Session stickiness TTL + cap (escalate-only, #465).
 STICKY_TTL_S = 600.0
 STICKY_MAX_ENTRIES = 512
+# Cache-affinity guardrails (#1564): warm cache may keep the same model
+# only for long prompts and only within this predicted-time margin.
+CACHE_MIN_INPUT_TOKENS = int(os.environ.get("CACHE_MIN_INPUT_TOKENS", "1024"))
+CACHE_TIME_MARGIN = float(os.environ.get("CACHE_TIME_MARGIN", "0.15"))
 
 # Capability keywords found in providers_database.yaml / override files.
 _TOOL_KEYWORDS = ("tools", "tool", "function_calling", "functions")
@@ -86,6 +91,7 @@ class SelectResult:
     escalation: List[ChainCandidate] = field(default_factory=list)
     static_fallback: bool = False
     header: str = ""
+    cache_decision: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +246,7 @@ class ChainSelector:
         tier: Tier,
         candidates: Sequence[Dict],
         session_key: Optional[str] = None,
+        warm_cache: Optional[Tuple[str, str]] = None,
         output_tokens: int = 200,
         now: Optional[float] = None,
     ) -> SelectResult:
@@ -340,6 +347,12 @@ class ChainSelector:
             result.static_fallback = True
             pool_candidates.sort(key=lambda c: c.priority)
 
+        # 4b. Cache-affinity guard (#1564): never let a warm cache downgrade
+        # below the capability/tier floor; short prompts ignore cache.
+        result.cache_decision = self._apply_cache_affinity(
+            pool_candidates, warm_cache, features.estimated_input_tokens, confident
+        )
+
         # 6. Escalation pool: tier-floor-above candidates, E[time]-sorted.
         escalation = [
             ChainCandidate(
@@ -377,6 +390,54 @@ class ChainSelector:
         result.chain = pinned + pool_candidates
         result.escalation = escalation
         return result
+
+    def _apply_cache_affinity(
+        self,
+        pool: List[ChainCandidate],
+        warm_cache: Optional[Tuple[str, str]],
+        estimated_input_tokens: int,
+        confident: bool,
+    ) -> str:
+        """Keep a warm-cache model only when it is eligible and fast enough."""
+        if not warm_cache:
+            return ""
+        warm_provider, warm_model = warm_cache
+        warm_idx = next(
+            (
+                i
+                for i, cand in enumerate(pool)
+                if cand.provider == warm_provider and cand.model == warm_model
+            ),
+            None,
+        )
+        if warm_idx is None:
+            return "ignored-ineligible"
+        if estimated_input_tokens < CACHE_MIN_INPUT_TOKENS:
+            return "ignored-short"
+        if confident and warm_idx > 0:
+            warm_e = pool[warm_idx].e_time_ms
+            best_e = pool[0].e_time_ms
+            if (
+                warm_e is not None
+                and best_e is not None
+                and warm_e > best_e * (1.0 + CACHE_TIME_MARGIN)
+            ):
+                return "switched"
+        if warm_idx > 0:
+            pool.insert(0, pool.pop(warm_idx))
+        kept = pool[0]
+        pool[0] = ChainCandidate(
+            provider=kept.provider,
+            model=kept.model,
+            priority=kept.priority,
+            capabilities=kept.capabilities,
+            score=kept.score,
+            e_time_ms=kept.e_time_ms,
+            confidence=kept.confidence,
+            source=kept.source,
+            reason="cache-warm",
+        )
+        return "warm-kept"
 
     # -- filtering helpers -------------------------------------------------
 

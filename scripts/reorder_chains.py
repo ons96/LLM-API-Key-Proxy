@@ -44,8 +44,10 @@ Refs: task-board #195, #194. Depends on #196 (PenaltyStore), #163 (telemetry).
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -104,6 +106,12 @@ DEFAULT_MIN_SAMPLES = int(os.environ.get("REORDER_MIN_SAMPLES", "5"))
 DEFAULT_MAX_TPS = float(os.environ.get("REORDER_MAX_TPS", "3000"))
 DEFAULT_MAX_TTFT_MS = float(os.environ.get("REORDER_MAX_TTFT_MS", "30000"))
 STATIC_VIRTUAL_MODELS_PATH = _REPO_ROOT / "config" / "static_virtual_models.yaml"
+DEFAULT_TASK_TIMINGS_PATH = Path(
+    os.environ.get(
+        "CHAIN_PROBE_TIMINGS_PATH",
+        str(_REPO_ROOT / "data" / "chain_probe_timings.json"),
+    )
+)
 
 # ---------------------------------------------------------------------------
 # Health-probe classification (task-board #484).
@@ -306,6 +314,10 @@ class TelemetryStat:
     avg_tps: float
     avg_ttft_ms: float
     avg_cached_tokens: float = 0.0  # Phase 2.A prompt-cache affinity signal
+    median_total_ms: float = 0.0
+    p90_total_ms: float = 0.0
+    title_ms: float = 0.0
+    coding_ms: float = 0.0
 
 
 @dataclass
@@ -323,10 +335,49 @@ class ChainEntry:
 # ---------------------------------------------------------------------------
 
 
+def _percentile(values: List[float], quantile: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    pos = quantile * (len(ordered) - 1)
+    low = int(pos)
+    high = min(len(ordered) - 1, low + 1)
+    frac = pos - low
+    return float(ordered[low] * (1.0 - frac) + ordered[high] * frac)
+
+
+def load_task_timings(
+    path: Optional[Path] = None,
+) -> Dict[Tuple[str, str], Dict[str, Optional[float]]]:
+    """Read per-model title/coding probe timings written by regenerate_chains."""
+    target = Path(path) if path else DEFAULT_TASK_TIMINGS_PATH
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text())
+    except (OSError, ValueError):
+        return {}
+    out: Dict[Tuple[str, str], Dict[str, Optional[float]]] = {}
+    for raw_key, row in (data.get("models") or {}).items():
+        if not isinstance(row, dict) or "/" not in str(raw_key):
+            continue
+        provider, model = str(raw_key).split("/", 1)
+        out[(provider, model)] = {
+            "title_ms": row.get("title_ms"),
+            "coding_ms": row.get("coding_ms"),
+        }
+    logger.info("loaded %d task timing rows from %s", len(out), target)
+    return out
+
+
 def load_telemetry(
     db_path: str,
     window_h: int = DEFAULT_WINDOW_H,
     min_samples: int = DEFAULT_MIN_SAMPLES,
+    task_timings: Optional[Dict[Tuple[str, str], Dict[str, Optional[float]]]] = None,
+    task_timings_path: Optional[Path] = None,
 ) -> Dict[Tuple[str, str], TelemetryStat]:
     """Read `llm_events` table, aggregate per (provider, model) over window.
 
@@ -422,6 +473,62 @@ def load_telemetry(
                 avg_cached_tokens=float(row["avg_cached_tokens"] or 0.0),
             )
             stats[(stat.provider, stat.model)] = stat
+        if "total_ms" in cols:
+            p_expr = (
+                "COALESCE(NULLIF(concrete_provider, ''), provider)"
+                if has_concrete
+                else "provider"
+            )
+            m_expr = (
+                "COALESCE(NULLIF(concrete_model, ''), model)"
+                if has_concrete
+                else "model"
+            )
+            cur = conn.execute(
+                f"""
+                SELECT {p_expr} AS provider, {m_expr} AS model, total_ms
+                FROM llm_events
+                WHERE ts_start >= ?
+                  AND provider IS NOT NULL
+                  AND model IS NOT NULL
+                  AND total_ms IS NOT NULL
+                  AND total_ms > 0
+                  AND {SUCCESS_STATUS_SQL}
+                  {PROBE_EXCLUDE_SQL}
+                """,
+                (cutoff,),
+            )
+            totals: Dict[Tuple[str, str], List[float]] = {}
+            for row in cur.fetchall():
+                totals.setdefault((row["provider"], row["model"]), []).append(
+                    float(row["total_ms"])
+                )
+            for key, values in totals.items():
+                stat = stats.get(key)
+                if stat and values:
+                    stat.median_total_ms = _percentile(values, 0.5)
+                    stat.p90_total_ms = _percentile(values, 0.9)
+        timing_map = (
+            task_timings
+            if task_timings is not None
+            else load_task_timings(task_timings_path or DEFAULT_TASK_TIMINGS_PATH)
+        )
+        for key, stat in stats.items():
+            row = timing_map.get(key) if timing_map else None
+            if not row:
+                continue
+            try:
+                title = float(row.get("title_ms") or 0)
+            except (TypeError, ValueError):
+                title = 0.0
+            try:
+                coding = float(row.get("coding_ms") or 0)
+            except (TypeError, ValueError):
+                coding = 0.0
+            stat.title_ms = title
+            stat.coding_ms = coding
+            if title > 0 or coding > 0:
+                stat.samples = max(stat.samples, 1)
         logger.info(
             "loaded %d (provider, model) stats from %s (window=%dh, min_samples=%d)",
             len(stats),
@@ -504,6 +611,42 @@ def load_quality_scores(rankings_path: Optional[Path] = None) -> Dict[str, float
             scores[mid] = max(0.0, min(1.0, float(comp) / 100.0))
     logger.info("loaded %d quality scores from %s", len(scores), path)
     return scores
+
+
+def _normalize_model_name(value: str) -> str:
+    """Lowercase and unify separators so gemini-2.5-flash == gemini-2-5-flash."""
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+
+
+def lookup_quality_score(
+    quality_scores: Optional[Dict[str, float]], provider: str, model: str
+) -> float:
+    """Match a chain entry to a rankings row across naming schemes.
+
+    Rankings use vendor/model with hyphenated versions (google/gemini-2-5-flash)
+    while chains use provider/model with dots (cliproxyapi/gemini-2.5-flash).
+    Tries exact provider/model, exact model id, provider/bare, bare, then a
+    normalized bare-model match. Returns 0.0 when no ranking row matches.
+    """
+    if not quality_scores:
+        return 0.0
+    provider = str(provider or "")
+    model = str(model or "")
+    bare = model.rsplit("/", 1)[-1]
+    for key in (f"{provider}/{model}", model, f"{provider}/{bare}", bare):
+        if key in quality_scores:
+            return float(quality_scores[key])
+    target = _normalize_model_name(bare)
+    if not target:
+        return 0.0
+    best = 0.0
+    found = False
+    for ranking_id, score in quality_scores.items():
+        ranking_bare = str(ranking_id).rsplit("/", 1)[-1]
+        if _normalize_model_name(ranking_bare) == target:
+            found = True
+            best = max(best, float(score))
+    return best if found else 0.0
 
 
 def load_chain_pins(pins_path: Optional[Path] = None) -> Dict[str, List[Dict]]:
@@ -630,7 +773,7 @@ def reorder_chain(
         entry = ChainEntry(provider, model, priority, idx)
         stat = stats.get((provider, model))
         pen = penalties.get((provider, model), 0.0)
-        quality = (quality_scores or {}).get(f"{provider}/{model}", 0.0)
+        quality = lookup_quality_score(quality_scores, provider, model)
         score, reason = compute_composite(
             stat, pen, min_samples, max_tps, max_ttft_ms, quality
         )
@@ -750,6 +893,198 @@ def apply_free_baseline(
     return new_chain, log_lines
 
 
+def _is_last_resort(entry: Dict) -> bool:
+    if entry.get("last_resort"):
+        return True
+    try:
+        return int(entry.get("priority", 0)) >= 99
+    except (TypeError, ValueError):
+        return False
+
+
+def compute_time_sort_key(
+    vm_name: str,
+    provider: str,
+    model: str,
+    stat: Optional[TelemetryStat] = None,
+    timing: Optional[Dict[str, Optional[float]]] = None,
+) -> Optional[Tuple]:
+    """Rank key: per-task ms, per-response median ms, p90 ms, then -TPS.
+
+    TPS is only a tie-breaker after measured end-to-end times. Returns None
+    when the model has no measured timing yet.
+    """
+    title_ms = 0.0
+    coding_ms = 0.0
+    if timing:
+        try:
+            title_ms = float(timing.get("title_ms") or 0)
+        except (TypeError, ValueError):
+            title_ms = 0.0
+        try:
+            coding_ms = float(timing.get("coding_ms") or 0)
+        except (TypeError, ValueError):
+            coding_ms = 0.0
+    if stat:
+        title_ms = max(title_ms, stat.title_ms)
+        coding_ms = max(coding_ms, stat.coding_ms)
+    median = stat.median_total_ms if stat else 0.0
+    p90 = stat.p90_total_ms if stat else 0.0
+    tps = stat.avg_tps if stat else 0.0
+    task_ms = title_ms if vm_name == "title-fast" else coding_ms
+    if task_ms <= 0 and median <= 0:
+        return None
+    primary = task_ms if task_ms > 0 else median
+    response = median if median > 0 else task_ms
+    tail_latency = p90 if p90 > 0 else response
+    return (primary, response, tail_latency, -float(tps), provider, model)
+
+
+def is_time_first_vm(vm_name: str) -> bool:
+    """Fast/title chains rank by measured time; other chains rank by quality."""
+    name = str(vm_name or "").lower()
+    return name == "title-fast" or name.endswith("-fast")
+
+
+def quality_tier_for(score: float) -> int:
+    """Bucket a normalized quality score (0-1) into tiers 0..3."""
+    if score >= 0.70:
+        return 3
+    if score >= 0.55:
+        return 2
+    if score >= 0.40:
+        return 1
+    return 0
+
+
+def order_chain_by_measured_time(
+    vm_name: str,
+    chain: List[Dict],
+    stats: Dict[Tuple[str, str], TelemetryStat],
+    timings: Optional[Dict[Tuple[str, str], Dict[str, Optional[float]]]] = None,
+    pins: Optional[List[Dict]] = None,
+    quality_scores: Optional[Dict[str, float]] = None,
+) -> Tuple[List[Dict], List[str], bool]:
+    """Order one chain.
+
+    Fast/title chains order by measured time; untimed entries follow in order
+    and TPS is only a tie-breaker. Quality chains (smart/elite/agent/chat-rp)
+    order by quality tier first, then by measured time inside each tier.
+    Pinned entries stay at the head in pin order. Soft-failed entries marked
+    last_resort stay at the tail. Returns (chain, reasons, reordered).
+    """
+    if not chain:
+        return chain, [], False
+    quality_first = not is_time_first_vm(vm_name)
+    pin_keys = {(p.get("provider"), p.get("model")) for p in (pins or [])}
+    pin_pos = {
+        (p.get("provider"), p.get("model")): idx
+        for idx, p in enumerate(pins or [])
+    }
+    pinned: List[Dict] = []
+    normal: List[Dict] = []
+    soft_tail: List[Dict] = []
+    for entry in chain:
+        key = (entry.get("provider", ""), entry.get("model", ""))
+        if key in pin_keys:
+            pinned.append(entry)
+        elif _is_last_resort(entry):
+            soft_tail.append(entry)
+        else:
+            normal.append(entry)
+    pinned.sort(key=lambda e: pin_pos.get((e.get("provider"), e.get("model")), 999))
+
+    time_keys: Dict[int, Optional[Tuple]] = {}
+    tiers: Dict[int, Tuple[int, float]] = {}
+    for idx, entry in enumerate(normal):
+        provider = entry.get("provider", "")
+        model = entry.get("model", "")
+        stat = stats.get((provider, model))
+        timing = (timings or {}).get((provider, model))
+        time_keys[idx] = compute_time_sort_key(vm_name, provider, model, stat, timing)
+        if quality_first:
+            quality = lookup_quality_score(quality_scores, provider, model)
+            tiers[idx] = (quality_tier_for(quality), quality)
+
+    def _sort_key(item: Tuple[int, Dict]) -> Tuple:
+        idx, _entry = item
+        key = time_keys[idx]
+        has_time = 0 if key is not None else 1
+        time_part = key if key is not None else ()
+        if quality_first:
+            tier, _quality = tiers[idx]
+            return (-tier, has_time, time_part, idx)
+        return (has_time, time_part, idx)
+
+    ordered_normal = [entry for _, entry in sorted(enumerate(normal), key=_sort_key)]
+    ordered_chain = pinned + ordered_normal + soft_tail
+    if [(e.get("provider"), e.get("model")) for e in ordered_chain] == [
+        (e.get("provider"), e.get("model")) for e in chain
+    ]:
+        return chain, [], False
+
+    new_chain: List[Dict] = []
+    for entry in ordered_chain:
+        new_chain.append(dict(entry))
+    reasons: List[str] = []
+    for idx, entry in enumerate(new_chain, start=1):
+        provider = entry.get("provider", "")
+        model = entry.get("model", "")
+        entry["priority"] = idx
+        stat = stats.get((provider, model))
+        timing = (timings or {}).get((provider, model))
+        key = compute_time_sort_key(vm_name, provider, model, stat, timing)
+        if (provider, model) in pin_keys:
+            reasons.append(f"  #{idx} {provider}/{model}: PINNED (chain head)")
+        elif _is_last_resort(entry):
+            reasons.append(f"  #{idx} {provider}/{model}: last-resort tail")
+        else:
+            if quality_first:
+                quality = lookup_quality_score(quality_scores, provider, model)
+                tier = quality_tier_for(quality)
+                label = f"quality_tier={tier} q={quality:.2f}"
+            else:
+                label = "time_rank"
+            if key is not None:
+                reasons.append(
+                    f"  #{idx} {provider}/{model}: {label} "
+                    f"task={key[0]:.0f}ms median={key[1]:.0f}ms "
+                    f"p90={key[2]:.0f}ms tps={-key[3]:.1f}"
+                )
+            else:
+                reasons.append(
+                    f"  #{idx} {provider}/{model}: {label} no timing samples"
+                )
+    return new_chain, reasons, True
+
+
+def prune_backups(config_path: Path, keep: int = 10) -> int:
+    """Keep only the newest ``keep`` virtual_models backups next to config (#1564)."""
+    try:
+        keep = int(os.environ.get("REORDER_BACKUP_KEEP", keep))
+    except (TypeError, ValueError):
+        keep = 10
+    keep = max(1, keep)
+    try:
+        backups = sorted(
+            config_path.parent.glob(f"{config_path.name}.bak*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return 0
+    removed = 0
+    for old in backups[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        logger.info("pruned %d old chain backup(s), kept newest %d", removed, keep)
+    return removed
+
+
 def reorder_config(
     config_path: Path,
     telemetry_db: str,
@@ -761,6 +1096,8 @@ def reorder_config(
     use_u_formula: bool = False,
     tier_config_path: Optional[Path] = None,
     canary_state: Optional[Path] = None,
+    task_timings: Optional[Dict[Tuple[str, str], Dict[str, Optional[float]]]] = None,
+    task_timings_path: Optional[Path] = None,
 ) -> Tuple[int, int, List[str]]:
     """Reorder all virtual_models in config. Returns (total_models, reordered_count, log).
 
@@ -780,7 +1117,18 @@ def reorder_config(
         logger.warning("no virtual_models: block in %s", config_path)
         return 0, 0, ["no virtual_models found"]
 
-    stats = load_telemetry(telemetry_db, window_h, min_samples)
+    stats = load_telemetry(
+        telemetry_db,
+        window_h,
+        min_samples,
+        task_timings=task_timings,
+        task_timings_path=task_timings_path,
+    )
+    timings_map = (
+        task_timings
+        if task_timings is not None
+        else load_task_timings(task_timings_path or DEFAULT_TASK_TIMINGS_PATH)
+    )
     if stats:
         _chain_keys = {
             (str(entry.get("provider", "")), str(entry.get("model", "")))
@@ -853,6 +1201,17 @@ def reorder_config(
                 )
                 log_lines.append(f"[{model_id}] ALL BLOCKED — kept original chain")
             continue
+        if (model_cfg.get("settings") or {}).get("preserve_order"):
+            preserved = []
+            for idx, entry in enumerate(chain, start=1):
+                copied = dict(entry)
+                copied["priority"] = idx
+                preserved.append(copied)
+            model_cfg["fallback_chain"] = preserved
+            log_lines.append(
+                f"[{model_id}] order preserved ({len(preserved)} entries)"
+            )
+            continue
         original_order = [(c.get("provider"), c.get("model")) for c in chain]
         if use_u_formula:
             rm = _get_rank_models()
@@ -889,7 +1248,7 @@ def reorder_config(
                 mdl = c.get("model", "")
                 stat = stats.get((prov, mdl))
                 pen = penalties.get((prov, mdl), 0.0)
-                quality = quality_scores.get(f"{prov}/{mdl}", 0.0)
+                quality = lookup_quality_score(quality_scores, prov, mdl)
                 s, _ = compute_composite(
                     stat, pen, min_samples, max_tps, max_ttft_ms, quality
                 )
@@ -918,6 +1277,18 @@ def reorder_config(
                 f"({len(chain)} entries)"
             )
             continue
+
+        timed_chain, time_reasons, used_time_rank = order_chain_by_measured_time(
+            model_id,
+            new_chain,
+            stats,
+            timings_map,
+            chain_pins.get(model_id),
+            quality_scores,
+        )
+        if used_time_rank:
+            new_chain = timed_chain
+            reasons = time_reasons
 
         new_order = [(c.get("provider"), c.get("model")) for c in new_chain]
         if new_order != original_order:
@@ -981,6 +1352,7 @@ def reorder_config(
         backup_path = config_path.with_suffix(f".yaml.bak-{int(time.time())}")
         shutil.copy2(config_path, backup_path)
         logger.info("backed up %s -> %s", config_path, backup_path)
+        prune_backups(config_path)
         with config_path.open("w") as f:
             yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
         log_lines.insert(1, f"REWROTE {config_path} (backup: {backup_path.name})")

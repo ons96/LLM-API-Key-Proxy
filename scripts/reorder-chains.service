@@ -1,5 +1,5 @@
 [Unit]
-Description=LLM-API-Key-Proxy: dynamic fallback chain reorder (U-formula)
+Description=LLM-API-Key-Proxy: dynamic fallback chain reorder (quality-tier + measured time, #1564)
 After=network-online.target
 Wants=network-online.target
 
@@ -28,7 +28,6 @@ ExecStart=/usr/bin/python3 ${REPO_PATH}/scripts/reorder_chains.py \
   --config ${REPO_PATH}/config/virtual_models.yaml \
   --telemetry-db ${TELEMETRY_DB_PATH} \
   --tier-config ${REPO_PATH}/config/tier_config.yaml \
-  --use-u-formula \
   --window-h ${REORDER_WINDOW_H} \
   --min-samples ${REORDER_MIN_SAMPLES} \
   --canary-state ${REPO_PATH}/data/canary_state.json \
