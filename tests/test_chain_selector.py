@@ -426,9 +426,7 @@ def test_real_catalog_has_a_live_vision_candidate():
             continue
         pid = provider["id"]
         for model in provider.get("free_models") or []:
-            mid = model.get("id") if isinstance(model, dict) else model
-            if not isinstance(mid, str):
-                continue
+            mid = model["id"]
             key = f"{pid}/{mid}"
             if not (caps.get(key, Capabilities.TEXT) & Capabilities.VISION):
                 continue
