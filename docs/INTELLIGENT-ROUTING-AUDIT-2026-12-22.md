@@ -455,6 +455,39 @@ Gate: exact row and route counts preserved, migration idempotent, rollback
 works on the restored copy, and local startup is healthy. If any check fails,
 fix the migration and rerun this whole stage before Stage 3.
 
+#### Stage 2 result (2026-12-22): passed with #484 applied; one hard dependency found
+
+- Snapshot: copied `/var/lib/newapi-sidecar/ledger.db` and its WAL read-only
+  (no VPS write, service not touched) to the sandbox. `integrity_check` is
+  `ok`. Counts: 3 routes, 105 routing decisions, 7 cooldowns, 1260
+  quota_windows, 3 quota_limits, 12 cache_observations.
+- Hard dependency found: code from `main` and from PR #489 alone cannot load
+  the live routes. `Route.__init__()` fails with
+  `unexpected keyword argument 'min_interval_seconds'`; the live release
+  `67b9d29` stores that field in route metadata, and only PR #484 defines it.
+  With PR #484 code all 3 routes load (values 0.0, 0.0, 7.5). This makes the
+  Stage 1 order (#484 before any deploy of #489) mandatory, not optional.
+- Migration with #484 code, then checked against the #489 copy: all table
+  counts stay the same. `routing_decisions` gains `verdict`, `cost_money`,
+  `cost_opportunity`, `elapsed_s`, `oracle_ms`; `cooldowns` gains
+  `consecutive` (all 7 existing rows get the default 1). The 29 original
+  decision columns and 5 original cooldown columns keep identical values.
+- Idempotency: a second open leaves schema, rows, file hash and WAL size
+  unchanged. `integrity_check` stays `ok`.
+- Rollback drill: old release `67b9d29` code (copied read-only from
+  `/opt/newapi-sidecar/releases/67b9d29`) writes a cooldown on the restored
+  pre-upgrade copy. On the migrated schema the same write fails with
+  `table cooldowns has 6 columns but 5 values were supplied`. The
+  restore-before-downgrade rule is confirmed.
+- Local loopback start (#484 code, migrated copy, no provider calls):
+  `/health` returns 200 `{"status": "ok", "service": "newapi-sidecar"}` and
+  `/v1/router/diagnostics` returns 200. Peak RSS was about 34 MB, which fits
+  the 1 GB host.
+- Not done: no live provider request, no VPS write, no service restart. The
+  live canary keeps writing, so the snapshot is a point-in-time read-only
+  copy. Stage 2 does not start the full `serve()` startup because that calls
+  the New-API admin audit against the live transport.
+
 ### Stage 3: controlled sidecar deployment (owner-gated)
 
 Preconditions: Stage 0 decisions, Stage 1 merged, Stage 2 passed, and a deploy
@@ -520,5 +553,6 @@ These stay out of the current PR and need a new plan and tests before work:
 - The owner gates are: merge to `main`, any VPS write or service restart,
   runtime config edits, firewall/key changes, and any paid usage.
 - Current position: the plan is saved, PR #489 is open, and nothing is merged
-  or deployed. The next concrete work is Stage 0 decisions and owner merge
-  approval; Stage 2 can run in parallel once access is still available.
+  or deployed. Stage 2 passed on a read-only copy of the live ledger and found
+  that PR #484 must land before any #489 deploy. The next concrete work is
+  Stage 0 owner decisions, owner merge approval, and then Stage 1.

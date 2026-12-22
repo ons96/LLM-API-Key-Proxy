@@ -2277,3 +2277,22 @@ because it would serve private aliases without the strict-config audit.
   scheduled catalog sync, S3/S4, and #488-style extras deferred until evidence
   exists.
 - No code, merge, deploy, restart, or VPS write was done for this plan.
+
+## Stage 2 live-ledger copy proof - 2026-12-22
+
+- Copied `/var/lib/newapi-sidecar/ledger.db` plus WAL read-only to the
+  sandbox (integrity ok: 3 routes, 105 decisions, 7 cooldowns, 1260
+  quota_windows). No VPS write and no restart.
+- Hard dependency: `main` and PR #489 code fail to load the live routes with
+  `unexpected keyword argument 'min_interval_seconds'`; only PR #484 defines
+  that field (live route values 0.0, 0.0, 7.5). Deploying #489 without #484
+  would crash at startup.
+- Migration adds `verdict`, `cost_money`, `cost_opportunity`, `elapsed_s`,
+  `oracle_ms` to `routing_decisions` and `consecutive` (default 1) to
+  `cooldowns`; counts and all original column values are unchanged. A second
+  open changes nothing.
+- Rollback drill with release `67b9d29` code: old five-column cooldown write
+  works on the restored copy and fails on the migrated schema, so restore the
+  backup before any downgrade.
+- Local loopback start against the migrated copy: `/health` 200,
+  `/v1/router/diagnostics` 200, peak RSS about 34 MB. No provider request.
