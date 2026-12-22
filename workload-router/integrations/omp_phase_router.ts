@@ -494,7 +494,7 @@ export default function ompPhaseRouter(pi: any): void {
 			signal?.throwIfAborted();
 			let merged: Record<string, string> = {};
 			if (baseResolve) {
-				const resolved = await baseResolve(signal);
+				const resolved = await baseResolve.call(model, signal);
 				if (resolved) merged = { ...resolved };
 			} else if (baseHeaders) {
 				merged = { ...baseHeaders };

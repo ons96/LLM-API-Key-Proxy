@@ -125,6 +125,21 @@ describe("prompt header emission", () => {
 		expect(headers["X-Phase-Router-Ambiguous"]).toBe("0");
 	});
 
+	test("keeps the original resolver bound to its model", async () => {
+		const dir = await tempDir();
+		const model = fakeModel("vps-gateway");
+		model.resolveHeaders = async function (this: any) {
+			return { "X-Owner": this === model ? "yes" : "no" };
+		};
+		const harness = fakePi();
+		ompPhaseRouter(harness.pi);
+		const ctx = fakeCtx(model, dir, "session-bound");
+		await harness.emit("session_start", { type: "session_start" }, ctx);
+		const headers = await model.resolveHeaders();
+		expect(headers["X-Owner"]).toBe("yes");
+		expect(headers["X-Session-Id"]).toBe("session-bound");
+	});
+
 	test("leaves non-target providers untouched", async () => {
 		const dir = await tempDir();
 		const model = fakeModel("other-provider");
