@@ -23,6 +23,10 @@ the live request path:
 
 Design: `docs/workload-router-architecture.md`. Session checkpoints: `STATE.md`.
 
+Client signal adapters: OpenCode uses `opencode-phase-router` `chat.headers`;
+OMP uses the standalone extension `integrations/omp_phase_router.ts`. See
+[OMP integration](docs/OMP.md) and [OpenCode integration](docs/OPENCODE.md).
+
 ## Opt-in client verification feedback
 
 `python -m tools.client_feedback` binds a real sidecar response attempt ID to a
