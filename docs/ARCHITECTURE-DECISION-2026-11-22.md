@@ -4,6 +4,12 @@ Date: 2026-11-22
 Status: decision, pending merge. Treat as binding once merged; amend in place,
 do not open a sixth design document.
 
+Revision 2026-12-22: the live read-only audit found the running sidecar calls
+New-API on `:3000`, while this note names `:8001`. No choice has been changed
+yet. The owner must pick one transport instance and record it here before a
+sidecar deploy. See `docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 12
+and Stage 0.1 in section 13.
+
 This note exists because two roadmaps were both still being followed
 (`docs/workload-router-cutover-plan.md` for the LiteLLM path and
 `workload-router/docs/newapi-v1-v2-roadmap.md` for the New-API path), and

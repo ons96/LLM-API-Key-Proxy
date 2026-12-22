@@ -2254,3 +2254,26 @@ because it would serve private aliases without the strict-config audit.
 - No VPS-side changes made by this audit; remove the temporary iptables rule
   and Freebuff SSH key when finished. No upgrade tested against a live ledger
   copy yet.
+
+## Live-state implementation plan - 2026-12-22
+
+- Wrote the staged plan in `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md`
+  section 13, based on the live audit. Added a factual revision line to
+  `../docs/ARCHITECTURE-DECISION-2026-11-22.md` about the `:3000` vs `:8001`
+  transport mismatch; the choice remains with the owner.
+- Stage 0 is owner decisions: pick one transport, reconcile the gateway
+  preserve branch and #1462, approve merge order, choose the sidecar unit
+  layout, and clean up temporary SSH access after the ledger copy.
+- Stage 1 is repository-only merge cleanup: #484 then #485 (keep both tests),
+  #487 after #484 (fix unbound `resolveHeaders`), then #489 (resolve the
+  `STATE.md` conflict), and #488 only after the gateway decision.
+- Stage 2 proves migration and rollback on a read-only copy of the live
+  ledger: preserve 3 routes, 105 decisions, 7 cooldown rows; idempotent open;
+  restore-before-downgrade drill; local loopback health check.
+- Stage 3 is an owner-gated sidecar deploy with a non-root unit decision, a
+  fresh backup, health check, one allowed real request, and rollback.
+- Stage 4 observes real traffic for one week against the recorded baseline.
+  Stage 5 keeps probes, multi-upstream retries, hedging, named breaker states,
+  scheduled catalog sync, S3/S4, and #488-style extras deferred until evidence
+  exists.
+- No code, merge, deploy, restart, or VPS write was done for this plan.

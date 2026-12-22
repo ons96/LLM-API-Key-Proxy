@@ -3,8 +3,10 @@
 Scope of this note: an honest audit of the routing system as it exists in this
 repository, the research already recorded and refreshed, the design decisions
 taken or deferred, the one improvement implemented in this session, its test
-evidence, and the ordered next steps. It amends nothing in
-`docs/ARCHITECTURE-DECISION-2026-11-22.md`; it follows it.
+evidence, and the ordered next steps. Section 13 is the staged implementation
+plan that follows the live audit. It amends nothing in
+`docs/ARCHITECTURE-DECISION-2026-11-22.md`; it follows it, with one recorded
+revision about the live transport instance.
 
 ## 1. What could and could not be inspected
 
@@ -209,6 +211,9 @@ the `consecutive` column. Keep a DB copy before downgrading.
 
 ## 9. Remaining work and recommended next steps
 
+Section 13 replaces this list with a staged plan based on the live audit.
+Where the two differ, section 13 applies.
+
 Ordered by value per unit of risk:
 
 1. **Merge or close the pending sidecar PRs** (`#484`, `#485`, `#487`,
@@ -232,7 +237,7 @@ Ordered by value per unit of risk:
 
 Session checkpoint appended to `workload-router/STATE.md`; brief note added to
 `workload-router/README.md`. This file is the persistent record for the next
-session.
+session, including the staged plan in section 13.
 
 ## 11. Pending PR review and merge check (2026-12-22)
 
@@ -378,3 +383,142 @@ secret files were not read. Only names and non-secret paths/URLs from
   owner removes them.
 - No live provider request was made. No upgrade was tested against a copy of
   the live ledger. No gateway checkout or restart was performed.
+
+## 13. Staged implementation plan from live state (2026-12-22)
+
+This is the implementation plan requested by mission section 11. It starts from
+the live audit in section 12, not from the repository-only assumptions in
+sections 2-9. The constraints stay the same: free-only, standard-library
+Python, one brain and one transport, no new service, no Redis, no second
+database, and a fit within the 1 GB VPS memory budget. Changes that merge code
+or write to VPS 40 remain owner-gated.
+
+### Stage 0: owner decisions and access cleanup (blocks deployment)
+
+| Item | Decision or action | Why it blocks |
+| --- | --- | --- |
+| 0.1 Transport | Choose one New-API instance: `:3000` (used by the live sidecar) or `:8001` (named in the architecture note). Record the choice in `docs/ARCHITECTURE-DECISION-2026-11-22.md` and in the unit environment. Keep `RetryTimes=0`. Do not merge the two New-API databases. | A sidecar deploy would otherwise keep the architecture note and live wiring inconsistent. |
+| 0.2 Gateway state | Choose how to reconcile `preserve/gateway-40-live-20261210` with `main` and PR #488, and how to handle the four uncommitted runtime config files. Resolve task-board #1462. | No `main` gateway deploy can be safe while host-only commits and runtime config edits are unreconciled. |
+| 0.3 Merge approval | Approve the PR merge order in Stage 1 and any future deploy window. | `main` carries the deploy trigger; merges are owner approval. |
+| 0.4 Sidecar unit | Approve either a non-root dedicated user and one clear release path, or record an explicit exception for the current root drop-in layout. | The live unit runs as root on an HTTP listener with conflicting drop-ins. |
+| 0.5 Access cleanup | After Stage 2 has copied the live ledger, remove the temporary iptables allow rule for `51.81.243.221`, remove the Freebuff public key from `ubuntu@40.233.101.233:~/.ssh/authorized_keys`, and delete or rotate the `VPS40_*` project secrets if no more access is needed. | Temporary access should not remain open longer than the work requires. |
+
+Gate for Stage 0: written decisions for 0.1 and 0.2, merge approval for 0.3,
+and a recorded unit and access decision for 0.4 and 0.5.
+
+### Stage 1: repository-only merge cleanup (no deployment)
+
+Risk: low to medium. All tests are provider-free.
+
+1. Land #484, then #485. Keep both tests when resolving the
+   `tests/test_newapi_server.py` conflict. Run the focused set
+   (`test_quota_ledger`, `test_route_policy`, `test_newapi_server`,
+   `test_newapi_runtime`); the dry run gave 115 passed. Check that the new
+   migration adds the `verdict` column to an old ledger copy.
+2. Land #487 after #484. Fix the unbound `resolveHeaders` call, verify the
+   phase-header to route-step mapping, and run the Bun tests. Treat its
+   2026-12-19 VPS-40 check as unconfirmed until a live OMP test is run.
+3. Land #489 (this branch) after resolving the `STATE.md` conflict with #484
+   and #485. Run the cooldown and focused tests; the dry run gave 122 passed.
+4. Handle #488 only after the Stage 0.2 gateway decision. Before merge, fix
+   ordering that ignores `min_samples`, decide whether
+   `data/chain_probe_timings.json` gets a writer or is removed, fix the
+   warm-candidate edge and add a test for the `router_core` wiring. Its chain
+   ordering overlaps preserve-branch commit `f0b5d0b`.
+
+Gate: owner-approved merges; focused tests green; full suite shows only the
+same five environment-dependent failures seen on the untouched tree. No
+service restart or deploy in this stage.
+
+### Stage 2: migration and rollback proof on a copied live ledger
+
+Risk: low for the live system if the live DB is only read. This stage writes
+only to a copy in an isolated folder.
+
+1. With the owner's access still in place, take a read-only snapshot of
+   `/var/lib/newapi-sidecar/ledger.db` (including WAL state) and copy it to the
+   sandbox. Do not open the live DB for writes.
+2. Open the copy with the Stage 1 code. Check that the migration is idempotent
+   and preserves the 3 routes, 105 decisions, and 7 cooldown history rows, and
+   adds the expected columns (`consecutive`, `verdict`). Compare counts and
+   values before and after.
+3. Repeat on a second copy to prove that a second open changes nothing.
+4. Run a rollback drill: restore the pre-upgrade copy and start the older
+   live release against the restored copy. Confirm that older code's
+   five-column `INSERT INTO cooldowns VALUES (...)` works only on the restored
+   schema, and record the restore-before-downgrade step.
+5. Start the sidecar locally against the migrated copy on loopback and check
+   health and diagnostics without provider calls. Check memory use stays
+   reasonable for the 1 GB host.
+
+Gate: exact row and route counts preserved, migration idempotent, rollback
+works on the restored copy, and local startup is healthy. If any check fails,
+fix the migration and rerun this whole stage before Stage 3.
+
+### Stage 3: controlled sidecar deployment (owner-gated)
+
+Preconditions: Stage 0 decisions, Stage 1 merged, Stage 2 passed, and a deploy
+window approved by the owner.
+
+1. Fix the unit layout chosen in Stage 0.4: one clear `ExecStart` release path,
+   the chosen user, loopback-only binding, and no hidden drop-in override.
+   Save the current unit files first.
+2. Take a fresh live ledger backup, verify it opens, and keep the old release
+   available for rollback.
+3. Restart only the sidecar unit, not New-API or the gateway. Check health and
+   diagnostics, then make one real request only if the owner allows live
+   provider traffic. Confirm a new decision row and cooldown columns appear,
+   the transport URL matches the Stage 0.1 choice, and both New-API instances
+   still have `RetryTimes=0`.
+4. Rollback is: restore the old unit and release, restore the saved ledger
+   backup, then restart the sidecar. Test or rehearse this path if the first
+   live request shows errors, missing routes, or memory pressure.
+
+Gate: health 200, one real request succeeds if allowed, ledger writes a new
+row, memory stays within budget, and no priced route is active. Otherwise roll
+back and stop. Do not cut over gateway traffic in this stage.
+
+### Stage 4: observe for one week and tune with data
+
+Risk: low. No new code unless a measured defect appears.
+
+- Record the pre-change baseline from the live ledger: 68/105 successes, with
+  25/38 on `router-auto`, 19/33 on `router-balanced`, and 24/34 on
+  `router-code`; 19 of 37 failures are `provider_rejection`.
+- Check diagnostics and logs for success rate by route, failure classes,
+  cooldown lengths, and routes that stay silent after the cap expires.
+- Do not claim improvement without before/after measurements from the same
+  kind of traffic. Tune one default at a time and add a test for each change.
+- Prune old ledger backups only under a simple retention rule, keeping at
+  least the latest clean backup and the pre-upgrade backup.
+
+### Stage 5: deferred improvements (only with evidence)
+
+These stay out of the current PR and need a new plan and tests before work:
+
+- Background recovery probes: only if real traffic shows routes staying
+  unavailable after cooldown expiry. Real requests are the first probe path
+  because they cost no extra quota.
+- Multi-upstream rapid retries: only after measurement shows that retrying the
+  same endpoint reaches a different hidden upstream and improves success.
+- Hedging: only after an abortable transport, a separate settlement path for
+  the losing request, and a `free_unlimited`-only gate exist; off by default.
+- Named breaker states and permanent disable: only after an operator workflow
+  for rediscovery and re-enable exists.
+- Scheduled catalog sync: only if the existing operator-triggered `catalog`
+  command proves insufficient; keep last-good data and never delete working
+  entries on a failed fetch.
+- S3 ladder and S4 shadow prices: only after enough client-graded outcomes and
+  a live S2 feedback adapter exist.
+
+### Plan rules and current position
+
+- Each stage ends with an updated `STATE.md` and this audit record. Do not
+  start the next stage until the current gate passes.
+- Keep existing working functionality, use one rollback path, and never add
+  a paid route, new service, dependency, Redis, or second database.
+- The owner gates are: merge to `main`, any VPS write or service restart,
+  runtime config edits, firewall/key changes, and any paid usage.
+- Current position: the plan is saved, PR #489 is open, and nothing is merged
+  or deployed. The next concrete work is Stage 0 decisions and owner merge
+  approval; Stage 2 can run in parallel once access is still available.
