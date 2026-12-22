@@ -414,11 +414,9 @@ and a recorded unit and access decision for 0.4 and 0.5.
   and the #1462 preserve-branch reconciliation.
 - 0.3 Merge approval: approved #484, #485, #487, #489 in that order. Any future
   deploy window still needs separate owner approval.
-- 0.4 Sidecar unit: still open. The owner asked how much time keeping the
-  current root layout saves. Answer: about 10-15 minutes of one-time setup
-  (create the user, change ownership of the release and ledger paths, edit the
-  unit drop-ins, restart and verify). Root still needs the release-path drift
-  cleaned up and accepts a root-run HTTP listener.
+- 0.4 Sidecar unit: resolved 2026-12-22: run as the `newapi` user with one
+  base-unit `ExecStart` release path and no active drop-ins. See the Stage 3
+  result for the permission changes the helper needed.
 - 0.5 Access cleanup: keep the temporary VPS 40 access open for now.
 
 ### Stage 1: repository-only merge cleanup (no deployment)
@@ -540,6 +538,48 @@ Gate: health 200, one real request succeeds if allowed, ledger writes a new
 row, memory stays within budget, and no priced route is active. Otherwise roll
 back and stop. Do not cut over gateway traffic in this stage.
 
+#### Stage 3 result (2026-12-22): deployed and healthy, no live test request
+
+- Owner approved deployment, the `newapi` user, and no live provider request.
+- Backed up unit files and a consistent live ledger snapshot to
+  `/root/newapi-sidecar-stage3-20261222T233950Z/` (`unit.tar.gz`, `ledger.db`,
+  and the moved `exec.conf`, `root.conf`, `limits.conf`). Backup integrity was
+  `ok`; counts matched the live baseline (3 routes, 105 decisions, 7 cooldowns,
+  1260 quota windows, 3 quota limits, 12 cache observations).
+- Installed release `28e65f3` at `/opt/newapi-sidecar/releases/28e65f3` and
+  checked key-file SHA-256 values against the archive. Replaced the base unit
+  with one `ExecStart` path, `User=newapi`, `Group=newapi`, and folded the old
+  drop-in restart limits into the unit. `DropInPaths` is empty.
+- Kept `/etc/newapi-sidecar/sidecar.env` at `600 root:root` because systemd
+  reads `EnvironmentFile` as root; making it group-readable would let the
+  New-API transport read sidecar keys. The first start failed because the proof
+  helper runs as `newapi`: `/var/lib/newapi-sidecar/proof.err` was `root:root`
+  and the TOTP seed was not group-readable. Changed `proof.err` to
+  `newapi:newapi 600` and `/etc/newapi-channel-proof/totp.seed` to
+  `root:newapi 640`, then the service started.
+- Running state: `active`, process user `newapi`, PID 272341, listener on
+  `127.0.0.1:8124` only; `MemoryCurrent` about 24 MiB against `MemoryMax=128M`;
+  `NRestarts=0`; `/health` returned 200; authenticated
+  `/v1/router/diagnostics` returned 200. Diagnostics: attempts preserved
+  (`success` 68, `failure` 37), outcomes `operational_failure` 37 and
+  `unclassified` 68, `free_classes` `{free_limited: 2, free_unlimited: 1}`,
+  `paid_routes` 0, active cooldowns 0.
+- Ledger after migration: `integrity_check` was `ok`; counts were unchanged
+  (3 routes, 105 decisions, 7 cooldowns, 1260 quota windows, 3 quota limits,
+  12 cache observations). New columns present: `verdict`, `cost_money`,
+  `cost_opportunity`, `elapsed_s`, `oracle_ms`; `cooldowns.consecutive`.
+- No real provider request was sent. `new-api.service` and
+  `llm-gateway.service` stayed active; both `/api/status` endpoints returned 200
+  and both databases kept `RetryTimes=0`. New-API and gateway PIDs were
+  unchanged.
+- Rollback: stop `newapi-sidecar-canary.service`, extract `unit.tar.gz` into
+  `/etc/systemd/system`, restore `ledger.db` from the backup directory (remove
+  the live DB, WAL and SHM first, then copy it as `newapi:newapi 0600`),
+  restore the seed/log permissions if wanted, run `daemon-reload`, then start
+  the service. Old release `67b9d29` remains. Restore the ledger before any
+  downgrade because old code uses five-column cooldown inserts.
+- Stage 4 observation starts from this point. No gateway cutover was done.
+
 ### Stage 4: observe for one week and tune with data
 
 Risk: low. No new code unless a measured defect appears.
@@ -581,8 +621,9 @@ These stay out of the current PR and need a new plan and tests before work:
   a paid route, new service, dependency, Redis, or second database.
 - The owner gates are: merge to `main`, any VPS write or service restart,
   runtime config edits, firewall/key changes, and any paid usage.
-- Current position: Stage 0 decisions are recorded and Stage 1 is merged
-  (#484, #485, #487, and #489 with this record). Stage 2 passed on a read-only
-  copy of the live ledger, and the #484 dependency is now on `main`. Stage 3
-  waits only on the Stage 0.4 sidecar unit choice and an owner-approved deploy
-  window. Nothing is deployed; the gateway and #488 stay untouched.
+- Current position: Stage 3 deployed on 2026-12-22 with owner approval.
+  Release `28e65f3` runs as `newapi` on loopback `127.0.0.1:8124`; health and
+  authenticated diagnostics returned 200, ledger counts were preserved,
+  New-API and the gateway were not restarted, and no live provider request was
+  sent. Stage 4 observation is next; the gateway and #488 stay untouched.
+  Temporary VPS 40 access remains open by owner choice.

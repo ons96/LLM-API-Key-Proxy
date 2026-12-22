@@ -2323,8 +2323,8 @@ because it would serve private aliases without the strict-config audit.
   (the live sidecar env already points there); leave the legacy gateway
   untouched for now and defer #488 and task-board #1462; approve merge order
   #484, #485, #487, #489; keep temporary VPS 40 access open for now. The
-  sidecar unit user is still open: the owner asked the cost of keeping the
-  current root layout.
+  sidecar unit user was still open at that point; it was later resolved to the
+  `newapi` user in the Stage 3 deployment below.
 - Stage 1 merged: #484 (`48367b4`), #485 (`fc81781`), #487 (`b4f34f0`).
   - #485 resolved `tests/test_newapi_server.py` by keeping both appended tests;
     the focused suite passed 115 tests. Migration on a pre-upgrade live-ledger
@@ -2335,4 +2335,35 @@ because it would serve private aliases without the strict-config audit.
   - #489 is rebased on `main` with the `STATE.md` conflict resolved by keeping
     both sections; cooldown and focused tests are rerun before merge.
 - `docs/ARCHITECTURE-DECISION-2026-11-22.md` now records `:3000` as the chosen
-  transport. No VPS write, service restart, or deploy was done.
+  transport. No VPS write, service restart, or deploy was done in Stage 1.
+
+## Stage 3 controlled sidecar deploy - 2026-12-22
+
+- Owner approved deployment, the `newapi` user, and no live provider request.
+- Backed up the unit files and a consistent live ledger snapshot to
+  `/root/newapi-sidecar-stage3-20261222T233950Z/` (`unit.tar.gz`, `ledger.db`,
+  and the moved `exec.conf`, `root.conf`, `limits.conf`). Integrity was `ok`;
+  pre-migration counts were 3 routes, 105 decisions, 7 cooldowns, 1260 quota
+  windows, 3 quota limits, and 12 cache observations.
+- Installed release `28e65f3` at `/opt/newapi-sidecar/releases/28e65f3`.
+  Replaced the unit with one `ExecStart` path as `User=newapi`; removed the
+  active `exec.conf`, `root.conf`, and `limits.conf` drop-ins
+  (`DropInPaths` is empty). Restart limits remain in the base unit.
+- Kept `sidecar.env` at `600 root:root` because systemd reads it as root. The
+  first start exposed helper permissions for the new user: changed
+  `/var/lib/newapi-sidecar/proof.err` to `newapi:newapi 600` and
+  `/etc/newapi-channel-proof/totp.seed` to `root:newapi 640`. The service then
+  started cleanly.
+- Result: `active`, process user `newapi`, listener on `127.0.0.1:8124` only,
+  `/health` 200, authenticated `/v1/router/diagnostics` 200, memory about 24
+  MiB of 128M, `NRestarts=0`, logs clean. Ledger `integrity ok`, all counts
+  unchanged, new columns present (`verdict`, `cost_money`, `cost_opportunity`,
+  `elapsed_s`, `oracle_ms`, and `cooldowns.consecutive`), `paid_routes` 0,
+  active cooldowns 0.
+- No real request was sent. `new-api.service` and `llm-gateway.service` stayed
+  active with the same PIDs; both `/api/status` endpoints returned 200 and both
+  databases kept `RetryTimes=0`.
+- Rollback assets: the backup directory has `unit.tar.gz`, `ledger.db`, and the
+  moved drop-in files; old release `67b9d29` remains. Restore the ledger before
+  any downgrade because old code uses five-column cooldown inserts.
+- Next: Stage 4 observe for one week. No gateway cutover was done.
