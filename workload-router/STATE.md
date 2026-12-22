@@ -2185,3 +2185,29 @@ because it would serve private aliases without the strict-config audit.
   with the coding/agentic index as corroboration where a model has one. The
   coding index alone would leave most of a wide catalog without a prior.
 - No code or test change in this step; VPS 40 was not modified.
+
+## Adaptive circuit-breaker cooldown - 2026-12-22
+
+- Context: independent audit session. Only this repository was accessible;
+  VPS 40, New-API live state, private `llm-provider-manager` and `task-board`
+  were not inspected live. No credential read, no live call, no deploy.
+- Full audit, research refresh, decisions and next steps:
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md`.
+- `quota_ledger.py`: `cooldowns` rows now carry a `consecutive` streak
+  (migrated in place with `ALTER TABLE ... ADD COLUMN ... DEFAULT 1`). Router
+  backoff is `base * 2 ** (streak - 1)`, jittered +/-20 % and capped at 900 s
+  (3600 s for `provider_rejection`), streak clamped at 8. Provider
+  `Retry-After` and reset times remain floors. `finish(success=True)` clears
+  the route/key cooldown rows and resets the streak; failed settlements do
+  not. First failure keeps the old base delay.
+- Declined for now with reasons in the audit: hedging (needs abortable
+  transport and loser settlement), synthetic recovery probes (cooldown expiry
+  plus real traffic is the half-open probe), multi-upstream rapid retries,
+  named breaker states. No new dependency or service.
+- Tests: new `tests/test_cooldown_backoff.py` (7 tests). Focused run: 75
+  passed. Full suite: 526 passed, 5 failed; the same 5 fail on the unmodified
+  tree in this sandbox (`test_verify_pristine` 3/7/8, `test_oracle`
+  yaml-edit, `test_client_feedback` captured-base).
+- Not deployed. Downgrade note: pre-change code inserts cooldowns with five
+  positional values, so restore the DB copy before running an old release on
+  a migrated ledger.

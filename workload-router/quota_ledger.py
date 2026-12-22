@@ -15,12 +15,25 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 import threading
 import time
 from typing import Iterator
 import uuid
 
+
+# Circuit-breaker backoff policy. The first failure of a route keeps the old
+# per-error base delay; repeated failures without an observed success double it,
+# with bounded jitter so a provider outage does not synchronise every client,
+# and a hard cap so a recovered provider is still retried eventually.
+COOLDOWN_DEFAULTS = {"rate_limit": 30.0, "upstream_failure": 15.0, "timeout": 5.0,
+                     "network_error": 10.0, "invalid_response": 60.0,
+                     "provider_error": 30.0, "provider_rejection": 300.0}
+COOLDOWN_MAX_SECONDS = 900.0
+COOLDOWN_MAX_BY_CLASS = {"provider_rejection": 3600.0}
+COOLDOWN_JITTER = 0.2
+COOLDOWN_MAX_STREAK = 8
 
 AXES = {"rpm", "rpd", "tpm", "tpd", "credits", "credits_day", "money_day", "money_month"}
 QUOTA_TYPES = {"unlimited", "rate_limited", "credit_based", "paid", "unknown"}
@@ -80,6 +93,7 @@ CREATE INDEX IF NOT EXISTS quota_lookup ON quota_windows(
 CREATE TABLE IF NOT EXISTS cooldowns (
     provider_id TEXT NOT NULL, model_id TEXT NOT NULL, key_id TEXT NOT NULL,
     until_at REAL NOT NULL, error_class TEXT NOT NULL,
+    consecutive INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (provider_id, model_id, key_id)
 );
 CREATE TABLE IF NOT EXISTS benchmark_runs (
@@ -298,6 +312,10 @@ class QuotaLedger:
         for column in ("cost_money", "cost_opportunity", "elapsed_s", "oracle_ms"):
             if column not in columns:
                 self.db.execute(f"ALTER TABLE routing_decisions ADD COLUMN {column} REAL")
+        # Circuit-breaker streak for ledgers created before adaptive cooldowns.
+        cooldown_columns = {row[1] for row in self.db.execute("PRAGMA table_info(cooldowns)")}
+        if "consecutive" not in cooldown_columns:
+            self.db.execute("ALTER TABLE cooldowns ADD COLUMN consecutive INTEGER NOT NULL DEFAULT 1")
         self.lock = threading.RLock()
 
     @contextmanager
@@ -545,26 +563,52 @@ class QuotaLedger:
                  int(estimated), amounts["credits"], ttft_ms, reasoning_ttft_ms, latency_ms,
                  tps, error_class, None if quality is None else int(quality), latency_ms / 1000, identity),
             )
+            if success:
+                # A real upstream success ends the failure streak and clears any
+                # expired or key-wide (auth) cooldown for this credential route.
+                db.execute(
+                    """DELETE FROM cooldowns WHERE provider_id=? AND key_id=?
+                       AND model_id IN (?, '*')""",
+                    (route.provider_id, route.key_id, route.model_id),
+                )
 
     def cooldown(self, route: Route, error_class: str, *, retry_after: float | None = None,
                  reset_at: float | None = None, status_code: int | None = None,
                  now: float | None = None) -> None:
+        """Open or extend the circuit with exponential backoff and jitter.
+
+        Only the router-computed backoff is jittered. A provider-stated
+        `Retry-After` or quota reset time is a floor and is never shortened.
+        """
         current = time.time() if now is None else now
-        defaults = {"rate_limit": 30, "upstream_failure": 15, "timeout": 5,
-                    "network_error": 10, "invalid_response": 60, "provider_rejection": 300}
-        seconds = defaults.get(error_class, 30)
-        if retry_after is not None:
-            seconds = max(seconds, nonnegative(retry_after, "retry_after"))
-        if reset_at is not None:
-            seconds = max(seconds, nonnegative(reset_at, "reset_at") - current)
         # An auth error is key-wide, not a reason to retry another model on it.
         model = "*" if status_code in {401, 403} else route.model_id
         with self.transaction() as db:
+            row = db.execute(
+                """SELECT consecutive, until_at, error_class FROM cooldowns
+                   WHERE provider_id=? AND model_id=? AND key_id=?""",
+                (route.provider_id, model, route.key_id),
+            ).fetchone()
+            # A streak is only continued by a failure on an already-cooled
+            # route; a fresh row after recovery starts again at the base delay.
+            consecutive = min(COOLDOWN_MAX_STREAK, (row["consecutive"] + 1) if row else 1)
+            base = COOLDOWN_DEFAULTS.get(error_class, COOLDOWN_DEFAULTS["provider_error"])
+            cap = COOLDOWN_MAX_BY_CLASS.get(error_class, COOLDOWN_MAX_SECONDS)
+            backoff = base * (2 ** (consecutive - 1))
+            jittered = backoff * random.uniform(1 - COOLDOWN_JITTER, 1 + COOLDOWN_JITTER)
+            seconds = min(cap, jittered)
+            if retry_after is not None:
+                seconds = max(seconds, nonnegative(retry_after, "retry_after"))
+            if reset_at is not None:
+                seconds = max(seconds, nonnegative(reset_at, "reset_at") - current)
             db.execute(
-                """INSERT INTO cooldowns VALUES (?, ?, ?, ?, ?)
+                """INSERT INTO cooldowns VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(provider_id, model_id, key_id) DO UPDATE SET
-                   until_at=MAX(until_at, excluded.until_at), error_class=excluded.error_class""",
-                (route.provider_id, model, route.key_id, current + seconds, error_class),
+                   until_at=MAX(until_at, excluded.until_at),
+                   error_class=excluded.error_class,
+                   consecutive=excluded.consecutive""",
+                (route.provider_id, model, route.key_id, current + seconds,
+                 error_class, consecutive),
             )
 
     def evidence(self, route: Route, step: str) -> tuple[float, float, float]:
