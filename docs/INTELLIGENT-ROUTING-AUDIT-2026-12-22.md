@@ -12,14 +12,15 @@ evidence, and the ordered next steps. It amends nothing in
 | --- | --- | --- |
 | `ons96/LLM-API-Key-Proxy` (`main`, `81dc42f`, 2026-12-20) | Full clone, history, remote branches, open issues and PRs | Audited |
 | `workload-router/` sidecar | Full source, 38 test modules, run locally | Audited and changed |
-| VPS 40 live services, New-API options/channels, SQLite DBs, `.env` | **No SSH key or host access from this sandbox** | **Not inspected** |
+| VPS 40 live services, New-API options/channels, SQLite DBs, `.env` | Read-only SSH on 2026-12-22; `.env` and secret files were not read | Audited; see section 12 |
 | `ons96/llm-provider-manager` (private) | GitHub metadata/tree only, not cloned | Not audited beyond metadata |
 | `ons96/task-board` (private) | Issue search through the GitHub integration only | Context only, not audited |
 
-Everything below about live deployment state comes from repository documents
-and is historical, not a fresh measurement. No credential was read, printed or
-stored. No live provider call was made. No VPS file, service or database was
-touched.
+Sections 2-11 were written before live access; statements there about live
+deployment state come from repository documents and are historical. Section 12
+records the later read-only live audit. No credential value was read, printed
+or stored. No live provider call was made. No VPS service was restarted and no
+VPS database was written.
 
 ## 2. Current architecture (as recorded in the repo)
 
@@ -275,3 +276,105 @@ Suggested order after the owner accepts the findings: merge #484, then #485
 then the local backoff branch (resolve the `STATE.md` conflict), and handle
 #488 separately after a decision on its risks. Full-suite run and live checks
 remain before any deploy, which also needs task-board #1462 resolved.
+
+## 12. Live VPS 40 read-only audit (2026-12-22)
+
+Access was provided with a dedicated SSH key in project secrets. A temporary
+iptables rule allowed this sandbox (`51.81.243.221`) to reach port 22; the host
+uses raw iptables (no `ufw`) with a custom `BB-SSH` chain. All commands were
+read-only. No service was restarted, no database was written, and `.env` and
+secret files were not read. Only names and non-secret paths/URLs from
+`/etc/newapi-sidecar/sidecar.env` were inspected.
+
+### Host baseline
+
+- Host `llm-gateway`, Ubuntu. Uptime 11 days. Memory 952 MiB total, 629 MiB
+  used, 322 MiB available. Root disk 48G, 33% used.
+- Active: `llm-gateway.service` (:8000, `/home/ubuntu/LLM-API-Key-Proxy`),
+  `new-api.service` (:8001, `/opt/new-api`, user `newapi`), a second New-API on
+  :3000 (`/home/ubuntu/new-api`, user `ubuntu`), `newapi-sidecar-canary.service`
+  (127.0.0.1:8124), `cliproxyapi.service` (127.0.0.1:8317) and
+  `zeroclaw.service` (127.0.0.1:8080).
+- `router-sidecar.service` is disabled. The only running sidecar is the unit
+  named `newapi-sidecar-canary.service`.
+- Health: gateway `/health` returned 200; New-API `/api/status` returned 200 on
+  both :8001 and :3000.
+
+### Sidecar live state
+
+- The base unit starts `/opt/newapi-sidecar/releases/ec88ffd/newapi_server.py`,
+  but drop-ins override it to release `67b9d29` and `User=root`, `Group=root`.
+  It listens on 127.0.0.1:8124. Release `67b9d29` is from Dec 15 and runs as
+  root. This unit override (root plus an HTTP listener) is a hardening risk to
+  review.
+- Non-secret environment: `NEWAPI_BASE_URL=http://127.0.0.1:3000/v1`,
+  `SIDECAR_DB=/var/lib/newapi-sidecar/ledger.db`, host 127.0.0.1, port 8124.
+  The live sidecar therefore uses the :3000 New-API instance, not :8001 as the
+  architecture note assumed.
+- Two New-API instances exist:
+  - :3000 `/home/ubuntu/new-api/one-api.db`: 65 channels (ids 2-67), 18
+    enabled, 47 status 3 (auto-disabled), `RetryTimes=0`. Includes channels 63
+    `sidecar:router-auto`, 64 `sidecar:router-code`, 65
+    `sidecar:router-balanced`, 66 `sidecar:gw-chat`, 67 `sidecar:gw-code`.
+  - :8001 `/opt/new-api/data/one-api.db`: 25 channels (ids 3-27), 23 enabled,
+    2 disabled, `RetryTimes=0`.
+- Deployed code in `67b9d29` already contains `PHASE_ROUTE_STEPS` and
+  `min_interval_seconds` (the #484 changes), but not semantic outcome classes
+  or the adaptive backoff from this branch.
+- Ledger `/var/lib/newapi-sidecar/ledger.db` (376 KB plus 4.1 MB WAL):
+  - 3 routes, all `context_window=400000`, `output_limit=32000`,
+    `shadow_price=1.0`, `latency_ms=2000`: `router-auto`
+    (`deepseek/deepseek-v4.1-flash-1214-free`, profiles `auto-chat`,
+    min_interval 0), `router-code` (`qwen3-coder-next:free`, profiles
+    `auto-coding`, min_interval 7.5), `router-balanced`
+    (`openai/gpt-oss-120b`, both profiles, min_interval 0).
+  - 105 routing decisions: 68 success, 37 failure. 91 in the last 7 days;
+    latest completed 2026-12-22 06:02 UTC. Failures: 19 `provider_rejection`,
+    6 `rate_limit`, 5 `invalid_response`, 5 `timeout`, 2 `upstream_failure`.
+    Successes by route: auto 25/38, balanced 19/33, code 24/34.
+  - 7 cooldown history rows, 0 active. Schema has the old 5 cooldown columns
+    (no `consecutive`); the new code migrates it on first open. The old
+    release also lacks `routing_decisions.verdict`; main's existing migration
+    adds it when a newer release opens the DB.
+  - `/var/lib/newapi-sidecar` also holds the older `sidecar.db` and about 60
+    ledger backups (many `pre-audit` copies from Dec 10-12). Not a correctness
+    problem, but pruning is a reasonable follow-up.
+
+### Gateway and task-board #1462
+
+- `~/LLM-API-Key-Proxy` is on `preserve/gateway-40-live-20261210` at `a7a588b`,
+  tracking a pushed remote branch and tag
+  `preserve/gateway-40-live-20261210/build-20261222-1-a7a588b`.
+- Commit `1b2ec0b` exists and is an ancestor of both HEAD and the pushed remote
+  branch, so the preservation premise of #1462 is stale. The branch's last two
+  commits are `f0b5d0b` (chain ordering and cache-affinity #1564) and `a7a588b`
+  (vision catalog test).
+- Four runtime config files are modified in the working tree and uncommitted:
+  `catalog.json.gz`, `providers_database.yaml`, `router_config.yaml`,
+  `virtual_models.yaml`. A checkout or reset must account for them.
+- Branch divergence against `main` (`81dc42f`): merge base `3e55c49`; 39 commits
+  only on the preserve branch and 42 only on main. PR #488 head (`a57cb22`) is
+  neither an ancestor nor a descendant of the preserve branch; its chain
+  ordering/cache affinity overlaps `f0b5d0b`. Merging both needs an owner
+  decision.
+- Task-board #1462 comment on 2026-12-22 confirms the branch push and leaves
+  the merge/cutover decision with the owner.
+
+### Corrections to repo-only assumptions
+
+- The one-brain/one-transport note says New-API :8001 is the transport. The
+  live sidecar actually calls New-API on :3000. Choose one transport instance
+  and update the architecture note before deploying sidecar changes.
+- PR #484 is still open, but its phase-header and min-interval behaviour is
+  already in live release `67b9d29`; the 400000 context-window values mentioned
+  in the PR body are confirmed in the live route metadata.
+- The running sidecar is called a canary and runs as root via a drop-in; a
+  production deploy must fix or explicitly accept that unit layout.
+
+### Not done
+
+- No file, unit, firewall rule or database on VPS 40 was changed by this
+  audit. The temporary SSH allow rule and the Freebuff key remain until the
+  owner removes them.
+- No live provider request was made. No upgrade was tested against a copy of
+  the live ledger. No gateway checkout or restart was performed.

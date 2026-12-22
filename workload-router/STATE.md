@@ -2229,3 +2229,28 @@ because it would serve private aliases without the strict-config audit.
   claim is not in the diff.
 - SSH note: OpenSSH and outbound SSH work from the audit sandbox, but no VPS
   host or key was provided; live VPS 40 inspection is still pending.
+
+## Live VPS 40 read-only audit - 2026-12-22
+
+- Access: temporary project secrets and a temporary iptables allow rule for
+  the sandbox IP. Read-only only; no restart, database write, config edit, or
+  `.env`/secret content read. Full findings in
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 12.
+- Live sidecar is `newapi-sidecar-canary.service` on 127.0.0.1:8124, release
+  `67b9d29`, overridden by drop-ins to run as root. It calls New-API on
+  `http://127.0.0.1:3000/v1` (not :8001 as the architecture note says). A
+  second New-API runs on :8001. Both have `RetryTimes=0`.
+- Ledger `/var/lib/newapi-sidecar/ledger.db`: 3 routes (all context 400000),
+  105 decisions (68 success, 37 failure; 91 in last 7 days; latest 2026-12-22
+  06:02 UTC), 7 historical cooldowns, 0 active. Release already has #484
+  phase/min-interval code; it lacks semantic outcomes and our backoff.
+  Ledger schema is old (5 cooldown columns, no verdict column); newer code
+  migrates on open.
+- Gateway `~/LLM-API-Key-Proxy` is on pushed `preserve/gateway-40-live-20261210`
+  at `a7a588b`; `1b2ec0b` is in HEAD and the remote branch. Preserve branch has
+  39 commits not on main and misses 42 main commits; 4 runtime config files
+  remain modified in the working tree. #1462 still needs the owner cutover
+  decision. PR #488 overlaps preserve branch commit `f0b5d0b`.
+- No VPS-side changes made by this audit; remove the temporary iptables rule
+  and Freebuff SSH key when finished. No upgrade tested against a live ledger
+  copy yet.
