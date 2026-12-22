@@ -143,8 +143,28 @@ def test_free_classes_and_zero_customer_price_for_credits():
     assert ledger.estimate_cost("sc.credits", 10, 10)["source"] == "free_tier"
 
 
+def test_min_interval_blocks_only_until_spacing_elapses():
+    ledger = QuotaLedger()
+    candidate = route(quota_type="unlimited", limits={}, min_interval_seconds=7.0)
+    ledger.configure(candidate)
+    identity = reserve(ledger, candidate, now=1000)
+    assert identity
+    ledger.start(identity, now=1000)
+    ledger.finish(identity, candidate, success=True,
+                  usage={"prompt_tokens": 1, "completion_tokens": 1},
+                  latency_ms=10, now=1001)
+    blocked = ledger.capacity(candidate, 1, 1, now=1006)
+    assert not blocked.feasible and blocked.reason == "min_interval"
+    assert blocked.retry_after == pytest.approx(1.0)
+    assert ledger.capacity(candidate, 1, 1, now=1007).feasible
+    cancelled = reserve(ledger, candidate, now=2000)
+    ledger.cancel(cancelled)
+    assert ledger.capacity(candidate, 1, 1, now=2001).feasible
+
+
 @pytest.mark.parametrize("changes", [dict(stream=1), dict(input_price="0"), dict(limits={"rpm": float("nan")}),
-                                  dict(key_id="*"), dict(alias="a,b"), dict(prior_success=0)])
+                                  dict(key_id="*"), dict(alias="a,b"), dict(prior_success=0),
+                                  dict(min_interval_seconds=-1)])
 def test_invalid_route_metadata(changes):
     with pytest.raises(ValueError):
         route(**changes)
