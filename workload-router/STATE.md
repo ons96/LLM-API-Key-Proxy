@@ -2211,3 +2211,21 @@ because it would serve private aliases without the strict-config audit.
 - Not deployed. Downgrade note: pre-change code inserts cooldowns with five
   positional values, so restore the DB copy before running an old release on
   a migrated ledger.
+
+## Pending PR review - 2026-12-22
+
+- Read-only review of #484, #485, #487, #488 recorded in
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 11. No PR merged,
+  nothing pushed, nothing deployed.
+- Merge check: all four merge cleanly onto `main`. #484 + #485 conflict only in
+  `tests/test_newapi_server.py` (both append an end-of-file test); combined
+  focused run 115 passed. Adding the local backoff branch conflicts only in
+  `STATE.md`; combined focused run including `test_cooldown_backoff.py` 122
+  passed. #487 Bun tests pass (10 tests); #488 focused checks pass in a temp
+  copy (111 tests, 13 subtests, `--noconftest`).
+- Main risks to decide before merge: #487 needs #484 for phase-header mapping
+  and an unbound `resolveHeaders` live check; #488 ordering ignores
+  `min_samples` and its task-timing file has no writer; #484's 400000 context
+  claim is not in the diff.
+- SSH note: OpenSSH and outbound SSH work from the audit sandbox, but no VPS
+  host or key was provided; live VPS 40 inspection is still pending.

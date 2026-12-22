@@ -232,3 +232,46 @@ Ordered by value per unit of risk:
 Session checkpoint appended to `workload-router/STATE.md`; brief note added to
 `workload-router/README.md`. This file is the persistent record for the next
 session.
+
+## 11. Pending PR review and merge check (2026-12-22)
+
+Read-only review of PR heads `#484` (`30d500f`), `#485` (`63903d5`), `#487`
+(`02cbdc7`) and `#488` (`a57cb22`). No PR was merged, nothing was pushed and
+nothing was deployed. All four merge cleanly onto `main` alone.
+
+- **#484 + #485:** one text conflict in
+  `workload-router/tests/test_newapi_server.py` (both append a test at the end
+  of the file). Keeping both tests gives 115 passed in the focused run
+  (`test_quota_ledger`, `test_route_policy`, `test_newapi_server`,
+  `test_newapi_runtime`). Claim gap: the PR body says the context-window ledger
+  values for the three routes were raised to 400000, but no such change is in
+  the diff or on `main`; it can only be live host state. Recheck before deploy.
+- **Local backoff branch + #484 + #485:** one text conflict in
+  `workload-router/STATE.md` (checkpoint sections); `quota_ledger.py`
+  auto-merges. After keeping both checkpoints, the focused run including
+  `test_cooldown_backoff.py` gives 122 passed.
+- **#487 (OMP adapter):** Bun 1.3.14 tests pass (10 tests, 40 expects); no
+  secret patterns. The docs rely on the `X-Phase-Router-Phase` to route-step
+  mapping that exists only in #484, so merge #484 first. The docs also state a
+  2026-12-19 VPS-40 live verification that the PR body says was not re-run;
+  treat it as unconfirmed. Risk: `installResolver` calls the captured
+  `model.resolveHeaders` unbound and does not restore it on a session model
+  change. Nits: phase override headers can disagree, `COUNTMATCHES` would fail
+  if a rule already has the `g` flag, and sessions without an id share the
+  default `omp-session` id.
+- **#488 (chain ordering, cache affinity):** no blockers. Focused checks in a
+  temp copy passed 111 tests plus 13 subtests, using `--noconftest` because
+  full app dependencies are not installed here. Risks: measured-time ordering
+  ignores `min_samples`; `data/chain_probe_timings.json` has no writer in the
+  PR; cache affinity can promote a warm candidate with no time prediction;
+  the legacy warm-cache bump now runs only when `_smart_fx is None`; the
+  `router_core` wiring is not tested. Not checked against VPS-40 telemetry.
+- **SSH access:** OpenSSH is present and outbound SSH works from this sandbox
+  (handshake reached `github.com:22`). No VPS host or key is available in the
+  environment yet. Live VPS 40 inspection is still pending credentials.
+
+Suggested order after the owner accepts the findings: merge #484, then #485
+(resolve the test-file conflict), then #487 (after #484 and a live OMP check),
+then the local backoff branch (resolve the `STATE.md` conflict), and handle
+#488 separately after a decision on its risks. Full-suite run and live checks
+remain before any deploy, which also needs task-board #1462 resolved.
