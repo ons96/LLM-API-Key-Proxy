@@ -552,3 +552,58 @@ def test_rate_limit_provider_error_returns_429(sidecar, monkeypatch):
     assert headers["Retry-After"] == "60"
     payload = json.loads(body)
     assert payload == {"error": "rate limited", "error_class": "rate_limit"}
+
+
+def test_scripted_session_records_semantic_and_operational_outcomes(sidecar):
+    server, runtime, _, scripts = sidecar
+    ledger = runtime.ledger
+    status, _, headers = call(server)
+    assert status == 200
+    attempt_id = headers["X-Router-Attempt-Id"]
+    status, body, _ = call(server, "/v1/router/outcome", raw=json.dumps({
+        "attempt_id": attempt_id, "grade": False, "verdict": "fail_test",
+        "duration_ms": 2500}))
+    assert status == 200 and json.loads(body)["recorded"] == "graded"
+    assert ledger.decision(attempt_id)["verdict"] == "fail_test"
+    assert ledger.outcomes()["semantic_failure"] == 1
+    assert ledger.db.execute("SELECT COUNT(*) FROM cooldowns").fetchone()[0] == 0
+
+    scripts.append("timeout")
+    status, body, headers = call(server, stream=True)
+    assert status == 200 and "[DONE]" not in body
+    failed = ledger.decision(headers["X-Router-Decision"])
+    assert failed["status"] == "failure" and failed["error_class"] == "timeout"
+    cooled = ledger.db.execute("SELECT error_class FROM cooldowns").fetchall()
+    assert [row["error_class"] for row in cooled] == ["timeout"]
+    assert ledger.outcomes() == {"success": 0, "semantic_failure": 1,
+                                 "operational_failure": 1, "unclassified": 0}
+    diagnostics = ledger.diagnostics()
+    assert diagnostics["outcomes"] == ledger.outcomes()
+
+
+def test_phase_router_header_maps_to_route_step(sidecar):
+    server, _, calls, _ = sidecar
+    payload = json.dumps({"model": "auto",
+                          "messages": [{"role": "user", "content": "hello"}]})
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "build_iteration"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-coding"
+    assert result["step"] == "implement"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "plan"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-coding"
+    assert result["step"] == "plan"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "build_iteration",
+                                    "X-Route-Step": "chat"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-chat"
+    assert result["step"] == "chat"
+    status, body, _ = call(server, "/v1/router/route", raw=payload,
+                           headers={"X-Phase-Router-Phase": "bogus"})
+    result = json.loads(body)
+    assert status == 200 and result["profile"] == "auto-chat"
+    assert result["step"] == "chat"
+    assert not calls

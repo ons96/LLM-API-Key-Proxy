@@ -2296,3 +2296,43 @@ because it would serve private aliases without the strict-config audit.
   backup before any downgrade.
 - Local loopback start against the migrated copy: `/health` 200,
   `/v1/router/diagnostics` 200, peak RSS about 34 MB. No provider request.
+
+## Semantic vs operational outcomes - 2026-12-19
+
+- Added outcome-class mapping over `routing_decisions` (task-board #1486):
+  graded `fail_build`/`fail_lint`/`fail_test`/`fail_scope`/`fail_tamper` verdicts
+  are `semantic_failure`; a failed provider attempt or oracle `timeout` is
+  `operational_failure`; only a graded `pass` is `success`. A clean HTTP 200
+  with no verdict, or `unknown`, stays `unclassified`.
+- `QuotaLedger.outcomes()` returns the counts and
+  `/v1/router/diagnostics["outcomes"]` exposes them. No new client payload, no
+  prompt or message columns, and no change to the OpenCode plugin were needed.
+- Proved in provider-free tests: a `fail_test` verdict lowers route evidence and
+  sends the next request to another route without a cooldown; a timeout records
+  `failure`/`timeout` and cools the route; a streamed success settles exactly
+  once with actual usage. Schema assertions check no prompt-like column exists.
+- Scope note: the issue body's `{deployment, outcome}` POST does not match the
+  canonical sidecar (`/v1/router/outcome` accepts only `{attempt_id, verdict,
+  grade, duration_ms}`), and OpenCode's `tool.execute.after` cannot read
+  response headers. This implements option (b) from the 2026-12-15 scope note.
+- No VPS deploy, service restart, or credential access.
+
+## Stage 0 decisions and Stage 1 merge cleanup - 2026-12-22
+
+- Stage 0 owner decisions: keep New-API on `:3000` as the single transport
+  (the live sidecar env already points there); leave the legacy gateway
+  untouched for now and defer #488 and task-board #1462; approve merge order
+  #484, #485, #487, #489; keep temporary VPS 40 access open for now. The
+  sidecar unit user is still open: the owner asked the cost of keeping the
+  current root layout.
+- Stage 1 merged: #484 (`48367b4`), #485 (`fc81781`), #487 (`b4f34f0`).
+  - #485 resolved `tests/test_newapi_server.py` by keeping both appended tests;
+    the focused suite passed 115 tests. Migration on a pre-upgrade live-ledger
+    copy preserved all counts and added `verdict` plus the cost/timing columns.
+  - #487 fixed the unbound wrapped resolver with `baseResolve.call(model,
+    signal)` and added a binding regression test; 11 Bun tests passed. No live
+    OMP turn was verified; the 2026-12-19 VPS check stays unconfirmed.
+  - #489 is rebased on `main` with the `STATE.md` conflict resolved by keeping
+    both sections; cooldown and focused tests are rerun before merge.
+- `docs/ARCHITECTURE-DECISION-2026-11-22.md` now records `:3000` as the chosen
+  transport. No VPS write, service restart, or deploy was done.

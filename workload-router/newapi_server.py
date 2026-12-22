@@ -47,6 +47,12 @@ COMMAND_SHORTCUTS = {
     "!uncensored": "uncensored-chat", "!coding": "coding-elite",
     "!fast": "chat-fast", "!smart": "chat-smart", "!rp": "chat-rp",
 }
+PHASE_ROUTE_STEPS = {
+    "plan": "plan",
+    "build_exploration": "explore",
+    "build_iteration": "implement",
+    "build_verification": "verify",
+}
 
 
 def model_listing() -> dict:
@@ -203,6 +209,14 @@ class Handler(BaseHTTPRequestHandler):
         self.response_committed = True
         self.close_connection = True
         self.wfile.write(encoded)
+
+    def route_step(self) -> str:
+        """Explicit X-Route-Step wins; otherwise map the phase-router header."""
+        step = self.headers.get("X-Route-Step", "")
+        if step:
+            return step
+        phase = self.headers.get("X-Phase-Router-Phase", "").strip().lower()
+        return PHASE_ROUTE_STEPS.get(phase, "")
 
     def authorized(self) -> bool:
         values = self.headers.get_all("Authorization", [])
@@ -481,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/v1/responses":
                 prepared = prepare(chat_payload_from_responses(payload),
                                    self.headers.get("X-Session-Id", ""),
-                                   self.headers.get("X-Route-Step", ""),
+                                   self.route_step(),
                                    default_output=self.server.default_output,
                                    compress=self.server.compress)
                 if prepared.work.streaming and prepared.work.tools:
@@ -498,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "X-Router-Attempt-Id": result.decision_id})
                 return
             prepared = prepare(payload, self.headers.get("X-Session-Id", ""),
-                               self.headers.get("X-Route-Step", ""),
+                               self.route_step(),
                                default_output=self.server.default_output,
                                compress=self.server.compress)
             if self.path == "/v1/router/route":

@@ -32,7 +32,7 @@ The binding decision is **one brain, one transport**
 | Layer | Component | Owns |
 | --- | --- | --- |
 | Brain | `workload-router/` Python sidecar (stdlib only) | profile/step classification, quota reservation and ledger, cooldowns, cost ordering, failover decision, attempt grading |
-| Transport | New-API on `:8001` (`RetryTimes=0`) | channels, provider keys, model mapping, channel priority |
+| Transport | New-API on `:3000` (`RetryTimes=0`) | channels, provider keys, model mapping, channel priority |
 | Rollback | Legacy FastAPI gateway / LiteLLM path on `:8000` | unchanged fallback path |
 
 Client traffic is OpenAI-compatible and uses the stable aliases `auto`,
@@ -406,6 +406,21 @@ or write to VPS 40 remain owner-gated.
 Gate for Stage 0: written decisions for 0.1 and 0.2, merge approval for 0.3,
 and a recorded unit and access decision for 0.4 and 0.5.
 
+#### Stage 0 owner decisions (2026-12-22)
+
+- 0.1 Transport: use the existing New-API on `:3000`. The architecture note is
+  updated; the live unit environment already matches.
+- 0.2 Gateway state: leave the legacy gateway untouched for now. Defer PR #488
+  and the #1462 preserve-branch reconciliation.
+- 0.3 Merge approval: approved #484, #485, #487, #489 in that order. Any future
+  deploy window still needs separate owner approval.
+- 0.4 Sidecar unit: still open. The owner asked how much time keeping the
+  current root layout saves. Answer: about 10-15 minutes of one-time setup
+  (create the user, change ownership of the release and ledger paths, edit the
+  unit drop-ins, restart and verify). Root still needs the release-path drift
+  cleaned up and accepts a root-run HTTP listener.
+- 0.5 Access cleanup: keep the temporary VPS 40 access open for now.
+
 ### Stage 1: repository-only merge cleanup (no deployment)
 
 Risk: low to medium. All tests are provider-free.
@@ -429,6 +444,20 @@ Risk: low to medium. All tests are provider-free.
 Gate: owner-approved merges; focused tests green; full suite shows only the
 same five environment-dependent failures seen on the untouched tree. No
 service restart or deploy in this stage.
+
+#### Stage 1 result (2026-12-22)
+
+- #484 merged as `48367b4`; #485 merged as `fc81781`. The
+  `tests/test_newapi_server.py` conflict kept both appended tests and the
+  focused set passed 115 tests. On a pre-upgrade live-ledger copy, opening with
+  the merged code preserved every count and added `verdict`, `cost_money`,
+  `cost_opportunity`, `elapsed_s`, and `oracle_ms`; no verdict rows existed yet.
+- #487 merged as `b4f34f0`. The wrapped resolver now calls the original with
+  `baseResolve.call(model, signal)`, and a new test proves `this` stays the
+  model; 11 Bun tests passed. The 2026-12-19 live OMP check remains unconfirmed.
+- #489 is rebased onto the new `main`; the `STATE.md` conflict kept both
+  sections. This record merges with #489.
+- #488 stays open pending the Stage 0.2 gateway decision.
 
 ### Stage 2: migration and rollback proof on a copied live ledger
 
@@ -552,7 +581,8 @@ These stay out of the current PR and need a new plan and tests before work:
   a paid route, new service, dependency, Redis, or second database.
 - The owner gates are: merge to `main`, any VPS write or service restart,
   runtime config edits, firewall/key changes, and any paid usage.
-- Current position: the plan is saved, PR #489 is open, and nothing is merged
-  or deployed. Stage 2 passed on a read-only copy of the live ledger and found
-  that PR #484 must land before any #489 deploy. The next concrete work is
-  Stage 0 owner decisions, owner merge approval, and then Stage 1.
+- Current position: Stage 0 decisions are recorded and Stage 1 is merged
+  (#484, #485, #487, and #489 with this record). Stage 2 passed on a read-only
+  copy of the live ledger, and the #484 dependency is now on `main`. Stage 3
+  waits only on the Stage 0.4 sidecar unit choice and an owner-approved deploy
+  window. Nothing is deployed; the gateway and #488 stay untouched.
