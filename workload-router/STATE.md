@@ -2186,6 +2186,117 @@ because it would serve private aliases without the strict-config audit.
   coding index alone would leave most of a wide catalog without a prior.
 - No code or test change in this step; VPS 40 was not modified.
 
+## Adaptive circuit-breaker cooldown - 2026-12-22
+
+- Context: independent audit session. Only this repository was accessible;
+  VPS 40, New-API live state, private `llm-provider-manager` and `task-board`
+  were not inspected live. No credential read, no live call, no deploy.
+- Full audit, research refresh, decisions and next steps:
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md`.
+- `quota_ledger.py`: `cooldowns` rows now carry a `consecutive` streak
+  (migrated in place with `ALTER TABLE ... ADD COLUMN ... DEFAULT 1`). Router
+  backoff is `base * 2 ** (streak - 1)`, jittered +/-20 % and capped at 900 s
+  (3600 s for `provider_rejection`), streak clamped at 8. Provider
+  `Retry-After` and reset times remain floors. `finish(success=True)` clears
+  the route/key cooldown rows and resets the streak; failed settlements do
+  not. First failure keeps the old base delay.
+- Declined for now with reasons in the audit: hedging (needs abortable
+  transport and loser settlement), synthetic recovery probes (cooldown expiry
+  plus real traffic is the half-open probe), multi-upstream rapid retries,
+  named breaker states. No new dependency or service.
+- Tests: new `tests/test_cooldown_backoff.py` (7 tests). Focused run: 75
+  passed. Full suite: 526 passed, 5 failed; the same 5 fail on the unmodified
+  tree in this sandbox (`test_verify_pristine` 3/7/8, `test_oracle`
+  yaml-edit, `test_client_feedback` captured-base).
+- Not deployed. Downgrade note: pre-change code inserts cooldowns with five
+  positional values, so restore the DB copy before running an old release on
+  a migrated ledger.
+
+## Pending PR review - 2026-12-22
+
+- Read-only review of #484, #485, #487, #488 recorded in
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 11. No PR merged,
+  nothing pushed, nothing deployed.
+- Merge check: all four merge cleanly onto `main`. #484 + #485 conflict only in
+  `tests/test_newapi_server.py` (both append an end-of-file test); combined
+  focused run 115 passed. Adding the local backoff branch conflicts only in
+  `STATE.md`; combined focused run including `test_cooldown_backoff.py` 122
+  passed. #487 Bun tests pass (10 tests); #488 focused checks pass in a temp
+  copy (111 tests, 13 subtests, `--noconftest`).
+- Main risks to decide before merge: #487 needs #484 for phase-header mapping
+  and an unbound `resolveHeaders` live check; #488 ordering ignores
+  `min_samples` and its task-timing file has no writer; #484's 400000 context
+  claim is not in the diff.
+- SSH note: OpenSSH and outbound SSH work from the audit sandbox, but no VPS
+  host or key was provided; live VPS 40 inspection is still pending.
+
+## Live VPS 40 read-only audit - 2026-12-22
+
+- Access: temporary project secrets and a temporary iptables allow rule for
+  the sandbox IP. Read-only only; no restart, database write, config edit, or
+  `.env`/secret content read. Full findings in
+  `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 12.
+- Live sidecar is `newapi-sidecar-canary.service` on 127.0.0.1:8124, release
+  `67b9d29`, overridden by drop-ins to run as root. It calls New-API on
+  `http://127.0.0.1:3000/v1` (not :8001 as the architecture note says). A
+  second New-API runs on :8001. Both have `RetryTimes=0`.
+- Ledger `/var/lib/newapi-sidecar/ledger.db`: 3 routes (all context 400000),
+  105 decisions (68 success, 37 failure; 91 in last 7 days; latest 2026-12-22
+  06:02 UTC), 7 historical cooldowns, 0 active. Release already has #484
+  phase/min-interval code; it lacks semantic outcomes and our backoff.
+  Ledger schema is old (5 cooldown columns, no verdict column); newer code
+  migrates on open.
+- Gateway `~/LLM-API-Key-Proxy` is on pushed `preserve/gateway-40-live-20261210`
+  at `a7a588b`; `1b2ec0b` is in HEAD and the remote branch. Preserve branch has
+  39 commits not on main and misses 42 main commits; 4 runtime config files
+  remain modified in the working tree. #1462 still needs the owner cutover
+  decision. PR #488 overlaps preserve branch commit `f0b5d0b`.
+- No VPS-side changes made by this audit; remove the temporary iptables rule
+  and Freebuff SSH key when finished. No upgrade tested against a live ledger
+  copy yet.
+
+## Live-state implementation plan - 2026-12-22
+
+- Wrote the staged plan in `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md`
+  section 13, based on the live audit. Added a factual revision line to
+  `../docs/ARCHITECTURE-DECISION-2026-11-22.md` about the `:3000` vs `:8001`
+  transport mismatch; the choice remains with the owner.
+- Stage 0 is owner decisions: pick one transport, reconcile the gateway
+  preserve branch and #1462, approve merge order, choose the sidecar unit
+  layout, and clean up temporary SSH access after the ledger copy.
+- Stage 1 is repository-only merge cleanup: #484 then #485 (keep both tests),
+  #487 after #484 (fix unbound `resolveHeaders`), then #489 (resolve the
+  `STATE.md` conflict), and #488 only after the gateway decision.
+- Stage 2 proves migration and rollback on a read-only copy of the live
+  ledger: preserve 3 routes, 105 decisions, 7 cooldown rows; idempotent open;
+  restore-before-downgrade drill; local loopback health check.
+- Stage 3 is an owner-gated sidecar deploy with a non-root unit decision, a
+  fresh backup, health check, one allowed real request, and rollback.
+- Stage 4 observes real traffic for one week against the recorded baseline.
+  Stage 5 keeps probes, multi-upstream retries, hedging, named breaker states,
+  scheduled catalog sync, S3/S4, and #488-style extras deferred until evidence
+  exists.
+- No code, merge, deploy, restart, or VPS write was done for this plan.
+
+## Stage 2 live-ledger copy proof - 2026-12-22
+
+- Copied `/var/lib/newapi-sidecar/ledger.db` plus WAL read-only to the
+  sandbox (integrity ok: 3 routes, 105 decisions, 7 cooldowns, 1260
+  quota_windows). No VPS write and no restart.
+- Hard dependency: `main` and PR #489 code fail to load the live routes with
+  `unexpected keyword argument 'min_interval_seconds'`; only PR #484 defines
+  that field (live route values 0.0, 0.0, 7.5). Deploying #489 without #484
+  would crash at startup.
+- Migration adds `verdict`, `cost_money`, `cost_opportunity`, `elapsed_s`,
+  `oracle_ms` to `routing_decisions` and `consecutive` (default 1) to
+  `cooldowns`; counts and all original column values are unchanged. A second
+  open changes nothing.
+- Rollback drill with release `67b9d29` code: old five-column cooldown write
+  works on the restored copy and fails on the migrated schema, so restore the
+  backup before any downgrade.
+- Local loopback start against the migrated copy: `/health` 200,
+  `/v1/router/diagnostics` 200, peak RSS about 34 MB. No provider request.
+
 ## Semantic vs operational outcomes - 2026-12-19
 
 - Added outcome-class mapping over `routing_decisions` (task-board #1486):
@@ -2205,3 +2316,23 @@ because it would serve private aliases without the strict-config audit.
   grade, duration_ms}`), and OpenCode's `tool.execute.after` cannot read
   response headers. This implements option (b) from the 2026-12-15 scope note.
 - No VPS deploy, service restart, or credential access.
+
+## Stage 0 decisions and Stage 1 merge cleanup - 2026-12-22
+
+- Stage 0 owner decisions: keep New-API on `:3000` as the single transport
+  (the live sidecar env already points there); leave the legacy gateway
+  untouched for now and defer #488 and task-board #1462; approve merge order
+  #484, #485, #487, #489; keep temporary VPS 40 access open for now. The
+  sidecar unit user is still open: the owner asked the cost of keeping the
+  current root layout.
+- Stage 1 merged: #484 (`48367b4`), #485 (`fc81781`), #487 (`b4f34f0`).
+  - #485 resolved `tests/test_newapi_server.py` by keeping both appended tests;
+    the focused suite passed 115 tests. Migration on a pre-upgrade live-ledger
+    copy preserved all counts and added `verdict` plus the cost/timing columns.
+  - #487 fixed the unbound wrapped resolver with `baseResolve.call(model,
+    signal)` and added a binding regression test; 11 Bun tests passed. No live
+    OMP turn was verified; the 2026-12-19 VPS check stays unconfirmed.
+  - #489 is rebased on `main` with the `STATE.md` conflict resolved by keeping
+    both sections; cooldown and focused tests are rerun before merge.
+- `docs/ARCHITECTURE-DECISION-2026-11-22.md` now records `:3000` as the chosen
+  transport. No VPS write, service restart, or deploy was done.
