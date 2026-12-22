@@ -35,6 +35,25 @@ VERDICTS = frozenset({
     "pass", "fail_build", "fail_lint", "fail_test",
     "fail_scope", "fail_tamper", "timeout", "unknown",
 })
+# Outcome classes derived from stored routing_decisions evidence. Semantic means
+# the provider answered but verification failed; operational means the provider
+# path failed or the oracle timed out. A clean 200 with no verdict stays
+# unclassified because dispatch alone is not correctness.
+SEMANTIC_VERDICTS = frozenset({
+    "fail_build", "fail_lint", "fail_test", "fail_scope", "fail_tamper",
+})
+OUTCOME_CLASSES = ("success", "semantic_failure", "operational_failure", "unclassified")
+
+
+def outcome_class(status: str, verdict: str | None) -> str:
+    """Map one routing_decisions row to a bounded outcome class."""
+    if verdict in SEMANTIC_VERDICTS:
+        return "semantic_failure"
+    if verdict == "timeout" or status == "failure":
+        return "operational_failure"
+    if verdict == "pass" and status == "success":
+        return "success"
+    return "unclassified"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS providers (
     provider_id TEXT PRIMARY KEY, base_url TEXT, env_var TEXT, quota_type TEXT,
@@ -711,13 +730,30 @@ class QuotaLedger:
                                          "oracle_s": round(values["oracle_ms"] / 1000, 3)}
                                   for name, values in sorted(by_class.items())}}
 
+    def outcomes(self) -> dict[str, int]:
+        """Count bounded outcome classes from routing_decisions only.
+
+        Reads the stored status and verdict columns. No prompt, message or
+        tool output text is stored or selected.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT status, verdict FROM routing_decisions "
+                "WHERE status IN ('success', 'failure')"
+            ).fetchall()
+        counts = {name: 0 for name in OUTCOME_CLASSES}
+        for row in rows:
+            counts[outcome_class(row["status"], row["verdict"])] += 1
+        return counts
+
     def diagnostics(self) -> dict:
         with self.lock:
             counts = dict(self.db.execute("SELECT status, COUNT(*) FROM routing_decisions GROUP BY status"))
             classes: dict[str, int] = {}
             for route in self.routes():
                 classes[route.free_class] = classes.get(route.free_class, 0) + 1
-            return {"attempts": counts, "catalog_models": self.db.execute("SELECT COUNT(*) FROM models WHERE active=1").fetchone()[0],
+            return {"attempts": counts, "outcomes": self.outcomes(),
+                    "catalog_models": self.db.execute("SELECT COUNT(*) FROM models WHERE active=1").fetchone()[0],
                     "active_cooldowns": self.db.execute("SELECT COUNT(*) FROM cooldowns WHERE until_at>?", (time.time(),)).fetchone()[0],
                     "free_classes": dict(sorted(classes.items())), "cost_7d": self.cost_report(7)}
 
