@@ -2367,3 +2367,26 @@ because it would serve private aliases without the strict-config audit.
   moved drop-in files; old release `67b9d29` remains. Restore the ledger before
   any downgrade because old code uses five-column cooldown inserts.
 - Next: Stage 4 observe for one week. No gateway cutover was done.
+
+## Gateway parity build (2026-12-23, local only)
+
+- Added sidecar model groups/tiers, intelligence ingest, health probing,
+  recovery re-add, chain snapshots, channel recheck and operator/HTTP control
+  surfaces. Plan and ordered owner-gated deploy steps:
+  `docs/GATEWAY-PARITY-PLAN.md`.
+- Files: new `model_groups.py`, `health_probe.py`, `config/model_intelligence.json`
+  (247 ranked models), `deploy/newapi-sidecar.env.example`; changed
+  `quota_ledger.py`, `route_policy.py`, `newapi_runtime.py`,
+  `newapi_server.py`, `newapi_catalog.py`, `newapi_operator.py`.
+- New tables only (`route_availability`, `probe_results`, `route_intelligence`,
+  `chain_snapshots`); `routes.metadata` unchanged for rollback. Probes and
+  chain refresh are off by default via env.
+- Fresh review simplified shared healthy-state updates, avoided score-table
+  reads for infeasible routes, removed an unused probe-cycle argument and
+  narrowed the New-API admin helper to enable-only sidecar channels.
+- Tests: `test_model_groups.py`, `test_tier_routing.py`,
+  `test_health_probe.py`, `test_routing_control_api.py`.
+  Focused set: 230 passed. Full suite: 563 passed, 4 pre-existing failures
+  (`test_client_feedback` 3, `test_oracle` YAML parser).
+- Not done: no deploy, restart, VPS write, channel edit or live provider
+  request.

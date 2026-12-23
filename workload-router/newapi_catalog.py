@@ -217,6 +217,18 @@ class AdminClient:
         for index, route in enumerate(ordered):
             self.call("PUT", "/api/channel/", {"id": route.channel_id, "priority": len(ordered) - index})
 
+    def enable_channel(self, channel_id: int) -> dict:
+        """Re-enable only a sidecar-owned channel; never disables or touches others."""
+        identity = token_count(channel_id, "channel_id")
+        if identity <= 0:
+            raise ValueError("invalid channel id")
+        channel = self.call("GET", "/api/channel/" + str(identity))
+        if (not isinstance(channel, dict) or channel.get("id") != identity
+                or not str(channel.get("name", "")).startswith("sidecar:")):
+            raise CatalogError("only sidecar-owned channels can be enabled")
+        self.call("PUT", "/api/channel/", {"id": identity, "status": 1})
+        return {"id": identity, "status": 1}
+
     def refresh_channel(self, channel_id: int, model_ids: list[str]) -> int:
         """Add discovered models to an ordinary channel without removing its aliases."""
         identity = token_count(channel_id, "channel_id")
