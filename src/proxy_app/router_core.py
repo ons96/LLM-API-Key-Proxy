@@ -3712,29 +3712,28 @@ class RouterCore:
             )
         )
 
-        # ponytail: Phase 2.A cache-warm sort bump. If this request's stable
-        # prefix (system prompt + tool schemas) was served by a candidate in
-        # the last 300s with cached_tokens > 0, that candidate has a warm
-        # prompt cache on the upstream (Anthropic 5min / OpenAI 1hr). Move it
-        # to index 0 so we re-use the cache (0.1x-0.5x input cost + lower
-        # TTFT). Falls through silently when no warm candidate found.
+        # Phase 2.A cache-warm lookup (#1564): the smart selector decides
+        # whether a warm prompt cache may keep the same model, using
+        # quality-eligible candidates and a time margin. When the smart stack
+        # is off, keep the legacy unconditional bump.
+        _warm_cache = None
         try:
             prefix_hash = self._prefix_hash(request)
             if prefix_hash:
-                warm = self._prompt_cache_lookup(prefix_hash)
-                if warm:
-                    warm_provider, warm_model = warm
-                    for idx, c in enumerate(available_candidates):
-                        if c.provider == warm_provider and c.model == warm_model and idx > 0:
-                            available_candidates.insert(0, available_candidates.pop(idx))
-                            logger.info(
-                                f"[{request_id}] cache-warm sort bump: "
-                                f"promoted {warm_provider}/{warm_model} idx {idx} -> 0"
-                            )
-                            break
+                _warm_cache = self._prompt_cache_lookup(prefix_hash)
+            if self._smart_fx is None and _warm_cache:
+                warm_provider, warm_model = _warm_cache
+                for idx, c in enumerate(available_candidates):
+                    if c.provider == warm_provider and c.model == warm_model and idx > 0:
+                        available_candidates.insert(0, available_candidates.pop(idx))
+                        logger.info(
+                            f"[{request_id}] cache-warm sort bump (legacy): "
+                            f"promoted {warm_provider}/{warm_model} idx {idx} -> 0"
+                        )
+                        break
         except Exception as _bump_exc:
             logger.debug(
-                f"[{request_id}] cache-warm sort bump skipped: "
+                f"[{request_id}] cache-warm lookup skipped: "
                 f"{type(_bump_exc).__name__}: {_bump_exc!r}"
             )
 
@@ -3811,10 +3810,20 @@ class RouterCore:
                         for c in available_candidates
                     ],
                     session_key=request.get("session_id"),
+                    warm_cache=_warm_cache,
                     output_tokens=_out_tokens,
                 )
                 _header = _fmt(_result, request.get("model", ""))
                 logger.info("[%s] X-Route-Chain: %s", request_id, _header)
+                if _warm_cache is not None:
+                    logger.info(
+                        "[%s] cache-affinity: warm=%s/%s decision=%s tier=%s",
+                        request_id,
+                        _warm_cache[0],
+                        _warm_cache[1],
+                        _result.cache_decision or "none",
+                        int(_tier),
+                    )
                 if self._smart_log_decision is not None:
                     try:
                         self._smart_log_decision(

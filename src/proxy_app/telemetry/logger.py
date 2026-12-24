@@ -586,6 +586,24 @@ class TelemetryLogger(CustomLogger):
                         cache_rows.append(
                             (cp, cm, prefix_hash, now_ts, int(ev.cached_tokens or 0))
                         )
+                        if ev.cached_tokens:
+                            prompt_toks = int(ev.prompt_tokens or 0)
+                            ratio = (
+                                min(1.0, ev.cached_tokens / prompt_toks)
+                                if prompt_toks
+                                else 0.0
+                            )
+                            est_saved_ms = round(float(ev.ttft_ms or 0.0) * ratio)
+                            log.info(
+                                "cache_hit provider=%s model=%s cached_tokens=%d "
+                                "prompt_tokens=%d ratio=%.2f est_saved_ms=%d",
+                                cp,
+                                cm,
+                                int(ev.cached_tokens),
+                                prompt_toks,
+                                ratio,
+                                est_saved_ms,
+                            )
             conn.executemany(
                 """INSERT INTO llm_events
                    (request_id, ts_start, ts_end, ts_first_token, model, provider, stream,

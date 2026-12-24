@@ -344,6 +344,7 @@ def regenerate(
             ts = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
             backup_path = config_path.with_name(f"{config_path.name}.bak-pre-regen-{ts}")
             shutil.copy2(config_path, backup_path)
+            reorder_chains.prune_backups(config_path)
             shutil.copy2(staging, config_path)
             report["wrote"] = True
             report["log"].append(f"WROTE {config_path} (backup: {backup_path.name})")
