@@ -11,6 +11,7 @@ from typing import Callable, Iterator
 from urllib import error, request
 from urllib.parse import urlsplit
 
+from model_groups import alias_group
 from provider_adapter import (
     OpenAICompatibleAdapter, ProviderCompletion, ProviderError, ProviderRequest,
     _NoRedirect, _http_error_class, _normalize_adapter_exception, _retry_hints,
@@ -212,9 +213,13 @@ def prepare(payload: dict, session_id: str = "", step: str = "", *,
     web = "web_search_options" in compacted or any(
         str(tool.get("type", "")).startswith("web_search") for tool in tools
     )
+    group = alias_group(model)
     work = Work(profile, step, compact, output, bool(tools),
                 compacted.get("response_format") is not None, web,
-                compacted.get("stream", False), session_id)
+                compacted.get("stream", False), session_id,
+                min_intelligence=group.intelligence_floor,
+                intelligence_weight=group.intelligence_weight,
+                tier=group.tier)
     # Include all tool definitions even when the message prefix is long.
     prefix = json.dumps({"messages": compacted["messages"]}, sort_keys=True, ensure_ascii=False)[:4096]
     prefix += json.dumps(tools, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -496,7 +501,8 @@ class Runtime:
                              self.ledger, free_only=self.free_only, weights=self.weights,
                              preferred_id=preferred, cache_tokens=cached,
                              explore=self.explore if explore is None else explore,
-                             include_infeasible=include_infeasible)
+                             include_infeasible=include_infeasible,
+                             disabled_ids=self.ledger.disabled_route_ids())
         seen: set[tuple[str, str, str]] = set()
         unique = []
         for item in ranked:

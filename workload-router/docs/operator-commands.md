@@ -163,3 +163,64 @@ No operator command, sidecar canary or client loop from this milestone was run
 against VPS-40. Real free-provider refresh/usage, compatibility exceptions,
 resource/load and rollback remain gated; do not change the live native v1 retry
 policy or current gateway to make the local tests pass.
+
+## `intelligence`
+
+Resolves a 0-1 intelligence score per route from the gateway ranking files, a
+committed JSON snapshot or explicit overrides. Scores go in the separate
+`route_intelligence` table; route metadata and existing tables keep their old
+shape, so an older release can still read the ledger. Preview is the default;
+`--apply` writes only the score table.
+
+```sh
+python3 newapi_operator.py intelligence \
+    --rankings ../config/model_rankings.yaml \
+    --chat-rankings ../config/chat_model_rankings.yaml
+python3 newapi_operator.py intelligence \
+    --snapshot config/model_intelligence.json \
+    --scores /etc/newapi-sidecar/scores.json --apply
+```
+
+`--scores` is a JSON object of `{route_id|alias|model_id: 0..1}` overrides for
+models missing from the rankings. `--write-snapshot PATH` stores the merged
+ranking table as JSON. Routes with no match stay unranked and remain eligible;
+tier aliases then charge their full intelligence gap. See
+`GATEWAY-PARITY-PLAN.md` for the tier floors.
+
+## `health`
+
+Read-only by default: per-route availability state, consecutive failures, last
+probe, next probe time, intelligence score and which routes are due for a
+probe. `--probe` sends one tiny non-streaming completion (`--max-tokens`,
+default 1) to each due route through the audited relay, records the result and
+re-adds a recovered route. It respects cooldown expiry, quota capacity and
+`min_interval`, never probes paid routes, and `--no-include-limited` restricts
+probes to `free_unlimited` routes. `--reenable-channels` first enables only
+`sidecar:*` channels that New-API set to status 3.
+
+```sh
+python3 newapi_operator.py health
+python3 newapi_operator.py health --probe
+```
+
+## `chains`
+
+Shows the current per-alias fallback order (same policy as requests): tier,
+intelligence floor, score, reason and availability. `--refresh` also saves the
+snapshot to the ledger for `/v1/router/chains`.
+
+```sh
+python3 newapi_operator.py chains
+python3 newapi_operator.py chains --refresh
+```
+
+## `recheck-channels`
+
+Reports sidecar-owned `sidecar:*` New-API channels and their status. `--apply`
+re-enables only those configured sidecar channels with status 3 (auto-disabled);
+all other channels are ignored.
+
+```sh
+python3 newapi_operator.py recheck-channels
+python3 newapi_operator.py recheck-channels --apply
+```

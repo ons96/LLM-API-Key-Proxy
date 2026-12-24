@@ -15,12 +15,28 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 import threading
 import time
 from typing import Iterator
 import uuid
 
+
+# Circuit-breaker backoff policy. The first failure of a route keeps the old
+# per-error base delay; repeated failures without an observed success double it,
+# with bounded jitter so a provider outage does not synchronise every client,
+# and a hard cap so a recovered provider is still retried eventually.
+COOLDOWN_DEFAULTS = {"rate_limit": 30.0, "upstream_failure": 15.0, "timeout": 5.0,
+                     "network_error": 10.0, "invalid_response": 60.0,
+                     "provider_error": 30.0, "provider_rejection": 300.0}
+COOLDOWN_MAX_SECONDS = 900.0
+COOLDOWN_MAX_BY_CLASS = {"provider_rejection": 3600.0}
+COOLDOWN_JITTER = 0.2
+COOLDOWN_MAX_STREAK = 8
+# After this many consecutive failed recovery probes a route is marked
+# `disabled` and only a successful probe (or real success) re-adds it.
+PROBE_DISABLE_AFTER = 3
 
 AXES = {"rpm", "rpd", "tpm", "tpd", "credits", "credits_day", "money_day", "money_month"}
 QUOTA_TYPES = {"unlimited", "rate_limited", "credit_based", "paid", "unknown"}
@@ -35,6 +51,25 @@ VERDICTS = frozenset({
     "pass", "fail_build", "fail_lint", "fail_test",
     "fail_scope", "fail_tamper", "timeout", "unknown",
 })
+# Outcome classes derived from stored routing_decisions evidence. Semantic means
+# the provider answered but verification failed; operational means the provider
+# path failed or the oracle timed out. A clean 200 with no verdict stays
+# unclassified because dispatch alone is not correctness.
+SEMANTIC_VERDICTS = frozenset({
+    "fail_build", "fail_lint", "fail_test", "fail_scope", "fail_tamper",
+})
+OUTCOME_CLASSES = ("success", "semantic_failure", "operational_failure", "unclassified")
+
+
+def outcome_class(status: str, verdict: str | None) -> str:
+    """Map one routing_decisions row to a bounded outcome class."""
+    if verdict in SEMANTIC_VERDICTS:
+        return "semantic_failure"
+    if verdict == "timeout" or status == "failure":
+        return "operational_failure"
+    if verdict == "pass" and status == "success":
+        return "success"
+    return "unclassified"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS providers (
     provider_id TEXT PRIMARY KEY, base_url TEXT, env_var TEXT, quota_type TEXT,
@@ -80,13 +115,39 @@ CREATE INDEX IF NOT EXISTS quota_lookup ON quota_windows(
 CREATE TABLE IF NOT EXISTS cooldowns (
     provider_id TEXT NOT NULL, model_id TEXT NOT NULL, key_id TEXT NOT NULL,
     until_at REAL NOT NULL, error_class TEXT NOT NULL,
+    consecutive INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (provider_id, model_id, key_id)
 );
 CREATE TABLE IF NOT EXISTS benchmark_runs (
     id TEXT PRIMARY KEY, created_at REAL NOT NULL, task_hash TEXT NOT NULL,
     seed INTEGER NOT NULL, summary TEXT
 );
+CREATE TABLE IF NOT EXISTS route_availability (
+    route_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'healthy',
+    consecutive_failures INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+    last_success_at REAL, last_failure_at REAL, last_probe_at REAL,
+    next_probe_at REAL, recovered_at REAL, updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS probe_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, route_id TEXT NOT NULL,
+    probed_at REAL NOT NULL, ok INTEGER NOT NULL, error_class TEXT,
+    latency_ms REAL
+);
+CREATE INDEX IF NOT EXISTS probe_results_route ON probe_results(route_id, probed_at);
+CREATE TABLE IF NOT EXISTS route_intelligence (
+    route_id TEXT PRIMARY KEY, intelligence REAL NOT NULL,
+    source TEXT NOT NULL, updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chain_snapshots (
+    snapshot_key TEXT PRIMARY KEY, metadata TEXT NOT NULL, updated_at REAL NOT NULL
+);
 """
+AVAILABILITY_STATES = frozenset({"healthy", "degraded", "disabled"})
+AVAILABILITY_DEFAULT = {
+    "state": "healthy", "consecutive_failures": 0, "last_error": None,
+    "last_success_at": None, "last_failure_at": None, "last_probe_at": None,
+    "next_probe_at": None, "recovered_at": None,
+}
 
 
 def nonnegative(value: object, name: str) -> float:
@@ -117,6 +178,35 @@ def cost_or_none(value: object, name: str) -> float | None:
     if math.isnan(number) or number < 0:
         raise ValueError(f"{name} must be a finite non-negative number")
     return None if math.isinf(number) else number
+
+
+def _mark_route_healthy(db: sqlite3.Connection, route_id: str, current: float, *,
+                        success_at: float | None = None,
+                        probe_at: float | None = None) -> None:
+    """Shared healthy transition for real success and probe recovery."""
+    previous = db.execute(
+        "SELECT state, recovered_at FROM route_availability WHERE route_id=?",
+        (route_id,),
+    ).fetchone()
+    if previous is None:
+        db.execute(
+            """INSERT INTO route_availability
+               (route_id, state, consecutive_failures, last_error,
+                last_success_at, last_probe_at, updated_at)
+               VALUES (?, 'healthy', 0, NULL, ?, ?, ?)""",
+            (route_id, success_at, probe_at, current),
+        )
+        return
+    recovered = (current if previous["state"] != "healthy"
+                 else previous["recovered_at"])
+    db.execute(
+        """UPDATE route_availability SET state='healthy',
+           consecutive_failures=0, last_error=NULL,
+           last_success_at=COALESCE(?, last_success_at),
+           last_probe_at=COALESCE(?, last_probe_at),
+           next_probe_at=NULL, recovered_at=?, updated_at=? WHERE route_id=?""",
+        (success_at, probe_at, recovered, current, route_id),
+    )
 
 
 def _percentile(values: list[float], fraction: float) -> float:
@@ -167,6 +257,7 @@ class Route:
     cache_ttl_seconds: float = 600.0
     prefill_ms_per_token: float = 0.015
     handoff_ms: float = 25.0
+    min_interval_seconds: float = 0.0
     profiles: tuple[str, ...] = ("auto-coding", "auto-chat")
     limits: dict[str, float] = field(default_factory=dict)
     provider_limits: dict[str, float] = field(default_factory=dict)
@@ -197,7 +288,7 @@ class Route:
                      "daily_budget", "monthly_budget"):
             if getattr(self, name) is not None:
                 nonnegative(getattr(self, name), name)
-        for name in ("shadow_price", "latency_ms", "prior_success", "prior_failure", "cache_ttl_seconds", "prefill_ms_per_token", "handoff_ms"):
+        for name in ("shadow_price", "latency_ms", "prior_success", "prior_failure", "cache_ttl_seconds", "prefill_ms_per_token", "handoff_ms", "min_interval_seconds"):
             nonnegative(getattr(self, name), name)
         if not self.prior_success or not self.prior_failure:
             raise ValueError("Beta priors must be positive")
@@ -298,6 +389,10 @@ class QuotaLedger:
         for column in ("cost_money", "cost_opportunity", "elapsed_s", "oracle_ms"):
             if column not in columns:
                 self.db.execute(f"ALTER TABLE routing_decisions ADD COLUMN {column} REAL")
+        # Circuit-breaker streak for ledgers created before adaptive cooldowns.
+        cooldown_columns = {row[1] for row in self.db.execute("PRAGMA table_info(cooldowns)")}
+        if "consecutive" not in cooldown_columns:
+            self.db.execute("ALTER TABLE cooldowns ADD COLUMN consecutive INTEGER NOT NULL DEFAULT 1")
         self.lock = threading.RLock()
 
     @contextmanager
@@ -407,6 +502,16 @@ class QuotaLedger:
         ).fetchone()[0]
         if until is not None and until > now:
             return Capacity(False, "cooldown", retry_after=until - now)
+        if route.min_interval_seconds:
+            last = self.db.execute(
+                """SELECT MAX(created_at) FROM routing_decisions
+                   WHERE provider_id=? AND model_id=? AND key_id=?
+                   AND status IN ('reserved', 'started', 'success', 'failure')""",
+                (route.provider_id, route.model_id, route.key_id),
+            ).fetchone()[0]
+            if last is not None and now < last + route.min_interval_seconds:
+                return Capacity(False, "min_interval",
+                                retry_after=last + route.min_interval_seconds - now)
         amounts = self._amounts(route, input_tokens, output_tokens)
         if not math.isfinite(amounts["credits"]):
             return Capacity(False, "unknown_pricing")
@@ -545,26 +650,76 @@ class QuotaLedger:
                  int(estimated), amounts["credits"], ttft_ms, reasoning_ttft_ms, latency_ms,
                  tps, error_class, None if quality is None else int(quality), latency_ms / 1000, identity),
             )
+            if success:
+                # A real upstream success ends the failure streak and clears any
+                # expired or key-wide (auth) cooldown for this credential route.
+                db.execute(
+                    """DELETE FROM cooldowns WHERE provider_id=? AND key_id=?
+                       AND model_id IN (?, '*')""",
+                    (route.provider_id, route.key_id, route.model_id),
+                )
+                # A real success also re-adds a degraded or disabled route.
+                _mark_route_healthy(db, route.route_id, current, success_at=current)
 
     def cooldown(self, route: Route, error_class: str, *, retry_after: float | None = None,
                  reset_at: float | None = None, status_code: int | None = None,
                  now: float | None = None) -> None:
+        """Open or extend the circuit with exponential backoff and jitter.
+
+        Only the router-computed backoff is jittered. A provider-stated
+        `Retry-After` or quota reset time is a floor and is never shortened.
+        """
         current = time.time() if now is None else now
-        defaults = {"rate_limit": 30, "upstream_failure": 15, "timeout": 5,
-                    "network_error": 10, "invalid_response": 60, "provider_rejection": 300}
-        seconds = defaults.get(error_class, 30)
-        if retry_after is not None:
-            seconds = max(seconds, nonnegative(retry_after, "retry_after"))
-        if reset_at is not None:
-            seconds = max(seconds, nonnegative(reset_at, "reset_at") - current)
         # An auth error is key-wide, not a reason to retry another model on it.
         model = "*" if status_code in {401, 403} else route.model_id
         with self.transaction() as db:
+            row = db.execute(
+                """SELECT consecutive, until_at, error_class FROM cooldowns
+                   WHERE provider_id=? AND model_id=? AND key_id=?""",
+                (route.provider_id, model, route.key_id),
+            ).fetchone()
+            # A streak is only continued by a failure on an already-cooled
+            # route; a fresh row after recovery starts again at the base delay.
+            consecutive = min(COOLDOWN_MAX_STREAK, (row["consecutive"] + 1) if row else 1)
+            base = COOLDOWN_DEFAULTS.get(error_class, COOLDOWN_DEFAULTS["provider_error"])
+            cap = COOLDOWN_MAX_BY_CLASS.get(error_class, COOLDOWN_MAX_SECONDS)
+            backoff = base * (2 ** (consecutive - 1))
+            jittered = backoff * random.uniform(1 - COOLDOWN_JITTER, 1 + COOLDOWN_JITTER)
+            seconds = min(cap, jittered)
+            if retry_after is not None:
+                seconds = max(seconds, nonnegative(retry_after, "retry_after"))
+            if reset_at is not None:
+                seconds = max(seconds, nonnegative(reset_at, "reset_at") - current)
             db.execute(
-                """INSERT INTO cooldowns VALUES (?, ?, ?, ?, ?)
+                """INSERT INTO cooldowns VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(provider_id, model_id, key_id) DO UPDATE SET
-                   until_at=MAX(until_at, excluded.until_at), error_class=excluded.error_class""",
-                (route.provider_id, model, route.key_id, current + seconds, error_class),
+                   until_at=MAX(until_at, excluded.until_at),
+                   error_class=excluded.error_class,
+                   consecutive=excluded.consecutive""",
+                (route.provider_id, model, route.key_id, current + seconds,
+                 error_class, consecutive),
+            )
+            until = db.execute(
+                """SELECT MAX(until_at) FROM cooldowns WHERE provider_id=?
+                   AND model_id IN (?, '*') AND key_id=?""",
+                (route.provider_id, route.model_id, route.key_id),
+            ).fetchone()[0]
+            # Mirror the health state for diagnostics and the probe scheduler.
+            # A disabled route stays disabled until a probe or real success.
+            db.execute(
+                """INSERT INTO route_availability
+                   (route_id, state, consecutive_failures, last_error,
+                    last_failure_at, next_probe_at, updated_at)
+                   VALUES (?, 'degraded', 1, ?, ?, ?, ?)
+                   ON CONFLICT(route_id) DO UPDATE SET
+                   state=CASE WHEN route_availability.state='disabled'
+                              THEN 'disabled' ELSE 'degraded' END,
+                   consecutive_failures=route_availability.consecutive_failures + 1,
+                   last_error=excluded.last_error,
+                   last_failure_at=excluded.last_failure_at,
+                   next_probe_at=excluded.next_probe_at,
+                   updated_at=excluded.updated_at""",
+                (route.route_id, error_class, current, until, current),
             )
 
     def evidence(self, route: Route, step: str) -> tuple[float, float, float]:
@@ -700,15 +855,307 @@ class QuotaLedger:
                                          "oracle_s": round(values["oracle_ms"] / 1000, 3)}
                                   for name, values in sorted(by_class.items())}}
 
+    def outcomes(self) -> dict[str, int]:
+        """Count bounded outcome classes from routing_decisions only.
+
+        Reads the stored status and verdict columns. No prompt, message or
+        tool output text is stored or selected.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT status, verdict FROM routing_decisions "
+                "WHERE status IN ('success', 'failure')"
+            ).fetchall()
+        counts = {name: 0 for name in OUTCOME_CLASSES}
+        for row in rows:
+            counts[outcome_class(row["status"], row["verdict"])] += 1
+        return counts
+
+    def availability(self, route_id: str) -> dict:
+        """Return bounded health state for one route; unknown rows are healthy."""
+        with self.lock:
+            row = self.db.execute(
+                """SELECT state, consecutive_failures, last_error, last_success_at,
+                          last_failure_at, last_probe_at, next_probe_at, recovered_at
+                   FROM route_availability WHERE route_id=?""",
+                (route_id,),
+            ).fetchone()
+        if row is None:
+            return {"route_id": route_id, **AVAILABILITY_DEFAULT}
+        return {"route_id": route_id, **dict(row)}
+
+    def availability_map(self) -> dict[str, dict]:
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT route_id, state, consecutive_failures, last_error,
+                          last_success_at, last_failure_at, last_probe_at,
+                          next_probe_at, recovered_at FROM route_availability"""
+            ).fetchall()
+        return {row["route_id"]: dict(row) for row in rows}
+
+    def disabled_route_ids(self) -> frozenset[str]:
+        """Routes removed from the active chain after repeated probe failures."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT route_id FROM route_availability WHERE state='disabled'"
+            ).fetchall()
+        return frozenset(row["route_id"] for row in rows)
+
+    def routes_due_for_probe(self, *, now: float | None = None,
+                             include_limited: bool = True) -> list[Route]:
+        """Degraded/disabled routes whose cooldown has expired and can be retried."""
+        current = time.time() if now is None else nonnegative(now, "now")
+        with self.lock:
+            rows = {
+                row["route_id"]: row for row in self.db.execute(
+                    "SELECT route_id, state, next_probe_at FROM route_availability "
+                    "WHERE state IN ('degraded', 'disabled')"
+                ).fetchall()
+            }
+            if not rows:
+                return []
+            routes = self.routes()
+        due = []
+        for route in routes:
+            row = rows.get(route.route_id)
+            if row is None:
+                continue
+            next_at = row["next_probe_at"]
+            if next_at is not None and next_at > current:
+                continue
+            if route.free_class == "paid":
+                continue
+            if not include_limited and route.free_class != "free_unlimited":
+                continue
+            # Respect learned/configured quota and min-interval before spending
+            # even one probe token on the route.
+            if not self.capacity(route, 16, 1, current).feasible:
+                continue
+            due.append(route)
+        return due
+
+    def record_probe(self, route: Route, ok: bool, *, error_class: str | None = None,
+                     latency_ms: float = 0.0, disable_after: int = PROBE_DISABLE_AFTER,
+                     now: float | None = None) -> dict:
+        """Record one recovery probe; success re-adds the route to its chains."""
+        if not isinstance(ok, bool):
+            raise ValueError("probe result must be a boolean")
+        latency_ms = nonnegative(latency_ms, "latency_ms")
+        disable_after = token_count(disable_after, "disable_after")
+        if not 1 <= disable_after <= 100:
+            raise ValueError("disable_after must be between 1 and 100")
+        current = time.time() if now is None else nonnegative(now, "now")
+        error = None
+        if not ok:
+            error = error_class if isinstance(error_class, str) and error_class else "provider_error"
+            if len(error) > 64 or any(ord(char) < 32 for char in error):
+                raise ValueError("invalid probe error class")
+            self.cooldown(route, error, now=current)
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO probe_results (route_id, probed_at, ok, error_class, latency_ms)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (route.route_id, current, int(ok), error, latency_ms),
+            )
+            if ok:
+                db.execute(
+                    """DELETE FROM cooldowns WHERE provider_id=? AND key_id=?
+                       AND model_id IN (?, '*')""",
+                    (route.provider_id, route.key_id, route.model_id),
+                )
+                _mark_route_healthy(db, route.route_id, current, probe_at=current)
+            else:
+                cooldown = db.execute(
+                    """SELECT until_at, consecutive FROM cooldowns
+                       WHERE provider_id=? AND model_id IN (?, '*') AND key_id=?
+                       ORDER BY until_at DESC LIMIT 1""",
+                    (route.provider_id, route.model_id, route.key_id),
+                ).fetchone()
+                until = cooldown["until_at"] if cooldown is not None else current
+                streak = cooldown["consecutive"] if cooldown is not None else 1
+                state = "disabled" if streak >= disable_after else "degraded"
+                db.execute(
+                    """INSERT INTO route_availability
+                       (route_id, state, consecutive_failures, last_error,
+                        last_failure_at, last_probe_at, next_probe_at, updated_at)
+                       VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+                       ON CONFLICT(route_id) DO UPDATE SET
+                       state=CASE WHEN route_availability.state='disabled'
+                                  THEN 'disabled' ELSE excluded.state END,
+                       last_error=excluded.last_error,
+                       last_probe_at=excluded.last_probe_at,
+                       next_probe_at=excluded.next_probe_at,
+                       updated_at=excluded.updated_at""",
+                    (route.route_id, state, error, current, current, until, current),
+                )
+        return self.availability(route.route_id)
+
+    def route_intelligence(self, route_id: str) -> float | None:
+        """Known 0-1 intelligence score for a route, or None (it stays eligible)."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT intelligence FROM route_intelligence WHERE route_id=?",
+                (route_id,),
+            ).fetchone()
+        return None if row is None else float(row[0])
+
+    def intelligence_map(self) -> dict[str, dict]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT route_id, intelligence, source, updated_at FROM route_intelligence"
+            ).fetchall()
+        return {row["route_id"]: {"intelligence": row["intelligence"],
+                                   "source": row["source"],
+                                   "updated_at": row["updated_at"]} for row in rows}
+
+    def set_route_intelligence(self, route_id: str, intelligence: float, *,
+                               source: str = "operator", now: float | None = None) -> None:
+        """Store a score in its own table so old releases can still read routes."""
+        if not isinstance(route_id, str) or not 0 < len(route_id) <= 512:
+            raise ValueError("invalid route_id")
+        if (isinstance(intelligence, bool) or not isinstance(intelligence, (int, float))
+                or not math.isfinite(intelligence) or not 0 <= intelligence <= 1):
+            raise ValueError("intelligence must be between 0 and 1")
+        if (not isinstance(source, str) or not 1 <= len(source) <= 64
+                or any(ord(char) < 32 for char in source)):
+            raise ValueError("invalid intelligence source")
+        current = time.time() if now is None else nonnegative(now, "now")
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM routes WHERE route_id=?", (route_id,)).fetchone() is None:
+                raise ValueError("unknown route")
+            db.execute(
+                "INSERT OR REPLACE INTO route_intelligence VALUES (?, ?, ?, ?)",
+                (route_id, float(intelligence), source, current),
+            )
+
+    def clear_route_intelligence(self, route_id: str) -> None:
+        with self.transaction() as db:
+            db.execute("DELETE FROM route_intelligence WHERE route_id=?", (route_id,))
+
+    def save_chain_snapshots(self, snapshots: dict, *, now: float | None = None) -> None:
+        """Persist the last computed per-alias chain order for inspection."""
+        if not isinstance(snapshots, dict) or len(snapshots) > 256:
+            raise ValueError("invalid chain snapshots")
+        current = time.time() if now is None else nonnegative(now, "now")
+        encoded = []
+        for key, value in snapshots.items():
+            if not isinstance(key, str) or not 0 < len(key) <= 128 or any(ord(c) < 32 for c in key):
+                raise ValueError("invalid chain snapshot key")
+            if not isinstance(value, dict):
+                raise ValueError("chain snapshot must be an object")
+            text = json.dumps(value, allow_nan=False, separators=(",", ":"))
+            if len(text) > 200_000:
+                raise ValueError("chain snapshot is too large")
+            encoded.append((key, text))
+        with self.transaction() as db:
+            db.execute("DELETE FROM chain_snapshots")
+            db.executemany("INSERT INTO chain_snapshots VALUES (?, ?, ?)",
+                           [(key, text, current) for key, text in encoded])
+
+    def chain_snapshots(self) -> dict:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT snapshot_key, metadata, updated_at FROM chain_snapshots ORDER BY snapshot_key"
+            ).fetchall()
+        chains = {}
+        updated = None
+        for row in rows:
+            chains[row["snapshot_key"]] = json.loads(row["metadata"])
+            if updated is None or row["updated_at"] > updated:
+                updated = row["updated_at"]
+        return {"updated_at": updated, "chains": chains}
+
+    def route_stats(self, days: float = 7) -> list[dict]:
+        """Per-route health, intelligence and verified time-to-correct-result."""
+        if (isinstance(days, bool) or not isinstance(days, (int, float))
+                or not math.isfinite(days) or not 1 <= days <= 365):
+            raise ValueError("days must be a finite number between 1 and 365")
+        cutoff = time.time() - days * 86400
+        with self.lock:
+            rows = {row["route_id"]: dict(row) for row in self.db.execute(
+                """SELECT route_id, COUNT(*) AS attempts,
+                          SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS successes,
+                          SUM(CASE WHEN status='failure' THEN 1 ELSE 0 END) AS failures,
+                          SUM(CASE WHEN status='success' AND verdict='pass' THEN 1 ELSE 0 END) AS graded_passes,
+                          SUM(CASE WHEN verdict IN ('fail_build','fail_lint','fail_test','fail_scope','fail_tamper') THEN 1 ELSE 0 END) AS semantic_failures,
+                          SUM(CASE WHEN status='success' AND verdict IS NULL THEN 1 ELSE 0 END) AS unclassified,
+                          SUM(CASE WHEN status='success' AND verdict='pass'
+                                   THEN COALESCE(elapsed_s, 0) + COALESCE(oracle_ms, 0) / 1000.0
+                                   ELSE 0 END) AS correct_seconds
+                   FROM routing_decisions
+                   WHERE created_at >= ? AND status IN ('success', 'failure')
+                   GROUP BY route_id""",
+                (cutoff,),
+            ).fetchall()}
+        intelligence = self.intelligence_map()
+        availability = self.availability_map()
+        result = []
+        for route in self.routes():
+            row = rows.get(route.route_id, {})
+            health = {"route_id": route.route_id,
+                      **AVAILABILITY_DEFAULT,
+                      **availability.get(route.route_id, {})}
+            passes = row.get("graded_passes") or 0
+            correct = float(row.get("correct_seconds") or 0.0)
+            result.append({
+                "route_id": route.route_id, "alias": route.alias,
+                "provider_id": route.provider_id, "model_id": route.model_id,
+                "free_class": route.free_class, "quota_type": route.quota_type,
+                "profiles": list(route.profiles),
+                "intelligence": intelligence.get(route.route_id, {}).get("intelligence"),
+                "intelligence_source": intelligence.get(route.route_id, {}).get("source"),
+                "availability": {
+                    "state": health["state"],
+                    "consecutive_failures": health["consecutive_failures"],
+                    "last_error": health["last_error"],
+                    "last_probe_at": health["last_probe_at"],
+                    "next_probe_at": health["next_probe_at"],
+                    "recovered_at": health["recovered_at"],
+                },
+                "attempts": row.get("attempts") or 0,
+                "successes": row.get("successes") or 0,
+                "failures": row.get("failures") or 0,
+                "graded_passes": passes,
+                "semantic_failures": row.get("semantic_failures") or 0,
+                "unclassified": row.get("unclassified") or 0,
+                "time_to_correct_s": round(correct, 3),
+                "avg_time_to_correct_s": round(correct / passes, 3) if passes else None,
+            })
+        return result
+
     def diagnostics(self) -> dict:
         with self.lock:
             counts = dict(self.db.execute("SELECT status, COUNT(*) FROM routing_decisions GROUP BY status"))
+            routes = self.routes()
             classes: dict[str, int] = {}
-            for route in self.routes():
+            for route in routes:
                 classes[route.free_class] = classes.get(route.free_class, 0) + 1
-            return {"attempts": counts, "catalog_models": self.db.execute("SELECT COUNT(*) FROM models WHERE active=1").fetchone()[0],
+            availability_rows = self.availability_map()
+            states = {"healthy": 0, "degraded": 0, "disabled": 0}
+            for route in routes:
+                state = availability_rows.get(route.route_id, {}).get("state", "healthy")
+                states[state] = states.get(state, 0) + 1
+            intelligence_rows = self.intelligence_map()
+            scored = sum(1 for route in routes if route.route_id in intelligence_rows)
+            probe_cutoff = time.time() - 86400
+            probes = self.db.execute(
+                """SELECT COALESCE(SUM(ok), 0), COALESCE(SUM(1 - ok), 0)
+                   FROM probe_results WHERE probed_at >= ?""",
+                (probe_cutoff,),
+            ).fetchone()
+            chain_row = self.db.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM chain_snapshots"
+            ).fetchone()
+            return {"attempts": counts, "outcomes": self.outcomes(),
+                    "catalog_models": self.db.execute("SELECT COUNT(*) FROM models WHERE active=1").fetchone()[0],
                     "active_cooldowns": self.db.execute("SELECT COUNT(*) FROM cooldowns WHERE until_at>?", (time.time(),)).fetchone()[0],
-                    "free_classes": dict(sorted(classes.items())), "cost_7d": self.cost_report(7)}
+                    "free_classes": dict(sorted(classes.items())),
+                    "availability": states,
+                    "intelligence": {"scored": scored,
+                                     "unknown": len(routes) - scored},
+                    "probes_24h": {"ok": probes[0], "failed": probes[1]},
+                    "chains": {"snapshots": chain_row[0], "updated_at": chain_row[1]},
+                    "cost_7d": self.cost_report(7)}
 
     def tps_stats(self, days: float = 7, min_samples: int = 5) -> list[dict]:
         """Aggregate successful stream TPS by provider/model from local evidence.

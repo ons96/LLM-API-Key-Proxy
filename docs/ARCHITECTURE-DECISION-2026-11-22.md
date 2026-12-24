@@ -4,6 +4,11 @@ Date: 2026-11-22
 Status: decision, pending merge. Treat as binding once merged; amend in place,
 do not open a sixth design document.
 
+Revision 2026-12-22: the owner selected the existing New-API instance on
+`:3000` as the single transport for the sidecar. `:8001` remains a separate
+instance and is not the sidecar transport. Keep `RetryTimes=0`. See
+`docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` section 13.
+
 This note exists because two roadmaps were both still being followed
 (`docs/workload-router-cutover-plan.md` for the LiteLLM path and
 `workload-router/docs/newapi-v1-v2-roadmap.md` for the New-API path), and
@@ -16,7 +21,7 @@ answers one question: where does each piece live.
 
 | Layer | Component | Owns | Must not |
 |---|---|---|---|
-| Transport | New-API on `:8001` | channels, provider keys, model lists, `model_mapping`, per-channel priority, request logging, discovery, backup | classify prompts, learn from outcomes, hold per-request health state |
+| Transport | New-API on `:3000` | channels, provider keys, model lists, `model_mapping`, per-channel priority, request logging, discovery, backup | classify prompts, learn from outcomes, hold per-request health state |
 | Brain | `workload-router/` Python sidecar | prompt classification, profile/phase, quota reservation, cooldown, cost/opportunity ordering, failover decision, outcome ledger | store provider keys, be a second admin UI, call an LLM to decide |
 | Rollback | LiteLLM gateway on `:8000` | unchanged live path | be extended with new routing features |
 | Optional edge | Cloudflare Worker (`worker/` in `llm-gateway`) | rewrite `model` to a group for clients that cannot send a profile | hold policy or state |

@@ -20,6 +20,8 @@ from urllib.parse import parse_qs, unquote
 from newapi_runtime import (LEGACY_ALIASES, MODEL_ALIASES, Prepared, Runtime,
                             chat_payload_from_responses, embedding_inputs, prepare,
                             responses_object, responses_usage, strict_json, validate_key)
+from health_probe import MaintenanceWorker, chain_snapshot, probe_config_from_env
+from model_groups import ALIAS_GROUPS
 from model_management import (
     DEFAULT_MODEL, ModelSessionStore, detect_intent, valid_session_id,
 )
@@ -47,12 +49,21 @@ COMMAND_SHORTCUTS = {
     "!uncensored": "uncensored-chat", "!coding": "coding-elite",
     "!fast": "chat-fast", "!smart": "chat-smart", "!rp": "chat-rp",
 }
+PHASE_ROUTE_STEPS = {
+    "plan": "plan",
+    "build_exploration": "explore",
+    "build_iteration": "implement",
+    "build_verification": "verify",
+}
 
 
 def model_listing() -> dict:
     descriptions = dict(MODEL_DESCRIPTIONS)
     for name, (profile, step) in LEGACY_ALIASES.items():
-        descriptions[name] = f"Legacy gateway alias; routes as {profile} / {step}"
+        group = ALIAS_GROUPS[name]
+        tier = (f" (tier {group.tier}, intelligence floor "
+                f"{group.intelligence_floor:.2f})" if group.tier else "")
+        descriptions[name] = f"Legacy gateway alias; routes as {profile} / {step}{tier}"
     return {"models": list(MODEL_ALIASES), "descriptions": descriptions}
 
 
@@ -204,6 +215,14 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.wfile.write(encoded)
 
+    def route_step(self) -> str:
+        """Explicit X-Route-Step wins; otherwise map the phase-router header."""
+        step = self.headers.get("X-Route-Step", "")
+        if step:
+            return step
+        phase = self.headers.get("X-Phase-Router-Phase", "").strip().lower()
+        return PHASE_ROUTE_STEPS.get(phase, "")
+
     def authorized(self) -> bool:
         values = self.headers.get_all("Authorization", [])
         if len(values) != 1 or not hmac.compare_digest(values[0].encode("utf-8"),
@@ -292,6 +311,22 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/router/diagnostics":
             self.send_json(200, {**self.server.runtime.ledger.diagnostics(),
                                  **self.server.runtime.catalog_audit()})
+        elif path == "/v1/router/chains":
+            try:
+                snapshot = chain_snapshot(self.server.runtime.ledger,
+                                          weights=self.server.runtime.weights)
+                snapshot["saved_at"] = self.server.runtime.ledger.chain_snapshots()["updated_at"]
+                self.send_json(200, snapshot)
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+        elif path == "/v1/router/routes":
+            try:
+                query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                days = query_int(query, "days", 7, 1, 365)
+                self.send_json(200, {"window_days": days,
+                                     "routes": self.server.runtime.ledger.route_stats(days)})
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
         else:
             self.send_json(404, {"error": "not found"})
 
@@ -481,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/v1/responses":
                 prepared = prepare(chat_payload_from_responses(payload),
                                    self.headers.get("X-Session-Id", ""),
-                                   self.headers.get("X-Route-Step", ""),
+                                   self.route_step(),
                                    default_output=self.server.default_output,
                                    compress=self.server.compress)
                 if prepared.work.streaming and prepared.work.tools:
@@ -498,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "X-Router-Attempt-Id": result.decision_id})
                 return
             prepared = prepare(payload, self.headers.get("X-Session-Id", ""),
-                               self.headers.get("X-Route-Step", ""),
+                               self.route_step(),
                                default_output=self.server.default_output,
                                compress=self.server.compress)
             if self.path == "/v1/router/route":
@@ -741,19 +776,35 @@ def serve() -> None:
         if allowance:
             policy["allowance_seconds"] = nonnegative(
                 float(allowance), "SIDECAR_ALLOWANCE_SECONDS")
+        intelligence_cost = os.environ.get("SIDECAR_INTELLIGENCE_COST", "").strip()
+        if intelligence_cost:
+            policy["intelligence_cost"] = nonnegative(
+                float(intelligence_cost), "SIDECAR_INTELLIGENCE_COST")
         weights = Weights(**policy)
         runtime = Runtime(ledger, state, base_url, _env("NEWAPI_API_KEY"),
                           free_only=env_flag("SIDECAR_FREE_ONLY", True),
                           weights=weights)
+        probe_config = probe_config_from_env(os.environ)
+        worker = None
+        if probe_config.enabled or probe_config.chain_refresh:
+            worker = MaintenanceWorker(
+                runtime, probe_config,
+                admin=admin if probe_config.reenable_channels else None,
+                weights=weights)
         _install_stop_handlers()
         with Server((os.environ.get("SIDECAR_HOST", "127.0.0.1"), int(_env("SIDECAR_PORT"))),
                     runtime, _env("SIDECAR_API_KEY"), embedding_aliases=aliases,
                     compress=env_flag("SIDECAR_COMPRESS_JSON", False),
                     provider_status=provider_status) as server:
+            if worker is not None:
+                worker.start()
             try:
                 server.serve_forever()
             except (KeyboardInterrupt, SystemExit):
                 LOG.info("sidecar stopping")
+            finally:
+                if worker is not None:
+                    worker.stop()
     finally:
         if state is not None:
             state.close()

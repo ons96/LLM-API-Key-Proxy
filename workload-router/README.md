@@ -23,6 +23,10 @@ the live request path:
 
 Design: `docs/workload-router-architecture.md`. Session checkpoints: `STATE.md`.
 
+Client signal adapters: OpenCode uses `opencode-phase-router` `chat.headers`;
+OMP uses the standalone extension `integrations/omp_phase_router.ts`. See
+[OMP integration](docs/OMP.md) and [OpenCode integration](docs/OPENCODE.md).
+
 ## Opt-in client verification feedback
 
 `python -m tools.client_feedback` binds a real sidecar response attempt ID to a
@@ -210,6 +214,14 @@ customer price stays zero while the grant depletes. The provider classifications
 in `llm_providers.db` are the read-only source; `newapi_operator.py classify`
 previews route mismatches without rewriting them. See
 `docs/free-tier-classes.md`.
+
+Cooldowns are adaptive circuit-breaker windows persisted in the ledger. The
+first failure keeps the per-error base delay; repeated failures without an
+observed success double it, with bounded jitter and a hard cap (900 s, 3600 s
+for `provider_rejection`). A provider `Retry-After` or reset time is a floor,
+never shortened. A successful settlement clears the cooldown and streak.
+Cooldown expiry itself is the half-open probe; no extra probe request is sent.
+See `../docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md` for rationale and tests.
 
 `stall_detector.py` tracks repeated bounded action identifiers and failed
 verification signals without retaining raw tool history. It supports one-way
