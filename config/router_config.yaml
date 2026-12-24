@@ -778,6 +778,82 @@ providers:
     - qwen3.8-flash-free
     - sensenova-6.8-flash-lite
     - step-5-preview-free
+  numes:
+    enabled: true
+    env_var: NUMES_API_KEY
+    base_url: https://api.numes.ai/api/v1
+    free_tier: true
+    free_tier_models:
+    - deepseek/deepseek-v4.1-flash:free
+  routeway:
+    enabled: true
+    env_var: ROUTEWAY_API_KEY
+    base_url: https://api.routeway.ai/v1
+    free_tier: true
+    free_tier_models:
+    - gemma-4-26b-a4b-it-musica:free
+    - gemma-4-26b-a4b-it-chimerax:free
+    - gemma-4-26b-a4b-it-darksoul:free
+    - gemma-4-26b-a4b-it-luminous:free
+    - gemma-4-26b-a4b-it-moonlight:free
+    - gemma-4-26b-a4b-it-meromero:free
+  voidai:
+    enabled: true
+    env_var: VOIDAI_API_KEY
+    base_url: https://api.voidai.app/v1
+    free_tier: true
+    free_tier_models:
+    - gpt-5-mini
+  bandelbanget:
+    enabled: true
+    env_var: BANDELBANGET_API_KEY
+    base_url: https://bandelbanget.xyz/v1
+    free_tier: true
+    free_tier_models:
+    - glm-5.3-flash
+  xinjianya_2:
+    enabled: true
+    env_var: XINJIANYA_2_API_KEY
+    base_url: https://new.xinjianya.top/v1
+    free_tier: true
+    free_tier_models:
+    - gemini-auto
+  evolvex:
+    enabled: true
+    env_var: EVOLVEX_API_KEY
+    base_url: https://api.evolvex.gg/v1
+    free_tier: true
+    free_tier_models:
+    - free-nemotron
+    - free-glm-air
+    - free-step-flash
+  grexlabs:
+    enabled: true
+    env_var: null
+    base_url: https://www.grexlabs.in/api/v1
+    free_tier: true
+    free_tier_models:
+    - auto:free
+    - deepseek/deepseek-v4:free
+    - nvidia/nemotron-3-ultra-550b:free
+    - meta/llama-3.2-3b:free
+    - google/gemma-3-4b:free
+    - meta/llama-3-70b:free
+    - mistralai/mistral-small-2409:free
+    - meta/llama-4-maverick:free
+    - moonshotai/kimi-k4:free
+    - zhipu/glm-5.3:free
+    - deepseek/deepseek-r2:free
+    - nvidia/nemotron-3-ultra-550b-a55b:free
+    - baidu/ernie-5.5-flash-preview:free
+    - nvidia/nemotron-3.5-super-vl:free
+    - nvidia/nemotron-3.5-lightning:free
+    - particle-ai/particle-1:free
+    - inclusionai/ling-3.2-flash:free
+    - recursive/flint-v1.0:free
+    - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+    - google/gemma-4-31b-it:free
+    - google/gemma-4-26b-a4b-it:free
 search:
   default_enabled: true
   max_additional_searches: 2
