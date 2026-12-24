@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 import math
@@ -27,6 +27,12 @@ class Work:
     web_search: bool = False
     streaming: bool = False
     session_id: str = ""
+    # Alias tier request: minimum 0-1 intelligence floor, the tier exponent
+    # (`w` in the gateway U-formula) and a bounded tier label for diagnostics.
+    # Floor 0 keeps the un-tiered behavior of the public profiles.
+    min_intelligence: float = 0.0
+    intelligence_weight: float = 1.0
+    tier: str = ""
 
     def __post_init__(self) -> None:
         if self.profile not in {"auto-coding", "auto-chat"} or self.step not in STEPS:
@@ -34,6 +40,12 @@ class Work:
         token_count(self.input_tokens, "input_tokens")
         if token_count(self.output_tokens, "output_tokens") < 1:
             raise ValueError("output_tokens must be positive")
+        nonnegative(self.min_intelligence, "min_intelligence")
+        if self.min_intelligence > 1:
+            raise ValueError("min_intelligence must be between 0 and 1")
+        nonnegative(self.intelligence_weight, "intelligence_weight")
+        if not isinstance(self.tier, str) or len(self.tier) > 32:
+            raise ValueError("invalid tier label")
 
 
 @dataclass(frozen=True)
@@ -60,11 +72,16 @@ class Weights:
     quota_lambda: float | None = None
     allowance_seconds: float | None = None
     escalation_cost: float = 0.03
+    # Policy price per unit of missing intelligence floor, multiplied by the
+    # alias tier exponent w. Zero leaves un-tiered aliases unchanged because
+    # their requested floor is zero. Tunable via SIDECAR_INTELLIGENCE_COST.
+    intelligence_cost: float = 0.02
     top_n: int = 3
     time_value: float | None = None
 
     def __post_init__(self) -> None:
-        for name in ("coding_time_value", "chat_time_value", "escalation_cost"):
+        for name in ("coding_time_value", "chat_time_value", "escalation_cost",
+                     "intelligence_cost"):
             nonnegative(getattr(self, name), name)
         for name in ("quota_lambda", "allowance_seconds", "time_value"):
             if getattr(self, name) is not None:
@@ -93,6 +110,8 @@ class Scored:
     beta: float
     pressure: float
     reason: str = "available"
+    intelligence: float | None = None
+    intelligence_penalty: float = 0.0
 
     @property
     def effective_money(self) -> float:
@@ -153,6 +172,12 @@ def score_route(route: Route, work: Work, ledger: QuotaLedger, *,
         reason = "paid_excluded"
     elif route.quota_type in {"unlimited", "rate_limited"} and (route.input_price != 0 or route.output_price != 0):
         reason = "free_price_not_verified"
+    intelligence = None
+    if reason == "available":
+        intelligence = ledger.route_intelligence(route.route_id)
+        if (work.min_intelligence > 0 and intelligence is not None
+                and intelligence + 1e-12 < work.min_intelligence):
+            reason = "intelligence_floor"
     capacity = ledger.capacity(route, work.input_tokens, work.output_tokens)
     if reason == "available" and not capacity.feasible:
         reason = capacity.reason
@@ -182,21 +207,33 @@ def score_route(route: Route, work: Work, ledger: QuotaLedger, *,
     if work.profile == "auto-coding" and preferred_id is not None and preferred_id != route.route_id:
         seconds += (route.handoff_ms + lost_cached_tokens * route.prefill_ms_per_token) / 1000
     time_value = time_value_for(weights, work.profile)
-    score = (effective + seconds * time_value + failure * weights.escalation_cost) / (1 - failure)
+    # Unknown intelligence stays eligible (no outage on unranked free models)
+    # but pays the full tier gap, while a scored route at or above the floor
+    # pays nothing. Un-tiered aliases have floor 0 and are unchanged.
+    effective_intelligence = intelligence if intelligence is not None else 0.0
+    gap = max(0.0, work.min_intelligence - effective_intelligence)
+    intelligence_penalty = weights.intelligence_cost * work.intelligence_weight * gap
+    score = (effective + seconds * time_value + failure * weights.escalation_cost
+             + intelligence_penalty) / (1 - failure)
     return Scored(route, score if reason == "available" else math.inf, cost_money,
-                  cost_opportunity, seconds, failure, alpha, beta, capacity.pressure, reason)
+                  cost_opportunity, seconds, failure, alpha, beta, capacity.pressure, reason,
+                  intelligence, intelligence_penalty)
 
 
 def rank_routes(routes: list[Route], work: Work, ledger: QuotaLedger, *,
                 free_only: bool = True, weights: Weights = Weights(),
                 preferred_id: str | None = None, cache_tokens: dict[str, int] | None = None,
                 explore: bool = True, rng: random.Random | None = None,
-                include_infeasible: bool = False) -> list[Scored]:
+                include_infeasible: bool = False,
+                disabled_ids: frozenset[str] = frozenset()) -> list[Scored]:
     """Choose a sampled winner only from the top-N feasible cost candidates."""
     cache = cache_tokens or {}
     scored = [score_route(route, work, ledger, free_only=free_only, weights=weights,
                           preferred_id=preferred_id, cached_tokens=cache.get(route.route_id, 0),
                           lost_cached_tokens=cache.get(preferred_id or "", 0)) for route in routes]
+    if disabled_ids:
+        scored = [replace(item, score=math.inf, reason="disabled")
+                  if item.route.route_id in disabled_ids else item for item in scored]
     if include_infeasible:
         return sorted(scored, key=lambda item: (item.score, item.route.route_id))
     ordered = sorted((item for item in scored if math.isfinite(item.score)),

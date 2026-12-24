@@ -625,5 +625,51 @@ These stay out of the current PR and need a new plan and tests before work:
   Release `28e65f3` runs as `newapi` on loopback `127.0.0.1:8124`; health and
   authenticated diagnostics returned 200, ledger counts were preserved,
   New-API and the gateway were not restarted, and no live provider request was
-  sent. Stage 4 observation is next; the gateway and #488 stay untouched.
+  sent.   Stage 4 observation is next; the gateway and #488 stay untouched.
   Temporary VPS 40 access remains open by owner choice.
+
+## 14. Gateway parity build (2026-12-23, local only, not deployed)
+
+The owner asked to bring the gateway's model groups, intelligence tiers, health
+probing and periodic re-add of recovered models into the sidecar, with no new
+service or paid use, and to build everything recommended. The full plan, gap
+table and ordered steps are in
+`workload-router/docs/GATEWAY-PARITY-PLAN.md`. Summary of what was built in the
+working tree (no commit, push, deploy, restart or live provider request):
+
+- **Groups and tiers.** `workload-router/model_groups.py` gives each of the 22
+aliases a profile, step, tier, intelligence floor and exponent `w` matching
+`config/tier_config.yaml` (e.g. `coding-elite` floor 0.55, `w=3`;
+`coding-fast` 0.20, `w=1`). Public profiles keep floor 0.
+- **Intelligence ingest.** A stdlib parser reads both gateway ranking formats
+and a committed JSON snapshot (`workload-router/config/model_intelligence.json`,
+247 models). Scores live in a separate `route_intelligence` table, not in
+`routes.metadata`, so old releases still read the ledger for rollback. Scoring
+adds a hard floor for scored routes below the requested tier and an
+intelligence-gap penalty (default 0.02 per floor unit times `w`); unranked
+routes stay eligible.
+- **Health state and probing.** New `route_availability`, `probe_results` and
+`chain_snapshots` tables. An optional in-process daemon (off by default) probes
+degraded/disabled free routes after cooldown expiry with one tiny completion,
+respecting quota capacity and `min_interval`. Paid routes are never probed.
+Probes stay out of `routing_decisions`. Three consecutive failures mark a route
+`disabled` and remove it from chains; a later successful probe (or any real
+success) clears cooldown and re-adds it.
+- **Auto chain update and channels.** A chain snapshot computes the live
+per-alias order and can refresh on a timer. `AdminClient.enable_channel`
+and `recheck-channels` re-enable only `sidecar:*` channels with status 3.
+- **Observability and operator tools.** `/v1/router/chains`,
+`/v1/router/routes` (per-route health, intelligence, graded passes and
+verified time-to-correct-result = provider time + `oracle_ms`), diagnostics
+fields, and operator commands `intelligence`, `health`, `chains`,
+`recheck-channels`.
+- **Tests.** Four new provider-free test modules
+(`test_model_groups.py`, `test_tier_routing.py`, `test_health_probe.py`,
+`test_routing_control_api.py`).
+
+Still deferred: semantic prompt classifier, automatic ranking download, S3
+entry-tier ladder, S4 shadow prices, hedging, multi-upstream retries, and
+OpenCode grade adapter. New environment switches default to off; the owner
+decides merge, deploy window, env enablement and the explicit score overrides
+for live models missing from the rankings. No VPS file, database, channel or
+unit was changed.
