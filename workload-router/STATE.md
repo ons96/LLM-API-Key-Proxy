@@ -2390,3 +2390,70 @@ because it would serve private aliases without the strict-config audit.
   (`test_client_feedback` 3, `test_oracle` YAML parser).
 - Not done: no deploy, restart, VPS write, channel edit or live provider
   request.
+
+## Sidecar parity deploy, smoke test and open steps - 2026-12-24
+
+- Merged PR #491 (`4bc60f0`, `workload-router` tree identical to `93d6984`)
+  and deployed release `4bc60f0` to VPS 40 with the owner's permission. Only the
+  sidecar changed; gateway `:8000`, ZeroClaw and New-API were not changed.
+  Installed `/opt/newapi-sidecar/releases/4bc60f0` from
+  `git archive 4bc60f0:workload-router`; release `28e65f3` was kept.
+  Newer `origin/main` (`f01c1f3`, PR #488 cache affinity and #483) was not
+  deployed.
+- Backup before deploy:
+  `/root/newapi-sidecar-parity-20261224T221626Z/` (`ledger.db` integrity `ok`;
+  routes 3, decisions 105, cooldowns 7, quota_windows 1260, quota_limits 3,
+  cache_observations 12, sessions 4; `unit.tar.gz`, `sidecar.env`, and
+  `sidecar.env.before-chain-refresh`). Unit copy:
+  `/etc/systemd/system/newapi-sidecar-canary.service.bak-before-4bc60f0`.
+- Unit: `WorkingDirectory` and `ExecStart` now point to release `4bc60f0`;
+  user stays `newapi`; no drop-ins. Intelligence preview then `--apply` as
+  `newapi` added only the snapshot match `route_intelligence`
+  (`router-code` = 0.6287, source `rankings`). `router-auto`
+  (`deepseek-v4.1-flash-1214-free`) and `router-balanced` (`gpt-oss-120b`)
+  stay unranked because neither model is in `config/model_intelligence.json`;
+  no scores were invented, and unranked routes remain eligible.
+- `sidecar.env` (kept `600 root:root`) has `SIDECAR_CHAIN_REFRESH_ENABLED=1`.
+  Probes stay off; `SIDECAR_PROBE_REENABLE_CHANNELS` stays `0`.
+- Restart at 2026-12-24 22:19:24 UTC: `active (running)` as `newapi`,
+  `NRestarts=0`, `Result=success`, memory about 14.5 MiB (peak 33.2 MiB of
+  128M), logs clean. Gateway, ZeroClaw and New-API stayed active with the same
+  PIDs; health returned 200 on sidecar, gateway `:8000`, and both New-API
+  status endpoints. `/health`, `/v1/router/diagnostics`, `/v1/router/chains`
+  (22 aliases) and `/v1/router/routes` returned 200. Ledger `integrity ok`;
+  old counts unchanged; new tables: `route_intelligence` 1,
+  `chain_snapshots` 22, `probe_results` 0, `route_availability` 0.
+- Chain refresh works: `/v1/router/chains` `saved_at` moved from 22:19:26 to
+  22:49:26 UTC (30-minute loop).
+- Smoke test at 2026-12-24T23:10:59Z through loopback `POST
+  /v1/chat/completions` with `model=auto-chat`, `max_tokens=16`,
+  `X-Session-Id=parity-smoke-20261224`: HTTP 200 in 1.22 s, content `OK`,
+  deployment `router-auto`, one attempt, model
+  `deepseek/deepseek-v4.1-flash-1214-free` (free route), usage 37 prompt +
+  10 completion tokens (7 reasoning). Decisions went from 105 to 106; ledger
+  `integrity ok`; `route_availability` gained one healthy row for `router-auto`
+  with 0 failures; `routes?days=1` shows `router-auto` 1 attempt, 1 success,
+  0 failures; diagnostics show 3 healthy routes, probes 0, no errors; no new
+  log lines; `NRestarts=0`; memory about 9.7 MiB, peak unchanged. Diagnostics
+  `outcomes` still lists the 37 old operational failures from Dec 22 and 69
+  unclassified (up from 68): the smoke request has no client outcome report
+  yet, which is not an error. This was the only live provider request.
+- Temporary access: the old audit IP rule (`51.81.243.221`) was removed from
+  `INPUT`; the rule for the current sandbox IP (`147.135.105.162`) and the
+  `freebuff-vps40` key stay open for the owner to close when finished. The
+  allow rule is runtime-only and drops on reboot.
+- Open steps:
+  1. After a day of clean real traffic, set `SIDECAR_PROBE_ENABLED=1` in
+     `/etc/newapi-sidecar/sidecar.env` and restart only the sidecar; keep
+     `SIDECAR_PROBE_REENABLE_CHANNELS=0`.
+  2. Observe for one week (Stage 4): probe count, recoveries, disabled routes,
+     graded passes, time-to-correct-result, New-API channel status. Probes do
+     nothing while all routes are healthy.
+  3. Leave `router-auto` and `router-balanced` unranked until measured quality
+     data exists; do not guess scores.
+  4. Owner cleanup: remove the `147.135.105.162` SSH rule and the
+     `freebuff-vps40` key line; keep the backup directory and release
+     `28e65f3` until observation ends.
+- Rollback: restore the unit from `.bak-before-4bc60f0` (or backup
+  `unit.tar.gz`), `daemon-reload`, restart the sidecar; restore the saved
+  ledger before any downgrade.

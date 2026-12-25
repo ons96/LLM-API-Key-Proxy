@@ -137,25 +137,31 @@ Invalid values fail startup closed, like the existing env parsing.
 6. Add operator commands, HTTP endpoints and env example.
 7. Add provider-free tests and run the suite.
 
-### Owner-gated, not done
+### Owner-gated steps (status on 2026-12-24)
 
-1. Review the working tree and focused tests; merge to `main` (owner gate).
-2. Choose a deploy window; back up `/var/lib/newapi-sidecar/ledger.db`, the
-   unit and `sidecar.env`; keep release `28e65f3` for rollback.
-3. Deploy the merged release to a new `/opt/newapi-sidecar/releases/<hash>`
-   directory and update the single `ExecStart` path.
-4. Run `newapi_operator.py intelligence --snapshot <release>/workload-router/config/model_intelligence.json`
+1. [done, PR #491] Review the working tree and focused tests; merge to `main`
+   (owner gate).
+2. [done] Choose a deploy window; back up `/var/lib/newapi-sidecar/ledger.db`,
+   the unit and `sidecar.env`; keep release `28e65f3` for rollback.
+3. [done] Deploy the merged release to a new
+   `/opt/newapi-sidecar/releases/<hash>` directory and update the single
+   `ExecStart` path.
+4. [done] Run `newapi_operator.py intelligence --snapshot <release>/workload-router/config/model_intelligence.json`
    as a preview; add explicit scores for live models that are missing from the
    rankings (`/etc/newapi-sidecar/scores.json`), then run with `--apply`.
-5. Restart only the sidecar unit; check `/health`, `/v1/router/diagnostics`,
+   Only the snapshot match was applied (`router-code` 0.6287);
+   `router-auto` and `router-balanced` stay unranked until measured scores
+   exist.
+5. [done] Restart only the sidecar unit; check `/health`, `/v1/router/diagnostics`,
    `/v1/router/chains`, `/v1/router/routes`.
-6. Turn on one feature at a time in `sidecar.env`: first
+6. [part] Turn on one feature at a time in `sidecar.env`: first
    `SIDECAR_CHAIN_REFRESH_ENABLED=1`; after a day set
    `SIDECAR_PROBE_ENABLED=1`. Leave `SIDECAR_PROBE_REENABLE_CHANNELS=0` until
-   you accept sidecar channel re-enable.
-7. Observe for one week (Stage 4): probe count, recoveries, disabled routes,
+   you accept sidecar channel re-enable. Chain refresh is on and verified;
+   probes are still off and wait for clean real traffic.
+7. [open] Observe for one week (Stage 4): probe count, recoveries, disabled routes,
    graded passes, time-to-correct-result, New-API channel status.
-8. Rollback: stop the sidecar, restore the previous release path and the
+8. [standby] Rollback: stop the sidecar, restore the previous release path and the
    saved ledger, restore the unit, `daemon-reload`, start. The new tables are
    ignored by older releases; do not downgrade before restoring a pre-Stage-1
    ledger backup.
