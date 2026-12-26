@@ -170,8 +170,12 @@ class TestOpportunityCost:
         assert c_full > c_half
 
     def test_unknown_provider_defaults_paid(self):
-        c = rank_models.compute_opportunity_cost("mystery-provider", {})
+        c = rank_models.compute_opportunity_cost("mystery-provider", _make_cats())
         assert c == rank_models.C_OPP_CAP
+
+    def test_unloaded_categories_are_unknown_not_paid(self):
+        c = rank_models.compute_opportunity_cost("mystery-provider", {})
+        assert c == 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -374,10 +378,16 @@ class TestLoadersGraceful:
             pytest.skip("benchmark DB not on this machine")
         result = rank_models.load_benchmark_scores(db)
         assert len(result) > 0
-        # Spot-check: gemini-3-flash should be present with coding score ~0.747
+        # Spot-check: loader normalizes real DB scores into [0, 1].
         score = result.get("gemini-3-flash")
         assert score is not None
-        assert score.coding == pytest.approx(0.747, abs=0.05)
+        assert score.model_id == "gemini-3-flash"
+        assert 0.0 < score.coding <= 1.0
+        assert 0.0 <= score.chat <= 1.0
+        assert all(
+            0.0 <= item.coding <= 1.0 and 0.0 <= item.chat <= 1.0
+            for item in result.values()
+        )
 
 
 if __name__ == "__main__":

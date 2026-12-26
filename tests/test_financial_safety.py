@@ -13,6 +13,7 @@ import enum
 import inspect
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -1765,8 +1766,15 @@ original_print("s06-ok")
 
 
 def test_s06_fresh_import_and_evaluation_have_no_side_effects():
+    source_path = Path(__file__).resolve().parents[1] / "src" / "financial_safety.py"
+    child_source = CHILD_SOURCE.replace(
+        'source_path = "/repo/src/financial_safety.py"',
+        f"source_path = {str(source_path)!r}",
+        1,
+    )
     completed = subprocess.run(
-        [sys.executable, "-c", CHILD_SOURCE],
+        [sys.executable, "-c", child_source],
+        cwd=source_path.parent,
         capture_output=True,
         text=True,
         timeout=120,
