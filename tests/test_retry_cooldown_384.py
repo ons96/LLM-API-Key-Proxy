@@ -154,7 +154,10 @@ class TestCooldownPublishedBeforeWait:
         with pytest.raises(_BadRequest):
             await router._execute_single_candidate(
                 _candidate(),
-                {"model": "provider_a/model-a", "messages": [{"role": "user", "content": "hi"}]},
+                {
+                    "model": "provider_a/model-a",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
                 "req",
             )
         assert calls["acquire"] == 1
@@ -171,3 +174,133 @@ class TestOneRetryOwner:
             None,
         )
         assert kwargs["num_retries"] == 0
+
+
+class TestDeadlineAndRetryConfig:
+    def test_routing_config_is_consumed(self, tmp_path):
+        router = _router(
+            tmp_path,
+            routing={
+                "default_cooldown_seconds": 1,
+                "rate_limit_cooldown_seconds": 1,
+                "default_timeout_seconds": 2,
+                "max_timeout_seconds": 5,
+                "max_retries_per_candidate": 1,
+            },
+        )
+        assert router.default_timeout_seconds == 2
+        assert router.max_timeout_seconds == 5
+        assert router.max_retries_per_candidate == 1
+        budget = router.max_retries_for(
+            "provider_a",
+            "model-a",
+            {"model": "provider_a/model-a", "messages": []},
+            "req-config",
+        )
+        assert budget <= 1
+
+    @pytest.mark.asyncio
+    async def test_retry_sleep_is_capped_by_absolute_deadline(
+        self, tmp_path, monkeypatch
+    ):
+        router = _router(
+            tmp_path,
+            routing={
+                "default_cooldown_seconds": 1,
+                "rate_limit_cooldown_seconds": 1,
+                "default_timeout_seconds": 0.5,
+                "max_timeout_seconds": 1,
+                "max_retries_per_candidate": 2,
+            },
+        )
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(router_core.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setenv("TELEMETRY_DB_PATH", str(tmp_path / "telemetry.db"))
+        calls = {"acquire": 0}
+        sleeps = []
+
+        class Adapter:
+            async def chat_completions(self, payload):
+                calls["acquire"] += 1
+                raise _RateLimited("429 from upstream")
+
+        monkeypatch.setattr(
+            router_core, "ProviderAdapterFactory", _FakeFactory(Adapter())
+        )
+
+        async def fake_reserve(*a, **k):
+            return True, "key", ""
+
+        async def fake_update_metrics(*a, **k):
+            return None
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        monkeypatch.setattr(router, "_reserve_api_key", fake_reserve)
+        monkeypatch.setattr(router, "_update_metrics", fake_update_metrics)
+        monkeypatch.setattr(router_core.asyncio, "sleep", fake_sleep)
+
+        with pytest.raises(router_core.RequestDeadlineExceeded) as raised:
+            await router._execute_single_candidate(
+                _candidate(),
+                {
+                    "model": "provider_a/model-a",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                "req-deadline",
+            )
+        assert raised.value.status_code == 504
+        assert calls["acquire"] == 1
+        assert sleeps == [0.5]
+
+    @pytest.mark.asyncio
+    async def test_alias_recursion_preserves_one_deadline(self, tmp_path):
+        router = _router(
+            tmp_path,
+            routing={
+                "default_cooldown_seconds": 1,
+                "rate_limit_cooldown_seconds": 1,
+                "default_timeout_seconds": 5,
+                "max_timeout_seconds": 10,
+                "max_retries_per_candidate": 1,
+            },
+            providers={
+                "provider_a": {
+                    "enabled": True,
+                    "free_tier": True,
+                    "free_tier_models": ["model-a", "model-b"],
+                }
+            },
+        )
+        router.aliases = {
+            "myalias": {
+                "candidates": [
+                    {"provider": "provider_a", "model": "model-a"},
+                    {"provider": "provider_a", "model": "model-b"},
+                ]
+            }
+        }
+        seen_deadlines = []
+
+        async def fake_get_candidates(model_id, requirements):
+            provider, model = model_id.split("/", 1)
+            return [ProviderCandidate(provider, model)]
+
+        async def fake_execute(candidate, request, request_id):
+            seen_deadlines.append(router._request_deadlines.get("req-alias-deadline"))
+            if candidate.model == "model-a":
+                raise RuntimeError("first candidate failed")
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        router._get_candidates = fake_get_candidates
+        router._execute_single_candidate = fake_execute
+
+        result = await router.route_request(
+            {"model": "myalias", "messages": [{"role": "user", "content": "hi"}]},
+            "req-alias-deadline",
+        )
+        assert result["choices"][0]["message"]["content"] == "ok"
+        assert len(seen_deadlines) == 2
+        assert seen_deadlines[0] == seen_deadlines[1]
