@@ -1606,7 +1606,10 @@ class RouterCore:
                 f"[{request_id}] rejected before dispatch: {candidate.provider}/"
                 f"{candidate.model} needs ~{estimated} tokens ({reason})"
             )
-            raise HTTPException(
+            # Local admission denial: subclass of HTTPException so the outward
+            # 429 contract is unchanged, but candidate loops must skip this
+            # provider without recording a provider failure (#374).
+            raise ReservationDenied(
                 status_code=429,
                 detail=(
                     f"Daily token budget for {candidate.provider}/"
@@ -1648,14 +1651,19 @@ class RouterCore:
             max_tries = self.max_retries_for(candidate.provider, candidate.model, request, request_id
             )
             for attempt in range(max_tries + 1):
+                # #375: reject an over-budget request before it spends an RPM slot.
+                await self._preflight_token_budget(
+                    candidate, provider_cfg, request, None, request_id
+                )
                 # #374: each physical upstream call needs its own admission.
                 api_key = await self._reserve_for_attempt(
                     candidate, provider_cfg, request_id, attempt
                 )
-                # #375: re-check the token budget for this physical attempt.
-                await self._preflight_token_budget(
-                    candidate, provider_cfg, request, api_key, request_id
-                )
+                if api_key:
+                    # Re-check the exact per-key bucket once the key is chosen.
+                    await self._preflight_token_budget(
+                        candidate, provider_cfg, request, api_key, request_id
+                    )
                 try:
                     try:
                         adapter = ProviderAdapterFactory.create_adapter(
@@ -3053,14 +3061,19 @@ class RouterCore:
             max_tries = self.max_retries_for(candidate.provider, candidate.model, request, request_id
             )
             for attempt in range(max_tries + 1):
+                # #375: reject an over-budget request before it spends an RPM slot.
+                await self._preflight_token_budget(
+                    candidate, provider_cfg, request, None, request_id
+                )
                 # #374: each physical upstream call needs its own admission.
                 api_key = await self._reserve_for_attempt(
                     candidate, provider_cfg, request_id, attempt
                 )
-                # #375: re-check the token budget for this physical attempt.
-                await self._preflight_token_budget(
-                    candidate, provider_cfg, request, api_key, request_id
-                )
+                if api_key:
+                    # Re-check the exact per-key bucket once the key is chosen.
+                    await self._preflight_token_budget(
+                        candidate, provider_cfg, request, api_key, request_id
+                    )
                 try:
                     try:
                         adapter = ProviderAdapterFactory.create_adapter(
@@ -3316,6 +3329,17 @@ class RouterCore:
                     yield chunk
 
                 return
+
+            except ReservationDenied as e:
+                # Local admission denial (#374): nothing was dispatched, so the
+                # provider is healthy. Skip to the next candidate without a
+                # cooldown, rate-limit hit or failure record.
+                last_error = e
+                logger.info(
+                    f"[{request_id}] Stream candidate {candidate.provider}/{candidate.model} "
+                    f"skipped by local admission: {e.detail}"
+                )
+                continue
 
             except Exception as e:
                 last_error = e
@@ -3949,6 +3973,17 @@ class RouterCore:
                 # calls) with a second call's output. Clients can handle
                 # finish_reason="length" themselves.
                 return response
+
+            except ReservationDenied as e:
+                # Local admission denial (#374): nothing was dispatched, so the
+                # provider is healthy. Skip to the next candidate without a
+                # cooldown, rate-limit hit or failure record.
+                last_error = e
+                logger.info(
+                    f"[{request_id}] Candidate {candidate.provider}/{candidate.model} "
+                    f"skipped by local admission: {e.detail}"
+                )
+                continue
 
             except Exception as e:
                 last_error = e
