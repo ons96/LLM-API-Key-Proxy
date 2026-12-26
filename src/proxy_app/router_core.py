@@ -153,6 +153,14 @@ class ReservationDenied(HTTPException):
     """
 
 
+class RequestDeadlineExceeded(HTTPException):
+    """The absolute request deadline was reached (#384).
+
+    Not a provider failure: callers must skip provider cooldown/health
+    accounting and stop the request instead of trying more candidates.
+    """
+
+
 def _strip_cache_control(obj: Any) -> Any:
     """Recursively delete Anthropic `cache_control` keys from request payloads.
 
@@ -933,6 +941,37 @@ class RouterCore:
         self.config = self._load_config(self.config_path)
 
         self.free_only_mode = self.config.get("free_only_mode", False)
+        # #384: routing timeout/retry bounds are deployment config, not just
+        # unused YAML. Keep parsed values on the router for diagnostics/tests.
+        routing_cfg = self.config.get("routing", {}) or {}
+        try:
+            max_timeout = float(routing_cfg.get("max_timeout_seconds", 120))
+        except (TypeError, ValueError):
+            max_timeout = 120.0
+        if max_timeout <= 0:
+            max_timeout = 120.0
+        try:
+            raw_default = routing_cfg.get("default_timeout_seconds")
+            default_timeout = (
+                float(raw_default) if raw_default is not None else max_timeout
+            )
+        except (TypeError, ValueError):
+            default_timeout = max_timeout
+        if default_timeout <= 0:
+            default_timeout = max_timeout
+        self.max_timeout_seconds = max(default_timeout, max_timeout)
+        self.default_timeout_seconds = min(default_timeout, self.max_timeout_seconds)
+        try:
+            max_retries = int(
+                routing_cfg.get(
+                    "max_retries_per_candidate", MAX_UPSTREAM_RETRIES
+                )
+            )
+        except (TypeError, ValueError):
+            max_retries = MAX_UPSTREAM_RETRIES
+        self.max_retries_per_candidate = max(0, max_retries)
+        self.routing_config = routing_cfg
+        self._request_deadlines: Dict[str, float] = {}
 
         self.provider_metrics: Dict[Tuple[str, str], ProviderMetrics] = {}
         self.metrics = (
@@ -1650,7 +1689,9 @@ class RouterCore:
             # loop (which advances to next candidate). Retry-After header wins.
             max_tries = self.max_retries_for(candidate.provider, candidate.model, request, request_id
             )
+            self._ensure_deadline(request, request_id)
             for attempt in range(max_tries + 1):
+                self._assert_deadline(request, request_id)
                 # #375: reject an over-budget request before it spends an RPM slot.
                 await self._preflight_token_budget(
                     candidate, provider_cfg, request, None, request_id
@@ -1715,6 +1756,11 @@ class RouterCore:
                     # #384: publish the cooldown before the wait, not after
                     # the last attempt, so a concurrent request is rejected
                     # immediately instead of dispatching into the same 429.
+                    remaining_ms = max(
+                        0, int(self._remaining_seconds(request, request_id) * 1000)
+                    )
+                    self._assert_deadline(request, request_id)
+                    wait_ms = min(wait_ms, remaining_ms)
                     self._publish_retry_cooldown(
                         candidate.provider, candidate.model, wait_ms / 1000.0
                     )
@@ -1744,6 +1790,8 @@ class RouterCore:
                 logger.debug(f"LLM credit decrement failed (non-fatal): {telemetry_err}")
             return response
 
+        except RequestDeadlineExceeded:
+            raise
         except ReservationDenied:
             # Local admission denial: nothing was dispatched, so the provider
             # must not be charged for a failure (#374).
@@ -2122,7 +2170,8 @@ class RouterCore:
 
         Goal: cache warm -> retry harder (cache_read is 0.1x-0.5x base input,
         so a warm retry is nearly free). Cache cold + paid + slow TTFT ->
-        fallback to next candidate fast. Clamp [1, 4].
+        fallback to next candidate fast. The deployment config value
+        ``routing.max_retries_per_candidate`` is the hard upper bound (#384).
 
         ponytail:=[
           base = 2                                  # current default
@@ -2134,7 +2183,10 @@ class RouterCore:
           clamp [1, 4]
         ]
         """
-        base = MAX_UPSTREAM_RETRIES
+        configured_max = max(0, getattr(
+            self, "max_retries_per_candidate", MAX_UPSTREAM_RETRIES
+        ))
+        base = min(configured_max, MAX_UPSTREAM_RETRIES)
 
         # Cache-warm bonus: look up prefix hash for this request.
         ph = self._prefix_hash(request)
@@ -2177,7 +2229,7 @@ class RouterCore:
         if self._estimate_input_tokens(request) > 120_000:
             base -= 1
 
-        return max(1, min(4, base))
+        return max(0, min(configured_max, 4, base))
 
     # ----- end Phase 2.A helpers -----
 
@@ -3060,7 +3112,9 @@ class RouterCore:
             # emitted, in-place retry UNSUPPORTED.
             max_tries = self.max_retries_for(candidate.provider, candidate.model, request, request_id
             )
+            self._ensure_deadline(request, request_id)
             for attempt in range(max_tries + 1):
+                self._assert_deadline(request, request_id)
                 # #375: reject an over-budget request before it spends an RPM slot.
                 await self._preflight_token_budget(
                     candidate, provider_cfg, request, None, request_id
@@ -3127,6 +3181,11 @@ class RouterCore:
                     )
                     # #384: same contract on the stream path — publish before
                     # the wait so sibling requests skip this provider.
+                    remaining_ms = max(
+                        0, int(self._remaining_seconds(request, request_id) * 1000)
+                    )
+                    self._assert_deadline(request, request_id)
+                    wait_ms = min(wait_ms, remaining_ms)
                     self._publish_retry_cooldown(
                         candidate.provider, candidate.model, wait_ms / 1000.0
                     )
@@ -3226,6 +3285,8 @@ class RouterCore:
                 f"[{request_id}] Stream success: {candidate.provider}/{candidate.model} ({latency_ms:.1f}ms)"
             )
 
+        except RequestDeadlineExceeded:
+            raise
         except ReservationDenied:
             # Local admission denial: nothing was dispatched, so the provider
             # must not be charged for a failure (#374).
@@ -3297,7 +3358,9 @@ class RouterCore:
         # can no longer be appended to it. Failover is safe only pre-output.
         emitted = False
 
+        self._ensure_deadline(request, request_id)
         for candidate in candidates:
+            self._assert_deadline(request, request_id)
             try:
                 # Search injection logic
                 request_to_use = request
@@ -3330,6 +3393,8 @@ class RouterCore:
 
                 return
 
+            except RequestDeadlineExceeded:
+                raise
             except ReservationDenied as e:
                 # Local admission denial (#374): nothing was dispatched, so the
                 # provider is healthy. Skip to the next candidate without a
@@ -3373,6 +3438,52 @@ class RouterCore:
             raise last_error
         raise HTTPException(status_code=503, detail="All stream providers failed")
 
+    def _timeout_seconds_for(self, request: Dict[str, Any]) -> float:
+        """Resolve the request timeout from the deployment config (#384)."""
+        raw = request.get("_timeout_seconds", request.get("timeout_seconds"))
+        try:
+            value = float(raw) if raw is not None else self.default_timeout_seconds
+        except (TypeError, ValueError):
+            value = self.default_timeout_seconds
+        if value <= 0:
+            value = self.default_timeout_seconds
+        return max(0.001, min(value, self.max_timeout_seconds))
+
+    def _ensure_deadline(
+        self, request: Dict[str, Any], request_id: str
+    ) -> float:
+        """Set one monotonic deadline per request trace, preserving copies."""
+        deadline = self._request_deadlines.get(request_id)
+        if deadline is not None:
+            return deadline
+        deadline = time.monotonic() + self._timeout_seconds_for(request)
+        self._request_deadlines[request_id] = deadline
+        return deadline
+
+    def _remaining_seconds(
+        self, request: Dict[str, Any], request_id: str
+    ) -> float:
+        return self._ensure_deadline(request, request_id) - time.monotonic()
+
+    def _assert_deadline(self, request: Dict[str, Any], request_id: str) -> None:
+        if self._remaining_seconds(request, request_id) <= 0:
+            logger.warning(f"[{request_id}] request deadline exceeded")
+            raise RequestDeadlineExceeded(
+                status_code=504, detail="Request deadline exceeded"
+            )
+
+    async def _with_deadline_cleanup(
+        self,
+        generator: AsyncGenerator[Dict[str, Any], None],
+        request_id: str,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Keep the deadline alive for a stream and clear it on close."""
+        try:
+            async for chunk in generator:
+                yield chunk
+        finally:
+            self._request_deadlines.pop(request_id, None)
+
     async def route_request(
         self, request: Dict[str, Any], request_id: str
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
@@ -3387,9 +3498,27 @@ class RouterCore:
         started, so provider errors surface on the first iteration. The chain
         retry therefore wraps the generator instead of the call.
         """
-        if os.getenv("GATEWAY_RETRY_UNTIL_DONE", "false").lower() == "true":
-            return await self._route_with_retry(request, request_id, max_retries=3)
-        return await self._route_request_inner(request, request_id)
+        request = dict(request)
+        is_root = request_id not in self._request_deadlines
+        self._ensure_deadline(request, request_id)
+        try:
+            if os.getenv("GATEWAY_RETRY_UNTIL_DONE", "false").lower() == "true":
+                result = await self._route_with_retry(
+                    request, request_id, max_retries=3
+                )
+            else:
+                result = await self._route_request_inner(request, request_id)
+        except Exception:
+            if is_root:
+                self._request_deadlines.pop(request_id, None)
+            raise
+        if inspect.isasyncgen(result):
+            if is_root:
+                return self._with_deadline_cleanup(result, request_id)
+            return result
+        if is_root:
+            self._request_deadlines.pop(request_id, None)
+        return result
 
     async def _route_with_retry(
         self, request: Dict[str, Any], request_id: str, max_retries: int = 3
@@ -3411,6 +3540,8 @@ class RouterCore:
                         request, request_id, result, max_retries
                     )
                 return result
+            except RequestDeadlineExceeded:
+                raise
             except Exception as e:
                 last_err = e
                 if attempt >= max_retries:
@@ -3419,6 +3550,12 @@ class RouterCore:
                     )
                     raise
                 backoff = 2.0 * (2 ** (attempt - 1))
+                remaining = self._remaining_seconds(request, request_id)
+                if remaining <= 0:
+                    raise RequestDeadlineExceeded(
+                        status_code=504, detail="Request deadline exceeded"
+                    )
+                backoff = min(backoff, remaining)
                 logger.warning(
                     f"[{request_id}] GATEWAY_RETRY_UNTIL_DONE: attempt {attempt}/{max_retries} failed, "
                     f"sleeping {backoff}s before retry: {str(e)[:100]}"
@@ -3453,6 +3590,8 @@ class RouterCore:
                 first_chunk = await iterator.__anext__()
             except StopAsyncIteration:
                 return
+            except RequestDeadlineExceeded:
+                raise
             except Exception as e:
                 last_err = e
                 if attempt >= max_retries:
@@ -3463,7 +3602,12 @@ class RouterCore:
                     )
                     raise
                 stream = None
-                backoff = 2.0 * (2 ** (attempt - 1))
+                remaining = self._remaining_seconds(request, request_id)
+                if remaining <= 0:
+                    raise RequestDeadlineExceeded(
+                        status_code=504, detail="Request deadline exceeded"
+                    )
+                backoff = min(2.0 * (2 ** (attempt - 1)), remaining)
                 logger.warning(
                     f"[{request_id}] GATEWAY_RETRY_UNTIL_DONE: stream attempt "
                     f"{attempt}/{max_retries} failed before output, sleeping "
@@ -3498,8 +3642,10 @@ class RouterCore:
         stream = initial_stream
         # #370: alias failover is only safe before the first emitted chunk.
         emitted = False
+        self._ensure_deadline(request, request_id)
 
         for idx, candidate_cfg in enumerate(candidates):
+            self._assert_deadline(request, request_id)
             if idx > 0:
                 candidate_request = request.copy()
                 candidate_request["model"] = (
@@ -3511,6 +3657,8 @@ class RouterCore:
                         f"{candidate_cfg['provider']}/{candidate_cfg['model']}"
                     )
                     stream = await self.route_request(candidate_request, request_id)
+                except RequestDeadlineExceeded:
+                    raise
                 except Exception as e:
                     last_error = e
                     logger.warning(
@@ -3553,6 +3701,8 @@ class RouterCore:
         self, request: Dict[str, Any], request_id: str
     ) -> Union[Dict[str, Any], AsyncGenerator[Dict[str, Any], None]]:
         """Main routing entry point (inner)."""
+        self._ensure_deadline(request, request_id)
+        self._assert_deadline(request, request_id)
         model_id = request.get("model", "")
 
         # --- NEW: Alias Resolution & Chain Fallback Logic ---
@@ -3564,6 +3714,7 @@ class RouterCore:
             last_error = None
 
             for candidate_cfg in alias_candidates:
+                self._assert_deadline(request, request_id)
                 # Construct temporary request for this candidate
                 candidate_request = request.copy()
                 candidate_provider = candidate_cfg["provider"]
@@ -3591,6 +3742,8 @@ class RouterCore:
                         )
                     return result
 
+                except RequestDeadlineExceeded:
+                    raise
                 except Exception as e:
                     last_error = e
                     logger.warning(
@@ -3937,6 +4090,7 @@ class RouterCore:
         # Try candidates in order
         last_error = None
         for i, candidate in enumerate(available_candidates):
+            self._assert_deadline(request, request_id)
             try:
                 # Check if search augmentation needed
                 if requirements.search_requested or candidate.search_enabled:
@@ -3974,6 +4128,8 @@ class RouterCore:
                 # finish_reason="length" themselves.
                 return response
 
+            except RequestDeadlineExceeded:
+                raise
             except ReservationDenied as e:
                 # Local admission denial (#374): nothing was dispatched, so the
                 # provider is healthy. Skip to the next candidate without a
