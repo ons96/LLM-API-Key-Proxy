@@ -120,6 +120,19 @@ def test_multimodal_and_nonfinite_requests_rejected():
         input_token_bound({"messages": [{"role": "user", "content": "hello"}], "temperature": float("nan")})
 
 
+def test_text_part_content_is_not_multimodal():
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "reply with exactly: ok"},
+        {"type": "text", "text": "second text block"},
+    ]}], "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}]}
+    assert input_token_bound(payload) > 0
+    with pytest.raises(ValueError):
+        input_token_bound({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "ok"}, {"type": "image_url"}]}]})
+    with pytest.raises(ValueError):
+        input_token_bound({"messages": [{"role": "user", "content": [{"type": "text"}]}]})
+
+
 def test_cost_vector_is_split_and_only_blended_for_the_score():
     ledger = QuotaLedger()
     credits = route(quota_type="credit_based", credit_balance=100, input_price=1_000_000,

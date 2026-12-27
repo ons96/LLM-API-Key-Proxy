@@ -280,6 +280,22 @@ def free_only_audit(routes: list[Route], free_only: bool = True) -> dict:
             "excluded": len(priced) if free_only else 0}
 
 
+def _text_only_content(content: object) -> bool:
+    """True for a string, null, or an OpenAI text-part list (no media parts).
+
+    Clients such as OMP send user content as ``[{"type": "text", "text": ...}]``
+    even when it is plain text. That is not multimodal; only non-text parts
+    need a provider tokenizer.
+    """
+    if content is None or isinstance(content, str):
+        return True
+    return isinstance(content, list) and all(
+        isinstance(part, dict) and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        for part in content
+    )
+
+
 def input_token_bound(payload: dict) -> int:
     """A UTF-8 byte bound, not a fabricated tokenizer count; includes tools/schema.
 
@@ -288,7 +304,7 @@ def input_token_bound(payload: dict) -> int:
     """
     messages = payload["messages"]
     for message in messages:
-        if message.get("content") is not None and not isinstance(message["content"], str):
+        if not _text_only_content(message.get("content")):
             raise ValueError("multimodal content requires an explicit tokenizer")
     fields = {key: value for key, value in payload.items()
               if key not in {"model", "stream", "max_tokens", "max_completion_tokens",

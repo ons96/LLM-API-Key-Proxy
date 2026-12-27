@@ -2457,3 +2457,20 @@ because it would serve private aliases without the strict-config audit.
 - Rollback: restore the unit from `.bak-before-4bc60f0` (or backup
   `unit.tar.gz`), `daemon-reload`, restart the sidecar; restore the saved
   ledger before any downgrade.
+
+## Checkpoint: OpenAI text-part content accepted (2026-12-27)
+
+- OMP sends user message content as an OpenAI chat content-part array
+  (`[{"type": "text", "text": ...}]`). `input_token_bound` treated any
+  non-string content as multimodal and raised, so every OMP request to the
+  sidecar returned 400 `invalid JSON, model, step or request limits` (proven
+  from `/home/osees/.omp/logs/http-400-requests/1798330022830-108qx27qwg24o.json`:
+  live headers `X-Phase-Router-Phase: plan` reached the sidecar, then prepare
+  failed).
+- `route_policy._text_only_content` now accepts strings, null, and lists where
+  every part is `{type: "text", text: str}`. Any media part, non-dict part or
+  missing text still raises. The serialized byte bound already covers the text.
+- Tests: focused `test_route_policy.py test_newapi_server.py
+  test_newapi_runtime.py` 86 passed; full workload-router suite 568 passed.
+  Re-running `prepare()` on the captured OMP body succeeds (auto-coding/plan,
+  baseline 59849, output 65536, tools True). No VPS change or deploy.
