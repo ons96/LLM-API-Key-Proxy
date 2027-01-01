@@ -336,9 +336,8 @@ jobs:
               --base "$DEFAULT_BRANCH" 2>/dev/null || true)
 
             if [ -n "$PR_URL" ]; then
-              gh issue comment "$NUM" --repo "$REPO" --body "🤖 AI fix submitted: $PR_URL — merges automatically when checks pass." || true
+              gh issue comment "$NUM" --repo "$REPO" --body "🤖 AI fix submitted: $PR_URL — ready for review." || true
               gh issue edit "$NUM" --repo "$REPO" --add-label "ai-fix-pending" || true
-              gh pr merge "$PR_URL" --auto --squash --delete-branch || true
             fi
 
             git checkout "$DEFAULT_BRANCH" 2>/dev/null || true
