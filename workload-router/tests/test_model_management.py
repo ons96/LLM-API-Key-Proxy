@@ -51,6 +51,20 @@ def test_intent_heuristic_stays_within_sidecar_aliases():
         ).suggested_model
         == "chat-rp"
     )
+    assert (
+        detect_intent([{
+            "role": "user",
+            "content": [{"type": "text", "text": "implement a FastAPI architecture endpoint"}],
+        }]).suggested_model
+        == "coding-elite"
+    )
+    assert (
+        detect_intent([{
+            "role": "system",
+            "content": [{"type": "text", "text": "you are in character"}],
+        }]).suggested_model
+        == "chat-rp"
+    )
 
 
 @contextmanager

@@ -210,11 +210,17 @@ def _message_text(messages: object) -> tuple[str, str]:
             if message.get("role") == "system" and not system:
                 system = content
         elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    text = part.get("text")
-                    if isinstance(text, str):
-                        chunks.append(text)
+            texts = [
+                part["text"]
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ]
+            if texts:
+                joined = " ".join(texts)
+                chunks.append(joined)
+                if message.get("role") == "system" and not system:
+                    system = joined
     return " ".join(chunks)[:MAX_INTENT_TEXT], system[:MAX_INTENT_TEXT]
 
 

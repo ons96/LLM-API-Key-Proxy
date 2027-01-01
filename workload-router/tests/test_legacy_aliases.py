@@ -53,6 +53,33 @@ def test_auto_classifies_the_latest_user_message(prompt, profile, step):
     assert prepared.work.step == step
 
 
+@pytest.mark.parametrize(("prompt", "profile", "step"), [
+    ("Implement a function that parses JSON", "auto-coding", "implement"),
+    ("Debug this traceback", "auto-coding", "debug"),
+    ("Verify the change", "auto-coding", "verify"),
+    ("hi", "auto-chat", "chat"),
+])
+def test_auto_classifies_openai_text_part_content(prompt, profile, step):
+    prepared = prepare({"model": "auto", "messages": [{
+        "role": "user", "content": [{"type": "text", "text": prompt}]
+    }]})
+
+    assert prepared.work.profile == profile
+    assert prepared.work.step == step
+
+
+def test_auto_joins_multiple_text_parts_for_the_intent_signal():
+    prepared = prepare({"model": "auto", "messages": [{
+        "role": "user", "content": [
+            {"type": "text", "text": "Verify"},
+            {"type": "text", "text": "the change"},
+        ]
+    }]})
+
+    assert prepared.work.profile == "auto-coding"
+    assert prepared.work.step == "verify"
+
+
 def test_auto_explicit_step_selects_the_matching_profile():
     assert prepare(body("auto"), step="verify").work.profile == "auto-coding"
     assert prepare(body("auto"), step="verify").work.step == "verify"

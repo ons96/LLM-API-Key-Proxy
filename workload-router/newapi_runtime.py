@@ -127,6 +127,19 @@ QUOTA_REASONS = frozenset({
 })
 
 
+def _content_text(content: object) -> str:
+    """Extract text from a string or an OpenAI text-part list; ignore media parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            part["text"] for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
 def _last_user_text(payload: dict) -> str:
     """Use the latest user message as the intent signal, not tool output."""
     messages = payload.get("messages")
@@ -134,8 +147,7 @@ def _last_user_text(payload: dict) -> str:
         return ""
     for message in reversed(messages):
         if isinstance(message, dict) and message.get("role") == "user":
-            content = message.get("content")
-            return content if isinstance(content, str) else ""
+            return _content_text(message.get("content"))
     return ""
 
 

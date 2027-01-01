@@ -2474,3 +2474,19 @@ because it would serve private aliases without the strict-config audit.
   test_newapi_runtime.py` 86 passed; full workload-router suite 568 passed.
   Re-running `prepare()` on the captured OMP body succeeds (auto-coding/plan,
   baseline 59849, output 65536, tools True). No VPS change or deploy.
+
+## Checkpoint: content-part intent extraction and alias shortcut fix (2027-01-01)
+
+- `newapi_runtime._last_user_text` now extracts text from OpenAI text-part
+  arrays for the `auto` alias classifier, matching the text-part acceptance
+  added for `input_token_bound`. Media and non-text parts are ignored by the
+  classifier; the request validator still rejects them later as before.
+- `model_management._message_text` now also records system text passed as
+  text-part arrays, so the system-prompt roleplay hint works for OMP-style
+  messages in `/v1/model/detect-intent`.
+- `newapi_server.COMMAND_SHORTCUTS` maps `/uncensored` and `!uncensored` to the
+  existing `chat-rp` alias instead of the retired `uncensored-chat` name, which
+  made both shortcuts always return `valid:false`.
+- Tests: focused `test_legacy_aliases.py test_model_management.py
+  test_newapi_runtime.py test_route_policy.py` passed; focused server test
+  passed. No VPS change, deploy, paid route or live provider request.
