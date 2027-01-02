@@ -81,9 +81,10 @@ This is the common adapter contract:
 
 Stock OpenCode tool-result events were **not** assumed to expose provider
 response headers. No automatic plugin or installed-client configuration was
-changed. Automatic header capture and task-boundary hooks are the next adapter
-slice, after checking the installed client's API. Clients that cannot correlate
-an actual attempt must stay ungraded, rather than guessing.
+changed. Header capture stays at the HTTP layer (the tee shim below); the
+completed-task-boundary hook is the opt-in grading plugin described after the
+tee slice. Clients that cannot correlate an actual attempt must stay ungraded,
+rather than guessing.
 
 ## OpenCode adapter slice (2026-12-15)
 
@@ -96,7 +97,7 @@ observes the real `X-Router-Attempt-Id`, calls `capture()` against a clean
 repo (dirty trees skip capture but still proxy, never failing a request),
 logs one `observed`/`capture-skipped` JSON line per attempt to
 `~/.cache/router-feedback/observations.jsonl`, and streams bytes through
-untouched. Finishing stays manual and explicit:
+untouched. Manual finishing is still explicit:
 
 ```sh
 python -m tools.client_feedback finish --attempt-id <id> --trusted-repo [--post]
@@ -110,6 +111,65 @@ with `ROUTER_ORIGIN` set to the sidecar origin.
 This utility does not trigger semantic escalation, reconfigure models, change
 routing policy, or enable live learning. Those depend on trustworthy client
 feedback and separate rollout gates.
+
+## OpenCode grading plugin (2027-01-01)
+
+`integrations/opencode_grading_plugin.ts` is an opt-in OpenCode plugin that
+finishes the newest pending receipt for the current repository when an
+assistant work turn completes. It is a client utility only: nothing installs
+or enables it automatically, and the router/routing policy is unchanged.
+
+- Prerequisite: the tee shim above must be in the request path so a real
+  `X-Router-Attempt-Id` response header produced a pending receipt. The plugin
+  itself does not capture headers and never guesses an attempt ID.
+- Trust gate: the plugin is inert unless the real path of the OpenCode worktree
+  (or directory) is listed in `ROUTER_FEEDBACK_TRUSTED_REPOS` (comma- or
+  newline-separated directories). The listed paths are resolved at startup;
+  missing entries are ignored.
+- Trigger: one `message.updated` event with an assistant message that has a
+  `finish` value other than `tool-calls`, `tool_calls`, `unknown` or `error`,
+  has a numeric `time.completed`, has no `error`, and is not a compaction
+  summary (`summary: true`). Tool steps, session-idle events and failed or
+  aborted messages do not trigger. Each message ID triggers at most once per
+  plugin process.
+- Action: runs `python3 workload-router/tools/grade_pending.py --repo <worktree>
+  --state-dir <state> --trusted-repo --since <plugin-start-epoch>` with the
+  Bun shell (fire-and-forget, serialized inside the plugin). Environment:
+  `ROUTER_FEEDBACK_STATE_DIR` (default `~/.cache/router-feedback`),
+  `ROUTER_FEEDBACK_PYTHON` (default `python3`), `ROUTER_OUTCOME_URL`, and
+  `ROUTER_OUTCOME_API_KEY`. `--post` is added only when `ROUTER_OUTCOME_URL`
+  is set; the API key is read by the child from the environment and never
+  appears on the command line.
+- Selection: `grade_pending.py` scans owner-only `*.json` receipts newer than
+  `--since` for the same repository with `delivery == pending`, newest first.
+  It returns `{"status":"no_pending"}` when there is none, `no_changes` when
+  the worktree matches the captured base, or `head_changed` when HEAD moved.
+  In those cases the receipt stays pending and the exit code is 0. Otherwise
+  it marks older pending receipts for that repository `superseded`, calls
+  `client_feedback.finish` once (same trust, timeout, cache and ambiguity
+  rules), logs one bounded `graded`/`grade-ambiguous` line to
+  `observations.jsonl` (attempt ID, verdict, oracle, delivery, cached), and
+  exits like `client_feedback finish`.
+- No prompt, diff, header, test output or key is logged by the plugin/helper.
+  Verification still executes the patch, so the same trust warning applies:
+  this is not a malicious-code filesystem sandbox.
+
+Example opt-in environment (the tee shim must be running and configured):
+
+```sh
+export ROUTER_FEEDBACK_TRUSTED_REPOS=/home/owner/src/trusted-repo
+export ROUTER_OUTCOME_URL=http://127.0.0.1:8124/v1/router/outcome
+# ROUTER_OUTCOME_API_KEY comes from the secure launching environment.
+# Add opencode_grading_plugin.ts to the OpenCode plugin list.
+```
+
+Checked with provider-free scripted tests: `tests/test_grade_pending.py`
+covers trust refusal, no-pending, no-changes, HEAD change, `--since` filtering,
+superseding older attempts and one real loopback sidecar POST;
+`tests/opencode_grading_plugin.test.ts` covers the trust gate, event filter,
+deduplication, argv/env separation and shell failure containment with Bun
+mocks. A real OpenCode client run was not available in the authoring
+environment, so live client behavior remains to be checked by the owner.
 
 ## Semantic vs operational outcomes
 
@@ -127,7 +187,9 @@ values, never prompt or message text.
 
 ```sh
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --offline python -m pytest \
-  tests/test_client_feedback.py tests/test_verify_pristine.py -o addopts= -q
+  tests/test_grade_pending.py tests/test_client_feedback.py \
+  tests/test_verify_pristine.py -o addopts= -q
+bun test tests/opencode_grading_plugin.test.ts
 ```
 
 Run this from `workload-router/` in an environment where `tools` resolves to
