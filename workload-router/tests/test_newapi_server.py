@@ -245,6 +245,12 @@ def test_model_management_list_status_and_command_parse(sidecar):
     status, body, _ = call(server, "/v1/model/parse-command",
                            raw=json.dumps({"message": "/coding"}))
     assert status == 200 and json.loads(body)["canonical_model"] == "coding-elite"
+    status, body, _ = call(server, "/v1/model/parse-command",
+                           raw=json.dumps({"message": "/uncensored please"}))
+    uncensored = json.loads(body)
+    assert status == 200 and uncensored["valid"] is True
+    assert uncensored["canonical_model"] == "chat-rp"
+    assert uncensored["remaining_message"] == "please"
     assert call(server, "/v1/model/parse-command", raw=json.dumps({"message": "hello"}))[0] == 200
     assert call(server, "/v1/model/parse-command", auth=False,
                 raw=json.dumps({"message": "/coding"}))[0] == 401

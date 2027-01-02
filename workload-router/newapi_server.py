@@ -44,9 +44,9 @@ COMMAND_PATTERNS = (
     r"^[/!](?:use)\s+(\S+)",
 )
 COMMAND_SHORTCUTS = {
-    "/uncensored": "uncensored-chat", "/coding": "coding-elite",
+    "/uncensored": "chat-rp", "/coding": "coding-elite",
     "/fast": "chat-fast", "/smart": "chat-smart", "/rp": "chat-rp",
-    "!uncensored": "uncensored-chat", "!coding": "coding-elite",
+    "!uncensored": "chat-rp", "!coding": "coding-elite",
     "!fast": "chat-fast", "!smart": "chat-smart", "!rp": "chat-rp",
 }
 PHASE_ROUTE_STEPS = {
