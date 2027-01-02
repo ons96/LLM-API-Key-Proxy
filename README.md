@@ -1,405 +1,120 @@
-# LLM API Proxy with Virtual Models
+# LLM API Key Proxy
 
-## Hermetic financial test verifier (Stage 1) and kernel suite (Stage 2)
+This repository contains the LLM gateway for the Oracle VPS (`VPS-40`) and the
+workload router that now serves it. The current architecture is one router
+brain and one transport (`docs/ARCHITECTURE-DECISION-2026-11-22.md`):
 
-Run from the repository root using the existing Python 3.12 `venv`. No
-packages are installed or synchronized, and uv runs offline without loading
-its configuration or dotenv files:
+| Layer | Component | Address |
+| --- | --- | --- |
+| Router brain | `workload-router/` sidecar (stdlib Python, SQLite ledger) | `127.0.0.1:8124` |
+| Transport | New-API (`RetryTimes=0`) | `127.0.0.1:3000` |
+| Retired rollback | legacy FastAPI/LiteLLM gateway | `:8000`, stopped and disabled on VPS-40 on 2026-12-27 |
+
+The sidecar is the single client-facing endpoint. It serves 22 model aliases,
+including `auto`, `auto-chat`, `auto-code`, `auto-coding`, the agent aliases
+(`agent-build`, `agent-explore`, `agent-librarian`, `agent-metis`,
+`agent-momus`, `agent-oracle`), and the legacy aliases (`chat-smart`,
+`coding-fast`, `coding-smart`, `coding-elite`, ...). The legacy gateway stays
+in `src/` only as the documented rollback; the second New-API copy on `:8001`
+was retired on 2026-12-26. See `workload-router/STATE.md` for the latest
+recorded state and checkpoints.
+
+## Quick start (provider-free sidecar tests)
+
+Run from `workload-router/` with Python 3.12 and `pytest` installed:
 
 ```sh
-uv --no-config --no-cache run --offline --no-project --no-env-file \
-  --python venv/bin/python -- venv/bin/python -I -S \
-  tests/support/financial_test_bootstrap.py --suite isolation
+cd workload-router
+python3 -m pytest tests -o addopts= -q
 ```
 
-Repeat the same invocation with `--suite legacy`, `--suite sidecar` or
-`--suite financial`:
+Sidecar operation, deployment and rollback commands are in
+`workload-router/docs/OPERATIONS.md`, `workload-router/docs/DEPLOYMENT.md` and
+`workload-router/docs/operator-commands.md`. Live operation needs New-API,
+channel proofs and the owner-only sidecar environment file
+(`/etc/newapi-sidecar/sidecar.env` on VPS-40). Keep keys and provider URLs out
+of the repository.
 
-- `isolation`: negative access tests plus permitted synthetic database, HTTP
-  and Python-child paths. This is not a production financial-policy test.
-- `legacy`: routing-integrity #369, alias-stream fallback, counter persistence
-  #377, transient-429 and task-telemetry tests (50 baseline tests).
-- `sidecar`: the complete `workload-router/tests` suite (403 baseline tests),
-  including fake-backed tests whose names contain `live`. No live verifier,
-  provider probe, New-API binary or installed-client executable is launched.
-- `financial`: every isolation self-test above plus the Stage 2 pure
-  financial-admission acceptance matrix. The kernel is stdlib-only and
-  answers financial eligibility only; it does not call providers, read
-  credentials, reserve quota or approve a real account. A green run means
-  the synthetic contract cases pass, not that production is financially safe.
-  Model IDs must be opaque identities, not URLs: `://` is rejected while
-  namespace/model:tag identifiers remain supported. Every matrix denial also
-  checks that admission cannot reach the in-memory dispatch/fallback spies.
-  Import-time and evaluation-time side-effect spies run inside the guarded
-  Python child; only normal import-loader source reads are permitted.
+## Client use
 
-The runner requires Linux x86_64, Python 3.12, `unshare`, `ip`, and permitted
-unprivileged user/network/PID/mount namespaces. It fails closed if setup is
-unavailable; do not replace it with ordinary pytest to obtain a green result.
-`-I -S` must be present on the initial interpreter invocation: rejecting a
-bad invocation cannot undo interpreter startup hooks that already ran.
+Clients call the OpenAI-compatible sidecar endpoint at
+`http://127.0.0.1:8124/v1`:
 
-Before pytest or application imports, the runner clears inherited environment
-values, snapshots Python source into a private read-only chroot, omits host
-homes/configuration/storage, and creates disposable tmpfs state. It supplies
-only an empty synthetic provider catalog, suppresses dotenv loading, redirects
-legacy default rate-counter paths, and disables pytest plugin autoload and
-cache/bytecode writes. No production financial policy is changed.
+```sh
+# Model list (22 aliases)
+curl http://127.0.0.1:8124/v1/models \
+  -H "Authorization: Bearer $SIDECAR_CLIENT_KEY"
 
-Network admission is exact, not blanket loopback: disposable TCP listeners
-bound to `127.0.0.1:0` are explicitly registered by the runner's TCPServer
-adapter after activation. Other listeners must call
-`financial_test_bootstrap.GUARD.register_endpoint(listener)` after `listen()`.
-Unregistered connects/DNS, UDP and addressed Unix sockets are rejected; anonymous
-socketpairs are allowed. Python subprocesses are re-bootstrapped with `-I -S`
-and inherit only the current endpoint allowlist and sandbox resources. Shells,
-arbitrary executables, pass-through file descriptors and direct fork/exec/spawn
-paths are denied. Unexpected denials fail the run even when caught by code.
-
-Limits: this is a trusted-test/dependency verifier, not a hostile-code sandbox.
-Python/native internals could evade the cooperative endpoint/audit checks;
-kernel namespaces and the restricted filesystem still isolate host providers,
-credentials and storage. Child endpoint lists are launch-time snapshots, not
-cross-process revocation leases. Dependency directories are trusted read-only
-inputs; `.pth`/sitecustomize are not executed. The full legacy suite, production
-lifespan and installed release paths are not certified by these selected tests.
-A passing Stage 1 does not fix any production financial-safety bypass. A
-passing `financial` suite does not enable or qualify any real provider lane.
-
-Milestone status and remaining work: [IMPLEMENTATION_STATUS](docs/IMPLEMENTATION_STATUS.md).
-
-## Core Feature: Agentic Coding with Automatic Fallback
-
-**WORKING VIRTUAL MODEL:** Use `coding-elite` for agentic coding tasks with automatic fallback between free providers.
-
-### Available Virtual Models for OpenCode:
-
-#### [ok] coding-elite (Recommended for Agentic Coding)
-- **Primary Use:** Agentic coding, complex code generation, debugging
-- **Fallback Chain:**
-  1. Groq (llama-3.3-70b-versatile) - Free, fast, high quality
-  2. Gemini (gemini-3-pro) - Google free tier (optional, requires API key)
-  3. G4F (gpt-4) - Free fallback model
-
-#### coding-fast (Quick coding tasks)
-- **Primary Use:** Fast code completion, simple refactoring
-- **Fallback Chain:**
-  1. Groq (llama-3.1-8b-instant) - Free, ultra fast
-  2. Gemini (gemini-2-5-flash) - Google free tier (optional)
-  3. G4F (gpt-4) - Free fallback
-
-#### chat-smart (High intelligence chat)
-- **Primary Use:** Complex reasoning, analysis, research
-- **Fallback Chain:**
-  1. Groq (llama-3.3-70b-versatile) - Free
-  2. Gemini (gemini-3-pro) - Google free tier (optional)
-
-#### chat-fast (Quick chat)
-- **Primary Use:** Quick responses, simple queries
-- **Fallback Chain:**
-  1. Groq (llama-3.1-8b-instant) - Free, fast
-  2. Gemini (gemini-2-5-flash) - Google free tier (optional)
-  3. G4F (gpt-3.5-turbo) - Free fallback
-
-### How Fallback Works
-
-When using virtual models like `coding-elite`:
-1. Request goes to priority 1 provider (Groq)
-2. If rate limited/down -> automatically try next provider (Gemini)
-3. If still down -> try fallback provider (G4F)
-4. No manual intervention needed - seamless failover
-
-## Configuration
-
-### Quick Start (No API Keys Required)
-
-The proxy works out-of-the-box with free providers:
-- Groq (pre-configured, no key needed for free tier)
-- G4F (pre-configured, no key needed)
-
-Simply start the server and use `coding-elite`:
-```bash
-python src/proxy_app/main.py --host 0.0.0.0 --port 8000
-```
-
-### Optional: Add More Providers
-
-Add these to your `.env` file for additional fallback options:
-
-#### GitHub Models (Free but rate-limited)
-```bash
-GITHUB_MODELS_API_BASE=https://models.github.ai/inference
-GITHUB_MODELS_API_KEY=ghp_your_token_here
-# Then set enabled: true in config/router_config.yaml for github-models
-```
-
-#### Cloudflare Workers AI (10,000 Neurons/day free)
-```bash
-CLOUDFLARE_ACCOUNT_ID=your-account-id
-CLOUDFLARE_API_TOKEN=your-api-token
-# Then set enabled: true in config/router_config.yaml for cloudflare
-```
-
-#### Google Gemini (API key required)
-```bash
-GEMINI_API_KEY=your_gemini_key_here
-```
-
-### Web Search Providers (Optional)
-
-The gateway supports web search functionality for AI tools. Three free providers are available:
-
-#### DuckDuckGo (FREE, No API Key Required)
-DuckDuckGo search works out of the box - no configuration needed. Automatically enabled in `config/router_config.yaml`.
-
-#### Brave Search (2,000 free requests/month)
-```bash
-BRAVE_API_KEY=your_brave_api_key_here
-# Get your key at: https://api.search.brave.com/app/keys
-```
-
-#### Tavily Search (1,000 free searches/month)
-```bash
-TAVILY_API_KEY=your_tavily_api_key_here
-# Get your key at: https://tavily.com/
-```
-
-**Web search fallback order:** DuckDuckGo -> Brave -> Tavily (falls back automatically if one fails)
-
-## Deployment
-
-### Local Development
-1. **Install Dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   # or, much faster and the way CI installs:
-   # uv pip install --python .venv/bin/python -r requirements.lock   (hash-verified)
-   ```
-   Optional: embedding-based `model="auto"` routing needs the extra engine, which is
-   kept out of the default install because it adds ~200 MB of ONNX runtime:
-   ```bash
-   pip install -r requirements-optional.txt
-   ```
-   Without it, `model="auto"` falls back to the keyword intent detector (the default).
-2. **Configure (Optional):**
-   - Copy `.env.example` to `.env` and add your API keys
-   - Basic usage works with free providers (Groq, G4F, DuckDuckGo)
-   - Add Brave/Tavily/Gemini keys for more options
-3. **Run:**
-   ```bash
-   python src/proxy_app/main.py --host 0.0.0.0 --port 8000
-   ```
-
-### With OpenCode
-To use this gateway in OpenCode (AI coding assistant):
-
-1. Start the proxy server:
-   ```bash
-   python src/proxy_app/main.py --host 127.0.0.1 --port 8000
-   ```
-
-2. Configure OpenCode settings:
-   ```yaml
-   base_url: http://127.0.0.1:8000/v1
-   model: coding-elite  # for agentic coding
-   api_key: any-value  # not used when PROXY_API_KEY is disabled
-   ```
-
-3. Server URL format: `http://127.0.0.1:8000/v1`
-
-4. Available models for OpenCode:
-   - `coding-elite` - Best for agentic coding (Groq -> Gemini -> G4F fallback)
-   - `coding-fast` - Quick coding tasks
-   - `chat-smart` - High intelligence reasoning
-   - `chat-fast` - Low latency chat
-   - `chat-rp` - NSFW roleplay mode
-
-**OpenCode will see all virtual models in the model dropdown.**
-
-### Virtual Models Explained
-
-The gateway provides **intelligent virtual models** that automatically select the best available provider:
-
-**coding-elite** - Best agentic coding performance
-- Minimum 70.0 SWE-bench score required
-- Scoring: 80% agentic + 15% TPS + 5% availability
-- Fallback order: Claude Opus 4.5 -> Gemini 3 Pro -> GPT-5.2 -> GPT-4o -> ...
-
-**coding-smart** - Smart coding with balanced performance  
-- Minimum 65.0 SWE-bench score required
-- Same scoring formula as coding-elite
-- More fallback options than coding-elite
-
-**coding-fast** - Speed-focused coding
-- No minimum score (pure speed optimization)
-- Prioritizes TPS over coding performance
-- Best for quick edits and simple tasks
-
-**chat-smart** - Highest intelligence for reasoning
-- Based on Artificial Analysis rankings
-- Intelligence score priority (Chatbot Arena, MMLU, etc.)
-- Best for complex reasoning and analysis
-
-**chat-fast** - Efficient chat (intelligence / response time)
-- Efficiency ratio: Intelligence / Response Time
-- Best models that are both smart AND fast
-- Gemini 2 Flash, Mistral Medium 3.1, Llama 4 Scout
-
-**chat-rp** - Roleplay optimized
-- UGI leaderboard models for NSFW RP
-- MN-Violet-Lotus, Violet-Twilight, etc.
-
-### Production Deployment
-To run in background (persistent across sessions):
-```bash
-cd /home/owens/CodingProjects/LLM-API-Key-Proxy
-source venv/bin/activate
-nohup python src/proxy_app/main.py --host 127.0.0.1 --port 8000 > /tmp/llm_proxy.log 2>&1 &
-```
-
-View logs:
-```bash
-tail -f /tmp/llm_proxy.log
-```
-
-Stop server:
-```bash
-pkill -f "src/proxy_app/main.py"
-```
-
-### Docker Deployment
-```bash
-docker-compose up -d
-```
-
-## API Endpoints
-
-### Chat Completions
-```bash
-curl -X POST http://localhost:8000/v1/chat/completions \
+# Chat request
+curl -X POST http://127.0.0.1:8124/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "coding-elite",
-    "messages": [{"role": "user", "content": "Write a Python function"}]
-  }'
+  -H "Authorization: Bearer $SIDECAR_CLIENT_KEY" \
+  -d '{"model":"auto-chat","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
 ```
 
-### Responses API (OpenCode Compatible)
-The gateway supports OpenAI Responses API for OpenCode integration:
-```bash
-curl -X POST http://localhost:8000/v1/responses \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer your-api-key" \
-  -d '{
-    "model": "coding-elite",
-    "input": [{"type": "message", "role": "user", "content": [{"type": "text", "text": "Hello"}]}]
-  }'
-```
+The sidecar also serves `/v1/responses`, `/v1/embeddings`, `/v1/router/route`,
+`/v1/router/outcome`, `/v1/router/chains`, `/v1/router/routes`,
+`/v1/router/diagnostics` and `/healthz`. Responses carry routing headers such
+as `X-Router-Deployment`, `X-Router-Capability` and `X-Router-Attempt-Id`;
+request logs never store prompts or keys. `workload-router/docs/newapi-design.md`
+and `workload-router/docs/newapi-v1-v2-roadmap.md` describe the staged design.
 
-### List Models (includes virtual models)
-```bash
-curl http://localhost:8000/v1/models
-```
+## Repository layout
 
-### Health Status
-```bash
-curl http://localhost:8000/stats
-```
+| Path | Role |
+| --- | --- |
+| `workload-router/` | New-API sidecar router: routing policy, quota ledger, provider adapter, probe/chain tools, tests and docs. |
+| `src/` | Legacy FastAPI/LiteLLM gateway (frozen rollback), still covered by its tests. |
+| `config/` | Legacy gateway configuration (virtual models, rankings, policies). |
+| `scripts/`, `tests/` | Legacy gateway scripts, verifier and tests. |
+| `docs/` | Architecture decision, routing audit, cutover plan, verifier policy and deployment notes. |
 
-## Troubleshooting
+## Documentation
 
-### Gateway not starting
-- Check port 8000 is not in use
-- Verify dependencies are installed: `pip install -r requirements.txt`
+- `docs/ARCHITECTURE-DECISION-2026-11-22.md`: one router brain and one transport.
+- `workload-router/README.md`: sidecar design, verification and operators.
+- `workload-router/STATE.md`: chronological checkpoints and current live state.
+- `workload-router/docs/client-feedback.md`: client-verified grading (S2).
+- `workload-router/docs/INTELLIGENT-ROUTING-AUDIT-2026-12-22.md`: routing audit and staged plan.
+- `workload-router/docs/OPENCODE.md` and `workload-router/docs/OMP.md`: client integration.
+- `docs/VERIFIER-POLICY.md`: what the verifier gate runs and why.
 
-### Model requests failing
-- Check server logs for error details
-- Verify provider health: `GET /stats` endpoint (if available)
-- try using a specific provider directly: `groq/llama-3.3-70b-versatile`
+## Opt-in client verification feedback (S2)
 
-### Rate limiting
-- The proxy automatically falls back to other providers
-- No manual intervention needed
-- Adjust virtual model priorities in `config/router_config.yaml` if needed
+`workload-router/tools/client_feedback.py` binds a real sidecar attempt ID
+(`X-Router-Attempt-Id`) to a clean pre-edit base, grades the patch with the
+pristine oracle (`workload-router/tools/verify_pristine.py`), and optionally
+posts one bounded verdict (`verdict`, `oracle`, `duration_ms`, `attempt_id`)
+to the sidecar. Grading requires explicit trust and never runs automatically
+for untrusted repositories.
 
-## Virtual Model Status
-
-| Model | Status | Primary Provider |
-|-------|--------|------------------|
-| coding-elite | [ok] Working | Groq |
-| coding-fast | [ok] Working | Groq |
-| chat-smart | [warn] Known Issue | Groq (config issue) |
-| chat-fast | [ok] Working | Groq |
-| router/best-coding | [warn] Known Issue | Multiple providers |
-
-**For agentic coding in OpenCode:** Use `coding-elite`
-
-## Telemetry System
-
-The gateway includes comprehensive telemetry tracking via SQLite database (`/tmp/llm_proxy_telemetry.db`):
-
-**Tracked Metrics:**
-- [ok] API calls with timing (response time, time-to-first-token)
-- [ok] Success/failure rates per provider
-- [ok] Token usage (input/output) and tokens-per-second
-- [ok] Cost estimates per request
-- [ok] Provider health status and failure rates
-- [ok] Rate limit tracking per provider
-
-**Database Location:** `/tmp/llm_proxy_telemetry.db`
-
-**Note:** Telemetry infrastructure exists and is ready for use. Integration with request pipeline is planned for automatic recording of all metrics.
-
-**Usage:**
-Request `model: "coding-smart"` in your OpenAI client.
-
-### 2. Auto-Ranking (Intelligent Model Ordering)
-Enabled via `auto_order: true` in virtual model config. The router dynamically re-orders candidates based on benchmark scores (SWE-bench, HumanEval) appropriate for the task (coding, chat, etc.).
-
-**Rankings Data:** `config/model_rankings.yaml`
-
-### 2a. Gated workload-router observation
-The vendored workload-router is integrated at the existing routing boundary as an
-observe-only layer. `ROUTER_DRY_RUN_LOG` controls redacted `router_decision`
-records, while `ROUTER_CUTOVER_ENABLED` remains explicitly default-off and is
-required before smart-chain ordering can affect live candidate order. Records
-contain bounded provider/model/priority/reason metadata and a session fingerprint;
-they do not contain prompts, tools, credentials, or raw session identifiers.
-The integration spec and reversible rollout criteria are in
-`docs/specs/post-merge-integration.md`.
-
-### 3. Rate Limit Tracking
-`RateLimitTracker` monitors RPM, RPD, TPM, and TPD and enforces limits from
-`router_config.yaml`. Limits are checked and reserved atomically per API key
-(`*_API_KEY` and `*_API_KEY_1..N`); if a key is at its cap, the router selects
-the next configured key. Keyless providers keep provider-wide counters. A 429
-on one key does not block sibling keys.
-
-### 4. Health Checks
-A background `HealthChecker` periodically pings configured providers. It probes
-up to `HEALTH_PROBE_MODELS` models per provider (default 3, max 5) and reports
-model-level results, so one answering model cannot hide a dead catalog. Each
-provider carries the legacy `status` plus a richer `state`: `healthy`,
-`all_models_failing`, `auth_failing`, `rate_limited`, `unreachable`, `skipped`,
-along with `probes`, `models_probed` and `models_ok`.
-**Status Endpoint:** `GET /stats` returns real-time health and usage data.
-
-## Deployment
-
-1.  **Install Dependencies:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-2.  **Configure:**
-    -   Edit `.env` with your API keys.
-    -   Edit `config/virtual_models.yaml` to customize routing.
-3.  **Run:**
-    ```bash
-    python src/proxy_app/main.py
-    ```
+`workload-router/integrations/opencode_router_tee.py` is an opt-in loopback
+tee shim that observes the real response header and captures the pending
+attempt. `workload-router/integrations/opencode_grading_plugin.ts` is an
+opt-in OpenCode plugin that finishes the newest pending attempt when an
+assistant work turn completes. It is inert unless the repository worktree is
+listed in `ROUTER_FEEDBACK_TRUSTED_REPOS`. See
+`workload-router/docs/client-feedback.md` for setup, the trust gate and limits.
 
 ## Verification
-Run the self-verification script to ensure all components are wired correctly:
-```bash
-python verify_installation.py
+
+CI runs the router/gateway test workflows (`.github/workflows/routing-tests.yml`,
+`.github/workflows/verifier.yml`) and the protected-path review. The full
+repository verifier and financial-safety contract are described in
+`docs/VERIFIER-POLICY.md`, `docs/FINANCIAL_ADMISSION_CONTRACT.md` and
+`docs/IMPLEMENTATION_STATUS.md`. Those financial-safety lanes are implemented
+and tested locally but are not enabled in production routing.
+
+## Legacy gateway (rollback only)
+
+The FastAPI/LiteLLM gateway in `src/` is stopped on VPS-40 and kept as the
+documented rollback. Its local entry point and configuration are:
+
+```sh
+python src/proxy_app/main.py --host 127.0.0.1 --port 8000
 ```
+
+Legacy configuration lives in `config/` (`virtual_models.yaml`, router and
+ranking settings). Historical gateway documentation remains in `docs/`;
+`docs/workload-router-cutover-plan.md` records the cutover and rollback
+contract.

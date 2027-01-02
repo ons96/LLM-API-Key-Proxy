@@ -1,25 +1,32 @@
 # AI Workload Router
 
-This repository records the resource-light router work for the Oracle VPS at
-`<VPS40_IP>`. The current release is running as a side-by-side,
-loopback-only canary; it has not replaced the existing gateway.
+This directory is the New-API sidecar router for the Oracle VPS (`VPS-40`). It
+is the live router brain and the single client-facing endpoint, in front of
+New-API as the transport.
 
-## Status: parallel and gated, not production-wired
+## Status: live sidecar architecture
 
-This directory is a parallel build owned by the canonical repo. It is not in
-the live request path:
+The one-brain/one-transport layout from
+`../docs/ARCHITECTURE-DECISION-2026-11-22.md` and `task-board#1344` is live:
 
-- The gateway routes no traffic through it. The single gateway-side contact
-  point is `src/proxy_app/workload_router_shadow.py`, an observe-only dry run
-  that is **off unless `WORKLOAD_ROUTER_DRY_RUN=1`**. When off it performs no
-  I/O; when on it appends `tier`/`deployment`/`why` per request to a bounded,
-  prompt-free JSONL log and discards the result, so live routing is identical
-  with the flag on or off.
-- `config/virtual_models.yaml`, the existing fallback chains, and client
-  behavior are not modified by anything in this directory.
-- Promotion past dry run follows the staged, feature-flagged plan in
-  `../docs/workload-router-cutover-plan.md`. No stage advances until its gate
-  passes, and every stage has a one-flag rollback.
+- Clients call the sidecar at `http://127.0.0.1:8124/v1`. It serves 22 model
+  aliases, including `auto`, `auto-chat`, `auto-code`, `auto-coding`, the agent
+  aliases (`agent-build`, `agent-explore`, `agent-librarian`, `agent-metis`,
+  `agent-momus`, `agent-oracle`) and the legacy aliases (`chat-smart`,
+  `coding-fast`, `coding-smart`, `coding-elite`, ...).
+- New-API on `127.0.0.1:3000` is the transport (`RetryTimes=0`). It owns
+  channels, provider keys, model mapping and request logging. The sidecar owns
+  routing policy, quota ledger, provider adapter, cooldowns and outcomes.
+- The legacy FastAPI/LiteLLM gateway on `:8000` was retired on VPS-40 on
+  2026-12-27 and stays in `../src/` only as the documented rollback. The second
+  New-API copy on `:8001` was retired on 2026-12-26. The old loopback canary on
+  `:8123` is no longer the live path.
+- Client cutover completed on 2026-12-19. The observation window ended
+  2026-12-26T06:42Z with a PASS probe gate (95.26%). Parity, restart and
+  rollback drills passed on release `95cd272`. See `../README.md` for the
+  client commands and `task-board#1344` for the recorded checks.
+- Learning (S2 client grading, then S3 ladder, S4 shadow prices and S8 priors)
+  remains opt-in and gated. Nothing is installed or enabled automatically.
 
 Design: `docs/workload-router-architecture.md`. Session checkpoints: `STATE.md`.
 
@@ -102,38 +109,20 @@ The production implementation remains in the VPS repository
 `/home/ubuntu/LLM-API-Key-Proxy`. This repository contains portable review and
 validation artifacts for the router project.
 
-## Parallel and gated, not production-wired
+## Legacy router gate flags
 
-This component runs **parallel to the gateway and is gated**: it is not wired
-into the live request path, and it never changes `virtual_models.yaml` chains
-or gateway fallback behavior. Two controls keep it that way:
+`router_gate.py` still holds the pre-cutover gate flags for the legacy gateway
+path. They are not part of the live New-API sidecar path. On the legacy path,
+`ROUTER_CUTOVER_ENABLED` defaults OFF and dry-run logging emits one JSON line
+to stderr with `mode`, `tier`, `deployment`, and `why`:
 
-- `ROUTER_CUTOVER_ENABLED` - env-var feature flag that would apply router
-  decisions to live routing. **Defaults OFF.** Any run without an explicit
-  truthy value (`1`, `true`, `yes`, `on`) stays observe-only.
-- Dry-run logging - every routed request emits one JSON line to stderr with
-  `mode`, `tier`, `deployment`, and `why`, so decisions are reviewable without
-  affecting routing:
+```text
+{"deployment": "...", "mode": "dry_run", "tier": 1, "why": "chain_top", ...}
+```
 
-  ```text
-  {"deployment": "...", "mode": "dry_run", "tier": 1, "why": "chain_top", ...}
-  ```
-
-  Disable with `ROUTER_DRY_RUN_LOG=0` (logging is on by default because it is
-  read-only). The `GET /v1/router/route` response also reports
-  `cutover_enabled`.
-
-Cutover plan: keep the flag OFF in all environments, validate decisions via
-dry-run logs and `trace_replay.py` shadow replay against a fixed baseline,
-then enable `ROUTER_CUTOVER_ENABLED=1` in a later, separately reviewed change
-that wires the router into the gateway path.
-
-The latest VPS verification confirmed that the systemd service and socket are
-active, the unauthenticated endpoint responds with HTTP 401, and the gateway
-commits are `cf7a7fe`, `04a1986`, and `e6b86fa`.
-
-The authenticated model-list probe still needs a follow-up because it exceeded
-the ten-second request budget while startup health checks were active.
+Disable logging with `ROUTER_DRY_RUN_LOG=0`. The legacy `GET /v1/router/route`
+response also reports `cutover_enabled`. The live sidecar on `:8124` does not
+use these flags; the legacy gateway `:8000` is retired as rollback only.
 
 Run the local validation with:
 
