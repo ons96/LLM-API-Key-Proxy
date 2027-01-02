@@ -477,3 +477,35 @@ def test_routing_decisions_schema_stores_no_prompt_content():
                        for row in ledger.db.execute(f"PRAGMA table_info({name})"))
     assert columns.isdisjoint(forbidden)
     ledger.close()
+
+
+def test_capacity_reports_pressure_per_axis():
+    ledger = QuotaLedger()
+    candidate = route(limits={"rpm": 10, "rpd": 100, "tpm": 1000, "tpd": 10000})
+    ledger.configure(candidate)
+    identity = reserve(ledger, candidate, now=1000)
+    ledger.start(identity, now=1000)
+    ledger.finish(identity, candidate, success=True,
+                  usage={"prompt_tokens": 100, "completion_tokens": 100},
+                  latency_ms=10, now=1001)
+    capacity = ledger.capacity(candidate, 100, 100, now=1030)
+    assert capacity.feasible and capacity.reason == "available"
+    # Worst-axis pressure is unchanged; each axis keeps its own ratio.
+    assert capacity.pressure == pytest.approx(0.4)
+    assert capacity.pressure_by_axis == pytest.approx(
+        {"rpm": 0.2, "rpd": 0.02, "tpm": 0.4, "tpd": 0.04})
+
+    # A stricter shared-pool limit on the same axis wins in the per-axis map,
+    # including when that axis is the one that blocks admission.
+    pooled = route(route_id="pooled", model_id="other", alias="sc.pooled",
+                   channel_id=2, limits={"rpm": 10}, provider_limits={"rpm": 1})
+    ledger.configure(pooled)
+    blocked = ledger.capacity(pooled, 0, 0, now=1000)
+    # The reservation above counted against the shared pool for this provider.
+    assert not blocked.feasible and blocked.reason == "exhausted_rpm"
+    assert blocked.pressure == pytest.approx(1.0)
+    assert blocked.pressure_by_axis["rpm"] == pytest.approx(1.0)
+
+    ledger.cooldown(candidate, "rate_limit", now=1030)
+    assert ledger.capacity(candidate, 1, 1, now=1031).pressure_by_axis == {}
+    ledger.close()

@@ -354,10 +354,19 @@ class Route:
 
 @dataclass(frozen=True)
 class Capacity:
+    """Admission result with the worst-case and per-axis quota pressure.
+
+    `pressure` stays the maximum used/ceiling ratio across axes (clamped to
+    1.0) so existing scoring is unchanged. `pressure_by_axis` keeps that ratio
+    for each limited axis (rpm, rpd, tpm, tpd, credits, money_day, ...), taking
+    the stricter value when a per-key and a shared-pool limit share an axis.
+    """
+
     feasible: bool
     reason: str = "available"
     pressure: float = 0.0
     retry_after: float = 0.0
+    pressure_by_axis: dict[str, float] = field(default_factory=dict)
 
 
 class QuotaLedger:
@@ -522,6 +531,7 @@ class QuotaLedger:
                 and (route.input_price in (None, 0) or route.output_price in (None, 0))):
             return Capacity(False, "unknown_credit_price")
         pressure = 0.0
+        pressure_by_axis: dict[str, float] = {}
         limits = self._limits(route)
         if route.quota_type == "rate_limited" and not any(
             row["window_type"] in {"rpm", "rpd", "tpm", "tpd"}
@@ -539,11 +549,15 @@ class QuotaLedger:
             window_start, window_reset = self._window(axis, now, limit["day_offset"])
             used = self._usage(scope, axis, window_start)
             projected = used + amounts[axis]
-            pressure = max(pressure, projected / ceiling if ceiling else 1.0)
+            ratio = projected / ceiling if ceiling else 1.0
+            pressure = max(pressure, ratio)
+            pressure_by_axis[axis] = max(pressure_by_axis.get(axis, 0.0),
+                                         min(1.0, ratio))
             if projected > ceiling or ceiling == 0:
                 return Capacity(False, f"exhausted_{axis}", min(1.0, pressure),
-                                max(1.0, window_reset - now))
-        return Capacity(True, pressure=min(1.0, pressure))
+                                max(1.0, window_reset - now), dict(pressure_by_axis))
+        return Capacity(True, pressure=min(1.0, pressure),
+                        pressure_by_axis=dict(pressure_by_axis))
 
     @staticmethod
     def _amounts(route: Route, input_tokens: int, output_tokens: int) -> dict[str, float]:

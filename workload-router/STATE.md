@@ -2474,3 +2474,15 @@ because it would serve private aliases without the strict-config audit.
   test_newapi_runtime.py` 86 passed; full workload-router suite 568 passed.
   Re-running `prepare()` on the captured OMP body succeeds (auto-coding/plan,
   baseline 59849, output 65536, tools True). No VPS change or deploy.
+
+## Checkpoint: per-axis quota pressure in capacity (2027-01-02)
+
+- `quota_ledger.Capacity` now carries `pressure_by_axis`: the used/ceiling
+  ratio for each limited axis (rpm, rpd, tpm, tpd, credits, money_day, ...),
+  clamped to 1.0 and taking the stricter value when a per-key and a shared-pool
+  limit share an axis. An exhausted axis is included in the map.
+- `Capacity.pressure` stays the maximum across axes, so scoring, ordering and
+  existing callers are unchanged. No schema, env flag or HTTP change.
+- Tests: `test_quota_ledger.py::test_capacity_reports_pressure_per_axis`.
+  Focused run `test_quota_ledger.py test_route_policy.py`: 44 passed.
+- No VPS change, deploy, paid route or live provider request.
