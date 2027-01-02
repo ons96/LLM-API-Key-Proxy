@@ -19,7 +19,7 @@ import random
 import sqlite3
 import threading
 import time
-from typing import Iterator
+from typing import Iterator, NamedTuple
 import uuid
 
 
@@ -350,6 +350,26 @@ class Route:
         if input_price is None or output_price is None:
             return math.inf
         return (input_tokens * input_price + output_tokens * output_price) / 1_000_000
+
+
+class Evidence(NamedTuple):
+    """Recent evidence for one route and step, kept in separate parts.
+
+    `alpha` and `beta` are the correctness posterior: the route priors plus
+    client-graded verdicts only (`pass` for alpha, semantic failures for beta).
+    Operational failures - a provider-path failure or a client `timeout` verdict
+    - are availability, not wrong answers, so they are counted beside it and
+    never move the correctness prior. `settled` is every completed attempt in
+    the window and `oracle_ms` is the mean measured verification time where the
+    client reported it (0 when no attempt had a measured oracle).
+    """
+
+    alpha: float
+    beta: float
+    latency_ms: float
+    operational_failures: int = 0
+    settled: int = 0
+    oracle_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -722,30 +742,47 @@ class QuotaLedger:
                 (route.route_id, error_class, current, until, current),
             )
 
-    def evidence(self, route: Route, step: str) -> tuple[float, float, float]:
-        """Only a client verdict grades correctness.
+    def evidence(self, route: Route, step: str) -> Evidence:
+        """Only a client verdict grades correctness; failures stay separate.
 
         A settled attempt with no verdict is neither a success nor a failure:
         the priors stay put until the client reports build/test evidence.
-        Operational failures still count as failures on their own.
+        Operational failures (a provider-path failure, or a client `timeout`
+        verdict) are reported as their own count so a flaky provider and a
+        wrong-but-confident model stay distinguishable. `oracle_ms` is the
+        mean measured verification time beside provider latency.
         """
         with self.lock:
             rows = self.db.execute(
-                """SELECT quality, status, latency_ms FROM routing_decisions WHERE route_id=?
-                   AND status IN ('success', 'failure') AND step=? ORDER BY completed_at DESC LIMIT 200""",
+                """SELECT quality, status, latency_ms, verdict, oracle_ms
+                   FROM routing_decisions WHERE route_id=?
+                   AND status IN ('success', 'failure') AND step=?
+                   ORDER BY completed_at DESC LIMIT 200""",
                 (route.route_id, step),
             ).fetchall()
             if not rows:
                 rows = self.db.execute(
-                    """SELECT quality, status, latency_ms FROM routing_decisions WHERE route_id=?
-                       AND status IN ('success', 'failure') ORDER BY completed_at DESC LIMIT 200""",
+                    """SELECT quality, status, latency_ms, verdict, oracle_ms
+                       FROM routing_decisions WHERE route_id=?
+                       AND status IN ('success', 'failure')
+                       ORDER BY completed_at DESC LIMIT 200""",
                     (route.route_id,),
                 ).fetchall()
         successes = sum(row["quality"] == 1 and row["status"] == "success" for row in rows)
-        failures = sum(row["quality"] == 0 or row["status"] == "failure" for row in rows)
+        # A client `timeout` verdict is operational: the oracle did not finish,
+        # so it is not evidence that the model's answer was wrong.
+        semantic_failures = sum(row["quality"] == 0 and row["verdict"] != "timeout"
+                                for row in rows)
+        operational_failures = sum(
+            (row["status"] == "failure" and row["quality"] is None)
+            or row["verdict"] == "timeout" for row in rows)
         latencies = [row["latency_ms"] for row in rows if row["latency_ms"] is not None]
         latency = sum(latencies) / len(latencies) if latencies else route.latency_ms
-        return route.prior_success + successes, route.prior_failure + failures, latency
+        oracles = [row["oracle_ms"] for row in rows if row["oracle_ms"] is not None]
+        oracle = sum(oracles) / len(oracles) if oracles else 0.0
+        return Evidence(route.prior_success + successes,
+                        route.prior_failure + semantic_failures,
+                        latency, operational_failures, len(rows), oracle)
 
     def grade(self, identity: str, passed: bool) -> None:
         if not isinstance(passed, bool):

@@ -2474,3 +2474,26 @@ because it would serve private aliases without the strict-config audit.
   test_newapi_runtime.py` 86 passed; full workload-router suite 568 passed.
   Re-running `prepare()` on the captured OMP body succeeds (auto-coding/plan,
   baseline 59849, output 65536, tools True). No VPS change or deploy.
+
+## Checkpoint: separated evidence and verification time in scoring (2027-01-02)
+
+- `quota_ledger.evidence()` now returns an `Evidence` named tuple: `alpha` and
+  `beta` are the correctness posterior from route priors and client-graded
+  verdicts only; `operational_failures` and `settled` count provider-path
+  failures and client `timeout` verdicts separately; `oracle_ms` is the mean
+  measured verification time. Tuple slicing `[:2]` is unchanged.
+- `route_policy.score_route()` uses the split: semantic failure probability
+  sets the escalation term and the correctness prior; operational failures add
+  a damped retry multiplier `op_fail / (settled + 1)` to the expected-attempt
+  denominator, never to beta. `Scored` adds `oracle_seconds`,
+  `semantic_failure_probability`, `operational_failure_rate` and
+  `total_seconds` (provider time plus verification time). `rank_routes()`
+  exploration sampling uses the same terms.
+- Unmeasured `oracle_ms` stays 0, so routes without graded timing are ranked
+  exactly as before. No schema, env flag, HTTP or provider change.
+- Tests: new `test_evidence_scoring.py` (4 tests); updated the timeout row in
+  `test_quota_ledger.py` to expect beta unchanged and `operational_failures=1`.
+  Full sidecar suite: 567 passed, 5 failed (same pre-existing environment
+  failures: `test_client_feedback.py`, `test_oracle.py`,
+  `test_verify_pristine.py`).
+- No VPS change, deploy, paid route or live provider request.
