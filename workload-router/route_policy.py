@@ -112,11 +112,21 @@ class Scored:
     reason: str = "available"
     intelligence: float | None = None
     intelligence_penalty: float = 0.0
+    # Expected verification time for one attempt, kept apart from provider
+    # time exactly like the stored `oracle_ms`; summed only at decision time.
+    oracle_seconds: float = 0.0
+    semantic_failure_probability: float = 0.0
+    operational_failure_rate: float = 0.0
 
     @property
     def effective_money(self) -> float:
         """The blended money term the score uses; never stored in this form."""
         return self.cost_money + self.cost_opportunity
+
+    @property
+    def total_seconds(self) -> float:
+        """Expected wall-clock per attempt: provider time plus verification."""
+        return self.seconds + self.oracle_seconds
 
 
 def time_value_for(weights: Weights, profile: str) -> float:
@@ -181,8 +191,15 @@ def score_route(route: Route, work: Work, ledger: QuotaLedger, *,
     capacity = ledger.capacity(route, work.input_tokens, work.output_tokens)
     if reason == "available" and not capacity.feasible:
         reason = capacity.reason
-    alpha, beta, latency_ms = ledger.evidence(route, work.step)
-    failure = beta / (alpha + beta)
+    evidence = ledger.evidence(route, work.step)
+    alpha, beta, latency_ms = evidence.alpha, evidence.beta, evidence.latency_ms
+    # Semantic failure is the correctness posterior. Operational failures are
+    # availability, not wrong answers: they cost expected retry attempts
+    # through the denominator, never a lower correctness prior.
+    semantic_failure = beta / (alpha + beta)
+    operational_rate = (evidence.operational_failures / (evidence.settled + 1)
+                        if evidence.settled else 0.0)
+    failure = 1 - (1 - semantic_failure) * (1 - operational_rate)
     cached = min(work.input_tokens, max(0, cached_tokens)) if work.profile == "auto-coding" else 0
     money = route.money(work.input_tokens, work.output_tokens, cached)
     quota_lambda = quota_lambda_for(weights, work.profile)
@@ -206,6 +223,9 @@ def score_route(route: Route, work: Work, ledger: QuotaLedger, *,
     seconds = latency_ms / 1000
     if work.profile == "auto-coding" and preferred_id is not None and preferred_id != route.route_id:
         seconds += (route.handoff_ms + lost_cached_tokens * route.prefill_ms_per_token) / 1000
+    # Verification time is paid by every attempt, so it enters E[T] when the
+    # client has reported measured `oracle_ms` for this route; unmeasured stays 0.
+    oracle_seconds = evidence.oracle_ms / 1000
     time_value = time_value_for(weights, work.profile)
     # Unknown intelligence stays eligible (no outage on unranked free models)
     # but pays the full tier gap, while a scored route at or above the floor
@@ -213,11 +233,13 @@ def score_route(route: Route, work: Work, ledger: QuotaLedger, *,
     effective_intelligence = intelligence if intelligence is not None else 0.0
     gap = max(0.0, work.min_intelligence - effective_intelligence)
     intelligence_penalty = weights.intelligence_cost * work.intelligence_weight * gap
-    score = (effective + seconds * time_value + failure * weights.escalation_cost
+    score = (effective + (seconds + oracle_seconds) * time_value
+             + semantic_failure * weights.escalation_cost
              + intelligence_penalty) / (1 - failure)
     return Scored(route, score if reason == "available" else math.inf, cost_money,
                   cost_opportunity, seconds, failure, alpha, beta, capacity.pressure, reason,
-                  intelligence, intelligence_penalty)
+                  intelligence, intelligence_penalty, oracle_seconds,
+                  semantic_failure, operational_rate)
 
 
 def rank_routes(routes: list[Route], work: Work, ledger: QuotaLedger, *,
@@ -250,8 +272,10 @@ def rank_routes(routes: list[Route], work: Work, ledger: QuotaLedger, *,
             value = time_value_for(weights, work.profile)
 
             def sampled(item: Scored) -> float:
-                success = max(1e-9, generator.betavariate(item.alpha, item.beta))
-                return (item.effective_money + item.seconds * value + (1 - success) * weights.escalation_cost) / success
+                success = max(1e-9, (1 - item.operational_failure_rate)
+                              * generator.betavariate(item.alpha, item.beta))
+                return (item.effective_money + item.total_seconds * value
+                        + (1 - success) * weights.escalation_cost) / success
 
             winner = min(pool[:weights.top_n], key=sampled)
         ordered.remove(winner)

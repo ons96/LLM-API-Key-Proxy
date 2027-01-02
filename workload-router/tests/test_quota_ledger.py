@@ -200,7 +200,11 @@ def test_client_verdict_is_the_only_success_evidence():
     ledger.start(failed, now=2000)
     ledger.finish(failed, candidate, success=False, latency_ms=5,
                   error_class="timeout", now=2001)
-    assert ledger.evidence(candidate, "chat")[:2] == (3, 3)
+    # An operational failure is availability, not a wrong answer: the
+    # correctness prior stays put and the failure is counted separately.
+    evidence = ledger.evidence(candidate, "chat")
+    assert evidence[:2] == (3, 2)
+    assert evidence.operational_failures == 1 and evidence.settled == 2
     with pytest.raises(ValueError, match="not complete"):
         ledger.grade_attempt(failed, False, "timeout")
 
